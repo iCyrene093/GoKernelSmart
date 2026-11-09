@@ -81,10 +81,7 @@ const (
 	blockCodeStalled   = 6
 )
 
-var (
-	flushQueueOnce atomic.Bool
-	smartInitOnce  sync.Once
-)
+var smartInitOnce sync.Once
 
 type SmartOption struct {
 	PolicyPriority string  `group:"policy-priority,omitempty"`
@@ -2591,9 +2588,9 @@ func (s *Smart) Close() error {
 
 	s.wg.Wait()
 
-	if !flushQueueOnce.Swap(true) {
-		s.store.FlushQueue(true)
-	}
+	// The queue spans config reloads. A previous group closing does not mean
+	// the learning accumulated since then has reached the database.
+	s.store.FlushQueue(true)
 
 	lightgbm.CloseAllCollectors()
 
