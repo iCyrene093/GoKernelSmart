@@ -2069,7 +2069,7 @@ func (s *Smart) ruleExcluded(target, node string) bool {
 
 // closeSameConnection enforces a single exit within the target and network.
 // TCP and UDP have independent pins but share the manager's SmartTarget index.
-// A forced close also drops connections on the selected node.
+// A winner retires other nodes. A failure only affects the failing node.
 func (s *Smart) closeSameConnection(metadata *C.Metadata, proxyName, target string, force bool) {
 	statistic.DefaultManager.RangeSmartTarget(target, func(id string) bool {
 		if id == metadata.UUID {
@@ -2087,6 +2087,9 @@ func (s *Smart) closeSameConnection(metadata *C.Metadata, proxyName, target stri
 			return true
 		}
 		if force {
+			if proxyName == "" || !lo.Contains(tracker.Chains(), proxyName) {
+				return true
+			}
 			info.Metadata.SmartBlock = "degraded"
 			_ = tracker.Close()
 		} else if proxyName != "" && !lo.Contains(tracker.Chains(), proxyName) {
