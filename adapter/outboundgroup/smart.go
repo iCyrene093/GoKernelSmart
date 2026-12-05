@@ -103,12 +103,12 @@ type Smart struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	configName     string
-	selected       string
-	testUrl        string
-	testUrlHost    string
-	expectedStatus string
-	disableUDP     bool
+	configName      string
+	manualSelection atomic.TypedValue[smartManualSelection]
+	testUrl         string
+	testUrlHost     string
+	expectedStatus  string
+	disableUDP      bool
 
 	dataCollector  *lightgbm.DataCollector
 	weightModel    *lightgbm.WeightModel
@@ -168,6 +168,7 @@ type targetState struct {
 
 // connQuality is the connection side of the judgement of one finished connection.
 type connQuality struct {
+	manual         bool
 	err            error
 	address        string // display string for the debug lines only
 	weight         float64
@@ -525,9 +526,9 @@ func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 		return proxies[0]
 	}
 
-	if s.selected != "" {
+	if selected := s.manualSelection.Load().name; selected != "" {
 		for _, p := range proxies {
-			if p.Name() == s.selected {
+			if p.Name() == selected {
 				return p
 			}
 		}
@@ -631,21 +632,40 @@ func (s *Smart) Set(name string) error {
 	return nil
 }
 
+// The epoch distinguishes a new manual choice even when the name is reused.
+type smartManualSelection struct {
+	name  string
+	epoch uint64
+}
+
 func (s *Smart) ForceSet(name string) {
-	s.selected = name
+	for {
+		current := s.manualSelection.Load()
+		if s.manualSelection.CompareAndSwap(current, smartManualSelection{name: name, epoch: current.epoch + 1}) {
+			return
+		}
+	}
 }
 
 func (s *Smart) Now() string {
-	if s.selected != "" {
+	now, _ := s.selectionStatus()
+	return now
+}
+
+// Report both dashboard fields from one snapshot. An old lookup must not
+// clear a selection made while the provider list was being read.
+func (s *Smart) selectionStatus() (now, fixed string) {
+	current := s.manualSelection.Load()
+	if current.name != "" {
 		for _, p := range s.GetProxies(false) {
-			if p.Name() == s.selected {
-				return p.Name()
+			if p.Name() == current.name {
+				return current.name, current.name
 			}
 		}
-		s.selected = ""
+		s.manualSelection.CompareAndSwap(current, smartManualSelection{epoch: current.epoch + 1})
 	}
 
-	return "Smart - Select"
+	return "Smart - Select", ""
 }
 
 func (s *Smart) MarshalJSON() ([]byte, error) {
@@ -663,13 +683,14 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 		fmt.Fprintf(&policyPriorityBuf, "%s:%.2f", rule.pattern, rule.factor)
 	}
 
+	now, fixed := s.selectionStatus()
 	return json.Marshal(map[string]any{
 		"type":            s.Type().String(),
-		"now":             s.Now(),
+		"now":             now,
 		"all":             all,
 		"testUrl":         s.testUrl,
 		"expectedStatus":  s.expectedStatus,
-		"fixed":           s.selected,
+		"fixed":           fixed,
 		"hidden":          s.Hidden(),
 		"icon":            s.Icon(),
 		"emptyFallback":   s.EmptyFallback().Name(),
@@ -934,9 +955,9 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		metadata.SmartTarget = smart.SmartTargetKey(s.preferASN, asnNumber, metadata.SmartTarget, wildcardTarget, site, needsASNKey)
 	}
 
-	if s.selected != "" {
+	if selected := s.manualSelection.Load().name; selected != "" {
 		for _, p := range proxies {
-			if p.Name() == s.selected {
+			if p.Name() == selected {
 				return []C.Proxy{p}, true, false
 			}
 		}
@@ -1594,10 +1615,12 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// a pinned group and a force-closed connection never reach the host checks, so their
 	// snapshot is not read at all
 	var state targetState
-	if block := metadata.GetSmartBlock(); s.selected == "" && block != "blocked" && block != "degraded" {
+	manual := s.manualSelection.Load().name != ""
+	if block := metadata.GetSmartBlock(); !manual && block != "blocked" && block != "degraded" {
 		state = s.readTargetState(metadata, proxyName)
 	}
 	adjWeight, isDegraded, checked, blockCode := s.checkNodeQuality(state, metadata, proxy, connQuality{
+		manual:         manual,
 		err:            err,
 		address:        addressDisplay,
 		weight:         calculatedWeight,
@@ -1975,7 +1998,7 @@ func (s *Smart) readTargetState(metadata *C.Metadata, proxyName string) targetSt
 // record to write; the store and the exit trackers are read by the caller, so this only
 // decides.
 func (s *Smart) checkNodeQuality(state targetState, metadata *C.Metadata, proxy C.Proxy, q connQuality) (float64, bool, bool, int64) {
-	if s.selected != "" {
+	if q.manual {
 		return q.weight, false, false, 0
 	}
 
@@ -2257,7 +2280,7 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 			return
 		}
 		s.probeThrottle.ClearUnproven(clone.WildcardTarget, nodeName)
-		if s.selected != "" || !lo.ContainsBy(s.GetProxies(false), func(p C.Proxy) bool { return p.Name() == nodeName }) {
+		if s.manualSelection.Load().name != "" || !lo.ContainsBy(s.GetProxies(false), func(p C.Proxy) bool { return p.Name() == nodeName }) {
 			return
 		}
 		if _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, clone.WildcardTarget, int(s.hostFailLimit.Load()), clone.SmartTarget); wtBlocked {
