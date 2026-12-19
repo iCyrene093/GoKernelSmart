@@ -42,6 +42,9 @@ const (
 	// initialScanCap keeps a scan that usually sees a handful of records from reserving room
 	// for the whole limit; the map and the reservoir grow on demand.
 	initialScanCap = 64
+	// A partial batch must still reach disk if the group that first used the
+	// shared store has been replaced by a config reload.
+	flushQueueInterval = 5 * time.Minute
 	// initialQueueCap keeps a re-created write queue from reserving room for a whole batch.
 	initialQueueCap = 64
 	// maxCachedViewBytes bounds one cached view: a group that big is scanned again when it is
@@ -73,19 +76,27 @@ type (
 		Data    []byte
 	}
 
-	// operationQueue holds one pending operation per key, so a repeated update of a node
-	// replaces the queued one instead of growing the queue, and a key finds it right away.
+	// Keep writes visible to readers until their transaction succeeds.
 	operationQueue struct {
-		mu    sync.Mutex
-		index map[string]int
-		ops   []StoreOperation
+		writeMu    sync.Mutex
+		mu         sync.Mutex
+		ops        map[string]queuedOperation
+		generation uint64
+		timer      *time.Timer
+		writing    bool
+		retrySize  int // previously failed keys, excluded from the next batch threshold
+	}
+
+	queuedOperation struct {
+		op         StoreOperation
+		generation uint64
 	}
 )
 
 func NewStore(newdb *bbolt.DB) *Store {
-	db = newdb
 	InitCache()
 	opQueue.reset()
+	db = newdb
 	return &Store{}
 }
 
@@ -160,10 +171,16 @@ func formatOperationKey(op *StoreOperation) string {
 }
 
 func (q *operationQueue) reset() {
+	q.writeMu.Lock()
+	defer q.writeMu.Unlock()
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.ops = make([]StoreOperation, 0, minQueueCap())
-	q.index = make(map[string]int, minQueueCap())
+	if q.timer != nil {
+		q.timer.Stop()
+		q.timer = nil
+	}
+	q.ops = nil
+	q.retrySize = 0
 }
 
 // minQueueCap keeps the initial queue allocations small on purpose: they are re-created after
@@ -182,90 +199,43 @@ func (q *operationQueue) size() int {
 	return len(q.ops)
 }
 
-// append stores the operations and returns the batch to save once the queue is full.
-func (q *operationQueue) append(operations []StoreOperation) []StoreOperation {
-	threshold := GetBatchSaveThreshold()
-
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	if q.index == nil {
-		q.index = make(map[string]int)
-	}
-	for i := range operations {
-		key := formatOperationKey(&operations[i])
-		if key == "" {
-			continue
-		}
-		if pos, found := q.index[key]; found {
-			q.ops[pos] = operations[i]
-			continue
-		}
-		q.index[key] = len(q.ops)
-		q.ops = append(q.ops, operations[i])
-	}
-
-	if len(q.ops) < threshold {
-		return nil
-	}
-	snapshot := make([]StoreOperation, len(q.ops))
-	copy(snapshot, q.ops)
-	q.index = make(map[string]int, minQueueCap())
-	q.ops = q.ops[:0]
-	return snapshot
-}
-
 func (q *operationQueue) get(key string) (StoreOperation, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	pos, found := q.index[key]
-	if !found {
-		return StoreOperation{}, false
-	}
-	return q.ops[pos], true
+	entry, found := q.ops[key]
+	return entry.op, found
 }
 
 func (q *operationQueue) snapshot() []StoreOperation {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	snapshot := make([]StoreOperation, len(q.ops))
-	copy(snapshot, q.ops)
-	return snapshot
+	return q.snapshotLocked()
 }
 
-// drain returns the queue once it reached the threshold, or unconditionally when forced.
-func (q *operationQueue) drain(force bool) []StoreOperation {
-	threshold := GetBatchSaveThreshold()
-
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	if len(q.ops) == 0 || (!force && len(q.ops) < threshold) {
-		return nil
+func (q *operationQueue) snapshotLocked() []StoreOperation {
+	ops := make([]StoreOperation, 0, len(q.ops))
+	for _, entry := range q.ops {
+		ops = append(ops, entry.op)
 	}
-	ops := q.ops
-	q.ops = nil // the caller keeps the slice, a reallocated queue must not share it
-	q.index = make(map[string]int, minQueueCap())
 	return ops
 }
 
 func (q *operationQueue) remove(match func(StoreOperation) bool) {
+	q.writeMu.Lock()
+	defer q.writeMu.Unlock()
 	q.mu.Lock()
 	defer q.mu.Unlock()
-
-	kept := q.ops[:0]
-	for _, op := range q.ops {
-		if match(op) {
-			continue
+	for key, entry := range q.ops {
+		if match(entry.op) {
+			delete(q.ops, key)
+			if entry.generation != q.generation {
+				q.retrySize--
+			}
 		}
-		kept = append(kept, op)
 	}
-	q.ops = kept
-	q.index = make(map[string]int, len(q.ops))
-	for i := range q.ops {
-		if key := formatOperationKey(&q.ops[i]); key != "" {
-			q.index[key] = i
-		}
+	if len(q.ops) == 0 && q.timer != nil {
+		q.timer.Stop()
+		q.timer = nil
 	}
 }
 
@@ -273,16 +243,46 @@ func (s *Store) AppendToGlobalQueue(operations ...StoreOperation) {
 	if len(operations) == 0 {
 		return
 	}
+	q := &opQueue
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.ops == nil {
+		q.ops = make(map[string]queuedOperation, minQueueCap())
+	}
+	for i := range operations {
+		op := &operations[i]
+		key := formatOperationKey(op)
+		if key == "" {
+			continue
+		}
+		// A permanently invalid write would make every retry roll back the
+		// entire transaction, including unrelated learning from later batches.
+		if len(key) > bbolt.MaxKeySize || len(op.Data) > bbolt.MaxValueSize {
+			log.Warnln("[SmartStore] Skipping oversized operation (key: %d bytes, value: %d bytes)", len(key), len(op.Data))
+			continue
+		}
+		if prev, ok := q.ops[key]; ok && prev.generation != q.generation && !q.writing {
+			q.retrySize--
+		}
+		q.ops[key] = queuedOperation{op: *op, generation: q.generation}
+	}
+	q.scheduleLocked(s)
+}
 
-	snapshot := opQueue.append(operations)
-	if len(snapshot) == 0 {
+// The queue owns the deadline so it survives group replacement. Repeated
+// updates to one key must not postpone the first write indefinitely.
+func (q *operationQueue) scheduleLocked(s *Store) {
+	if q.writing || len(q.ops) == 0 {
 		return
 	}
-	go func() {
-		if err := s.BatchSave(snapshot); err == nil {
-			log.Debugln("[SmartStore] Queue datas saved, operations: [%d]", len(snapshot))
-		}
-	}()
+	if q.timer == nil {
+		q.timer = time.AfterFunc(flushQueueInterval, func() { s.FlushQueue(true) })
+	}
+	// Only the first caller can stop a live timer. After a failed write,
+	// wait for another batch or the deadline instead of retrying on every key.
+	if len(q.ops)-q.retrySize >= GetBatchSaveThreshold() && q.timer.Stop() {
+		go s.FlushQueue(true)
+	}
 }
 
 func (s *Store) ClearFloodRecordsByGroup(group, config string) {
@@ -554,12 +554,59 @@ func (s *Store) BatchSave(operations []StoreOperation) error {
 }
 
 func (s *Store) FlushQueue(force bool) {
-	ops := opQueue.drain(force)
-	if len(ops) == 0 {
+	q := &opQueue
+	// A close waits for any threshold write in progress. Serialize writes
+	// without blocking enqueues or reads during database I/O.
+	q.writeMu.Lock()
+	defer q.writeMu.Unlock()
+	q.mu.Lock()
+	if !force && len(q.ops) < GetBatchSaveThreshold() {
+		q.mu.Unlock()
 		return
 	}
-	s.BatchSave(ops)
-	log.Debugln("[SmartStore] Queue datas saved, operations: [%d]", len(ops))
+	if q.timer != nil {
+		q.timer.Stop()
+		q.timer = nil
+	}
+	q.retrySize = 0
+	if len(q.ops) == 0 {
+		q.mu.Unlock()
+		return
+	}
+	ops := q.snapshotLocked()
+	q.generation++
+	q.writing = true
+	q.mu.Unlock()
+
+	err := s.BatchSave(ops)
+	q.mu.Lock()
+	q.writing = false
+	// A successful write acknowledges only its snapshot. On persistent
+	// failures bound the retry backlog without dropping concurrent updates.
+	dropped := 0
+	for key, entry := range q.ops {
+		if entry.generation == q.generation {
+			continue
+		}
+		if err == nil {
+			delete(q.ops, key)
+		} else if q.generation-entry.generation > 1 && len(q.ops) > MaxBatchThreshLimit {
+			delete(q.ops, key)
+			dropped++
+		} else {
+			q.retrySize++
+		}
+	}
+	if len(q.ops) == 0 {
+		q.ops = nil
+	}
+	q.scheduleLocked(s)
+	q.mu.Unlock()
+	if err != nil {
+		log.Warnln("[SmartStore] Failed to save queued operations (dropped %d): %v", dropped, err)
+		return
+	}
+	log.Debugln("[SmartStore] Saved %d queued operations", len(ops))
 }
 
 // cacheView stores a scanned view unless it is too big to hold in memory.

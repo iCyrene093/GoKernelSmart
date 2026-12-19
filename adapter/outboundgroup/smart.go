@@ -50,7 +50,6 @@ const (
 	checkInterval            = 10 * time.Minute
 	prefetchInterval         = 15 * time.Minute
 	claimInterval            = 2 * time.Minute
-	flushQueueInterval       = 5 * time.Minute
 	rankingInterval          = 5 * time.Minute
 
 	maxRetries  = 5
@@ -81,10 +80,8 @@ const (
 	blockCodeStalled   = 6
 )
 
-var (
-	flushQueueOnce atomic.Bool
-	smartInitOnce  sync.Once
-)
+// Reload may create groups while another group closes. Never overwrite a live sync.Once.
+var smartInitOnce = atomic.NewPointer(new(sync.Once))
 
 type SmartOption struct {
 	PolicyPriority string  `group:"policy-priority,omitempty"`
@@ -99,16 +96,17 @@ type Smart struct {
 	*GroupBase
 	store *smart.Store
 
-	wg     sync.WaitGroup
-	ctx    context.Context
-	cancel context.CancelFunc
+	wg      sync.WaitGroup
+	statsMu sync.Mutex
+	ctx     context.Context
+	cancel  context.CancelFunc
 
-	configName     string
-	selected       string
-	testUrl        string
-	testUrlHost    string
-	expectedStatus string
-	disableUDP     bool
+	configName      string
+	manualSelection atomic.TypedValue[smartManualSelection]
+	testUrl         string
+	testUrlHost     string
+	expectedStatus  string
+	disableUDP      bool
 
 	dataCollector  *lightgbm.DataCollector
 	weightModel    *lightgbm.WeightModel
@@ -168,6 +166,7 @@ type targetState struct {
 
 // connQuality is the connection side of the judgement of one finished connection.
 type connQuality struct {
+	manual         bool
 	err            error
 	address        string // display string for the debug lines only
 	weight         float64
@@ -325,7 +324,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 					return nil, err
 				}
 				finalErr = err
-				go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+				s.recordConnectionStatsAsync(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 				continue
 			}
 
@@ -417,7 +416,7 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		}
 		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 			// metadata may be re-written by a later retry's selectProxies.
-			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+			s.recordConnectionStatsAsync(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 		}
 		return nil, connectTime, err
 	}
@@ -525,9 +524,9 @@ func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 		return proxies[0]
 	}
 
-	if s.selected != "" {
+	if selected := s.manualSelection.Load().name; selected != "" {
 		for _, p := range proxies {
-			if p.Name() == s.selected {
+			if p.Name() == selected {
 				return p
 			}
 		}
@@ -631,21 +630,40 @@ func (s *Smart) Set(name string) error {
 	return nil
 }
 
+// The epoch distinguishes a new manual choice even when the name is reused.
+type smartManualSelection struct {
+	name  string
+	epoch uint64
+}
+
 func (s *Smart) ForceSet(name string) {
-	s.selected = name
+	for {
+		current := s.manualSelection.Load()
+		if s.manualSelection.CompareAndSwap(current, smartManualSelection{name: name, epoch: current.epoch + 1}) {
+			return
+		}
+	}
 }
 
 func (s *Smart) Now() string {
-	if s.selected != "" {
+	now, _ := s.selectionStatus()
+	return now
+}
+
+// Report both dashboard fields from one snapshot. An old lookup must not
+// clear a selection made while the provider list was being read.
+func (s *Smart) selectionStatus() (now, fixed string) {
+	current := s.manualSelection.Load()
+	if current.name != "" {
 		for _, p := range s.GetProxies(false) {
-			if p.Name() == s.selected {
-				return p.Name()
+			if p.Name() == current.name {
+				return current.name, current.name
 			}
 		}
-		s.selected = ""
+		s.manualSelection.CompareAndSwap(current, smartManualSelection{epoch: current.epoch + 1})
 	}
 
-	return "Smart - Select"
+	return "Smart - Select", ""
 }
 
 func (s *Smart) MarshalJSON() ([]byte, error) {
@@ -663,13 +681,14 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 		fmt.Fprintf(&policyPriorityBuf, "%s:%.2f", rule.pattern, rule.factor)
 	}
 
+	now, fixed := s.selectionStatus()
 	return json.Marshal(map[string]any{
 		"type":            s.Type().String(),
-		"now":             s.Now(),
+		"now":             now,
 		"all":             all,
 		"testUrl":         s.testUrl,
 		"expectedStatus":  s.expectedStatus,
-		"fixed":           s.selected,
+		"fixed":           fixed,
 		"hidden":          s.Hidden(),
 		"icon":            s.Icon(),
 		"emptyFallback":   s.EmptyFallback().Name(),
@@ -934,9 +953,9 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		metadata.SmartTarget = smart.SmartTargetKey(s.preferASN, asnNumber, metadata.SmartTarget, wildcardTarget, site, needsASNKey)
 	}
 
-	if s.selected != "" {
+	if selected := s.manualSelection.Load().name; selected != "" {
 		for _, p := range proxies {
-			if p.Name() == s.selected {
+			if p.Name() == selected {
 				return []C.Proxy{p}, true, false
 			}
 		}
@@ -1425,6 +1444,29 @@ func testUrlHostOf(raw string) string {
 	return ""
 }
 
+// Register callbacks before starting them so Close can flush their results.
+// Connections that outlive a reload still report to the shared store, but
+// must not add work to a group whose Close is already waiting.
+func (s *Smart) recordConnectionStatsAsync(metadata *C.Metadata, proxy C.Proxy,
+	connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate,
+	connectionDuration int64, tcpStats, windowStats *tcpstats.Stats, err error,
+) {
+	s.statsMu.Lock()
+	wait := s.ctx != nil && s.ctx.Err() == nil
+	if wait {
+		s.wg.Add(1)
+	}
+	s.statsMu.Unlock()
+
+	go func() {
+		if wait {
+			defer s.wg.Done()
+		}
+		s.recordConnectionStats(metadata, proxy, connectTime, latency, uploadTotal, downloadTotal,
+			maxUploadRate, maxDownloadRate, connectionDuration, tcpStats, windowStats, err)
+	}()
+}
+
 func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate,
 	connectionDuration int64, tcpStats, windowStats *tcpstats.Stats, err error,
@@ -1594,10 +1636,12 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// a pinned group and a force-closed connection never reach the host checks, so their
 	// snapshot is not read at all
 	var state targetState
-	if block := metadata.GetSmartBlock(); s.selected == "" && block != "blocked" && block != "degraded" {
+	manual := s.manualSelection.Load().name != ""
+	if block := metadata.GetSmartBlock(); !manual && block != "blocked" && block != "degraded" {
 		state = s.readTargetState(metadata, proxyName)
 	}
 	adjWeight, isDegraded, checked, blockCode := s.checkNodeQuality(state, metadata, proxy, connQuality{
+		manual:         manual,
 		err:            err,
 		address:        addressDisplay,
 		weight:         calculatedWeight,
@@ -1622,6 +1666,8 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	atomicRecord.SetLastUsed(time.Now().Unix())
 	atomicRecord.SetWeight(weightType, newWeight)
 	statsSnapshot := atomicRecord.CreateStatsSnapshot(cacheKey)
+	// Enqueue in update order so a slow callback cannot replace newer learning.
+	s.saveStatsRecord(target, proxy, statsSnapshot)
 
 	lock.Unlock()
 	locked = false
@@ -1639,8 +1685,6 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		}
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 	}
-
-	s.saveStatsRecord(target, proxy, statsSnapshot)
 
 	if s.collectData {
 		collectedWeight := adjWeight / priorityFactor
@@ -1705,7 +1749,7 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 				closeErr = nil
 			}
 
-			go s.recordConnectionStats(metadata, proxy, connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, tcpStats, windowStats, closeErr)
+			s.recordConnectionStatsAsync(metadata, proxy, connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, tcpStats, windowStats, closeErr)
 			return
 		}
 	})
@@ -1731,7 +1775,7 @@ func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Pr
 				closeErr = nil
 			}
 
-			go s.recordConnectionStats(metadata, proxy, connectTime, udpLatency.Load(),
+			s.recordConnectionStatsAsync(metadata, proxy, connectTime, udpLatency.Load(),
 				uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, nil, nil, closeErr)
 			return
 		}
@@ -1975,7 +2019,7 @@ func (s *Smart) readTargetState(metadata *C.Metadata, proxyName string) targetSt
 // record to write; the store and the exit trackers are read by the caller, so this only
 // decides.
 func (s *Smart) checkNodeQuality(state targetState, metadata *C.Metadata, proxy C.Proxy, q connQuality) (float64, bool, bool, int64) {
-	if s.selected != "" {
+	if q.manual {
 		return q.weight, false, false, 0
 	}
 
@@ -2257,7 +2301,7 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 			return
 		}
 		s.probeThrottle.ClearUnproven(clone.WildcardTarget, nodeName)
-		if s.selected != "" || !lo.ContainsBy(s.GetProxies(false), func(p C.Proxy) bool { return p.Name() == nodeName }) {
+		if s.manualSelection.Load().name != "" || !lo.ContainsBy(s.GetProxies(false), func(p C.Proxy) bool { return p.Name() == nodeName }) {
 			return
 		}
 		if _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, clone.WildcardTarget, int(s.hostFailLimit.Load()), clone.SmartTarget); wtBlocked {
@@ -2328,12 +2372,9 @@ func (s *Smart) InitSmart() {
 		WantASN: func() bool { return s.preferASN },
 	})
 
-	smartInitOnce.Do(func() {
+	smartInitOnce.Load().Do(func() {
 		s.startTimedTask(5*time.Minute, checkInterval, "Global orphaned groups Clean up", s.cleanupOrphanedGroups, true)
 		s.startTimedTask(5*time.Second, cacheParamAdjustInterval, "Global cache parameters adjustment", s.store.AdjustCacheParameters, false)
-		s.startTimedTask(5*time.Minute, flushQueueInterval, "Global queues flush", func() {
-			s.store.FlushQueue(true)
-		}, false)
 		// the database belongs to the process, so one load serves every group
 		if s.preferASN {
 			if err := geodata.InitASN(); err != nil {
@@ -2562,19 +2603,20 @@ func (s *Smart) cleanupOrphanedNodeCache() {
 }
 
 func (s *Smart) Close() error {
+	s.statsMu.Lock()
 	if s.cancel != nil {
 		s.cancel()
 	}
-
+	s.statsMu.Unlock()
 	s.wg.Wait()
 
-	if !flushQueueOnce.Swap(true) {
-		s.store.FlushQueue(true)
-	}
+	// The queue spans config reloads. A previous group closing does not mean
+	// the learning accumulated since then has reached the database.
+	s.store.FlushQueue(true)
 
 	lightgbm.CloseAllCollectors()
 
-	smartInitOnce = sync.Once{}
+	smartInitOnce.Store(new(sync.Once))
 
 	return nil
 }
