@@ -1,7 +1,9 @@
 package mmdb
 
 import (
+	"net"
 	"sync"
+	"time"
 
 	mihomoOnce "github.com/metacubex/mihomo/common/once"
 	C "github.com/metacubex/mihomo/constant"
@@ -22,7 +24,8 @@ var (
 	ipReader  IPReader
 	asnReader ASNReader
 	ipOnce    sync.Once
-	asnOnce   sync.Once
+	asnMu     sync.RWMutex
+	asnRetry  time.Time
 )
 
 func LoadFromBytes(buffer []byte) {
@@ -73,17 +76,40 @@ func IPInstance() IPReader {
 	return ipReader
 }
 
+// ASN is optional for Smart. A failed download must not terminate the process
+// on the next connection, or trigger a filesystem scan on every lookup.
 func ASNInstance() ASNReader {
-	asnOnce.Do(func() {
-		ASNPath := C.Path.ASN()
-		log.Infoln("Load ASN file: %s", ASNPath)
-		asn, err := maxminddb.Open(ASNPath)
-		if err != nil {
-			log.Fatalln("Can't load ASN: %s", err.Error())
-		}
-		asnReader = ASNReader{Reader: asn}
-	})
+	asnMu.Lock()
+	defer asnMu.Unlock()
+	return loadASN()
+}
 
+// LookupASN holds the same lock from reader selection through the lookup.
+// A database update cannot unmap a selected reader in between.
+func LookupASN(ip net.IP) (string, string) {
+	asnMu.RLock()
+	if asnReader.Reader != nil || time.Now().Before(asnRetry) {
+		defer asnMu.RUnlock()
+		return asnReader.lookupASN(ip)
+	}
+	asnMu.RUnlock()
+
+	asnMu.Lock()
+	defer asnMu.Unlock()
+	return loadASN().lookupASN(ip)
+}
+
+func loadASN() ASNReader {
+	if asnReader.Reader == nil && !time.Now().Before(asnRetry) {
+		path := C.Path.ASN()
+		reader, err := maxminddb.Open(path)
+		if err != nil {
+			asnRetry = time.Now().Add(30 * time.Second)
+			log.Warnln("Can't load ASN: %s", err)
+		} else {
+			asnReader = ASNReader{Reader: reader}
+		}
+	}
 	return asnReader
 }
 
@@ -91,6 +117,22 @@ func ReloadIP() {
 	mihomoOnce.Reset(&ipOnce)
 }
 
+// ReplaceASN excludes lookups while the memory-mapped file is closed and
+// replaced. The caller must finish downloading and validating it first.
+func ReplaceASN(write func() error) error {
+	asnMu.Lock()
+	defer asnMu.Unlock()
+	if asnReader.Reader != nil {
+		_ = asnReader.Close()
+		asnReader = ASNReader{}
+	}
+	asnRetry = time.Time{}
+	if write != nil {
+		return write()
+	}
+	return nil
+}
+
 func ReloadASN() {
-	mihomoOnce.Reset(&asnOnce)
+	_ = ReplaceASN(nil)
 }

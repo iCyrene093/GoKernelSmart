@@ -83,6 +83,7 @@ const (
 
 // Reload may create groups while another group closes. Never overwrite a live sync.Once.
 var smartInitOnce = atomic.NewPointer(new(sync.Once))
+var smartASNOnce = atomic.NewPointer(new(sync.Once))
 
 var smartPinInstances atomic.Uint64
 
@@ -1147,7 +1148,7 @@ func (s *Smart) getASNCode(metadata *C.Metadata) string {
 			ip = metadata.DstIP
 		}
 
-		asn, aso := mmdb.ASNInstance().LookupASN(ip.AsSlice())
+		asn, aso := mmdb.LookupASN(ip.AsSlice())
 		if asn == "" {
 			metadata.DstIPASN = "unknown"
 		} else {
@@ -2313,13 +2314,15 @@ func (s *Smart) InitSmart() {
 	smartInitOnce.Load().Do(func() {
 		s.startTimedTask(5*time.Minute, checkInterval, "Global orphaned groups Clean up", s.cleanupOrphanedGroups, true)
 		s.startTimedTask(5*time.Second, cacheParamAdjustInterval, "Global cache parameters adjustment", s.store.AdjustCacheParameters, false)
-		// the database belongs to the process, so one load serves every group
-		if s.preferASN {
+	})
+	// A non-ASN group may be parsed first.
+	if s.preferASN {
+		smartASNOnce.Load().Do(func() {
 			if err := geodata.InitASN(); err != nil {
 				log.Warnln("[Smart] Failed to load ASN database: %v", err)
 			}
-		}
-	})
+		})
+	}
 
 	s.startTimedTask(10*time.Minute, cleanupInterval, "Group orphaned nodes clean up", s.cleanupOrphanedNodeCache, true)
 	s.startTimedTask(5*time.Minute, prefetchInterval, "Group targets prefetch", s.runPrefetch, false)
@@ -2559,6 +2562,9 @@ func (s *Smart) Close() error {
 	lightgbm.CloseAllCollectors()
 
 	smartInitOnce.Store(new(sync.Once))
+	if s.preferASN {
+		smartASNOnce.Store(new(sync.Once))
+	}
 
 	return nil
 }
