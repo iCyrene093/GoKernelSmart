@@ -82,7 +82,6 @@ const (
 )
 
 // Reload may create groups while another group closes. Never overwrite a live sync.Once.
-var smartInitOnce = atomic.NewPointer(new(sync.Once))
 var smartASNOnce = atomic.NewPointer(new(sync.Once))
 
 var smartPinInstances atomic.Uint64
@@ -2311,10 +2310,6 @@ func (s *Smart) InitSmart() {
 		ApplyFeedback: s.applyExitFeedback,
 	})
 
-	smartInitOnce.Load().Do(func() {
-		s.startTimedTask(5*time.Minute, checkInterval, "Global orphaned groups Clean up", s.cleanupOrphanedGroups, true)
-		s.startTimedTask(5*time.Second, cacheParamAdjustInterval, "Global cache parameters adjustment", s.store.AdjustCacheParameters, false)
-	})
 	// A non-ASN group may be parsed first.
 	if s.preferASN {
 		smartASNOnce.Load().Do(func() {
@@ -2341,6 +2336,45 @@ func (s *Smart) InitSmart() {
 
 	if s.useLightGBM {
 		s.weightModel = lightgbm.GetModel()
+	}
+	smartMaintenance.Lock()
+	smartMaintenance.groups = append(smartMaintenance.groups, s)
+	smartMaintenance.start()
+	smartMaintenance.Unlock()
+}
+
+// Config parsing starts new groups before the previous ones close. Transfer
+// the two shared tasks only after the old owner has finished its work.
+var smartMaintenance smartTaskOwners
+
+type smartTaskOwners struct {
+	sync.Mutex
+	groups []*Smart
+	owner  *Smart
+}
+
+// The caller holds the maintenance lock. A closing group leaves the list
+// before waiting, so no new task can be added to its WaitGroup.
+func (m *smartTaskOwners) start() {
+	if m.owner != nil || len(m.groups) == 0 {
+		return
+	}
+	s := m.groups[len(m.groups)-1]
+	m.owner = s
+	s.startTimedTask(5*time.Minute, checkInterval, "Global orphaned groups Clean up", s.cleanupOrphanedGroups, true)
+	s.startTimedTask(5*time.Second, cacheParamAdjustInterval, "Global cache parameters adjustment", s.store.AdjustCacheParameters, false)
+}
+
+func (m *smartTaskOwners) remove(s *Smart) {
+	m.Lock()
+	defer m.Unlock()
+	for i, g := range m.groups {
+		if g == s {
+			copy(m.groups[i:], m.groups[i+1:])
+			m.groups[len(m.groups)-1] = nil
+			m.groups = m.groups[:len(m.groups)-1]
+			return
+		}
 	}
 }
 
@@ -2545,6 +2579,7 @@ func (s *Smart) cleanupOrphanedNodeCache() {
 
 func (s *Smart) Close() error {
 	s.pinClosed.Store(true)
+	smartMaintenance.remove(s)
 	if instance := s.pinID.Load(); instance != 0 {
 		s.store.Pins().ClearInstance(instance)
 	}
@@ -2561,7 +2596,12 @@ func (s *Smart) Close() error {
 
 	lightgbm.CloseAllCollectors()
 
-	smartInitOnce.Store(new(sync.Once))
+	smartMaintenance.Lock()
+	if smartMaintenance.owner == s {
+		smartMaintenance.owner = nil
+		smartMaintenance.start()
+	}
+	smartMaintenance.Unlock()
 	if s.preferASN {
 		smartASNOnce.Store(new(sync.Once))
 	}
