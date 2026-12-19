@@ -286,11 +286,9 @@ func (m *Metadata) RuleHost() string {
 // when dialing proxy connection in DNSMapping mode.
 func (m *Metadata) Pure() *Metadata {
 	if (m.DNSMode == DNSMapping || m.DNSMode == DNSHosts) && m.DstIP.IsValid() {
-		smartBlockMu.RLock()
-		copyM := *m
-		smartBlockMu.RUnlock()
+		copyM := m.Clone()
 		copyM.Host = ""
-		return &copyM
+		return copyM
 	}
 
 	return m
@@ -298,9 +296,16 @@ func (m *Metadata) Pure() *Metadata {
 
 func (m *Metadata) Clone() *Metadata {
 	smartBlockMu.RLock()
+	defer smartBlockMu.RUnlock()
 	copyM := *m
-	smartBlockMu.RUnlock()
 	return &copyM
+}
+
+// MarshalJSON snapshots SmartBlock under the same lock as Clone. Connection
+// listings can be encoded while a Smart group or the API is closing a tracker.
+func (m *Metadata) MarshalJSON() ([]byte, error) {
+	type plainMetadata Metadata
+	return json.Marshal((*plainMetadata)(m.Clone()))
 }
 
 // smartBlockMu guards Metadata.SmartBlock. It is the one Metadata field that is written after
@@ -318,8 +323,8 @@ func (m *Metadata) GetSmartBlock() string {
 // SetSmartBlock writes SmartBlock; use it instead of the field for any tracked connection.
 func (m *Metadata) SetSmartBlock(v string) {
 	smartBlockMu.Lock()
+	defer smartBlockMu.Unlock()
 	m.SmartBlock = v
-	smartBlockMu.Unlock()
 }
 
 func (m *Metadata) AddrPort() netip.AddrPort {
