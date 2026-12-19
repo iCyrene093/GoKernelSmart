@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -432,32 +433,50 @@ func newV2(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, ad
 		return sl, nil
 	}
 
-	l, err := lc.Listen(context.Background(), "tcp", config.Listen)
+	l, pc, err := listenV2Sockets(lc, config.Listen, config.UDPMode != "off")
 	if err != nil {
 		return nil, err
 	}
-	sl := &Listener{listener: l, server: srv, addr: config.Listen}
+	sl := &Listener{listener: l, packet: pc, server: srv, addr: config.Listen}
 	if !config.DisableHTTPMask {
 		pub, err := session.PublicKey(config.Key)
 		if err != nil {
-			_ = l.Close()
+			_ = sl.Close()
 			return nil, err
 		}
 		sl.httpht = httpht.NewServer(pub, web)
 		srv.ServeWeb(sl.httpht)
 		go srv.Serve(sl.httpht)
 	}
-	if config.UDPMode != "off" { // on the same port
-		pc, err := lc.ListenPacket(context.Background(), "udp", l.Addr().String())
-		if err != nil {
-			_ = sl.Close()
-			return nil, err
-		}
-		sl.packet = pc
+	if pc != nil {
 		go serveUDP(srv, pc)
 	}
 	go srv.Serve(l)
 	return sl, nil
+}
+
+// A dynamic TCP port can be occupied or reserved for UDP. Acquire both
+// sockets before starting workers and never substitute a configured port.
+func listenV2Sockets(lc C.InboundListenConfig, address string, udp bool) (net.Listener, net.PacketConn, error) {
+	_, port, _ := net.SplitHostPort(address)
+	for attempt := 1; ; attempt++ {
+		l, err := lc.Listen(context.Background(), "tcp", address)
+		if err != nil || !udp {
+			return l, nil, err
+		}
+		pc, err := lc.ListenPacket(context.Background(), "udp", l.Addr().String())
+		if err == nil {
+			return l, pc, nil
+		}
+		_ = l.Close()
+
+		// Windows can report an exclusive UDP bind as access denied. Check
+		// the failing operation instead of matching platform-specific text.
+		var call *os.SyscallError
+		if port != "0" || attempt >= 5 || !errors.As(err, &call) || call.Syscall != "bind" {
+			return nil, nil, err
+		}
+	}
 }
 
 // serveUDP serves native UDP on pc until it is closed.
