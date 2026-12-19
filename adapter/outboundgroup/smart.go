@@ -144,6 +144,7 @@ type Smart struct {
 }
 
 type dialResult struct {
+	metadata    *C.Metadata
 	proxyIndex  int
 	conn        C.Conn
 	connectTime int64
@@ -364,11 +365,14 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			}
 			ctxDial, cancel := context.WithTimeout(ctx, timeout)
 			start := time.Now()
+			// A failed resolver must not choose the address for the next outbound.
+			before := metadata.Clone()
 			pc, err = proxy.ListenPacketContext(ctxDial, metadata)
 			cancel()
 			connectTime := time.Since(start).Milliseconds()
 
 			if err != nil {
+				*metadata = *before
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
@@ -383,11 +387,24 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				continue
 			}
 
-			if !plan.keepPin && (winner != proxy || plan.refresh) {
+			var feedback func(bool)
+			// DNS and HTTPS over UDP normally require a reply. Opening the
+			// socket alone tells us nothing about the remote path.
+			if !plan.keepPin && (metadata.DstPort == 53 || metadata.DstPort == 443) && !plan.pin.Empty() {
+				pin, generation := plan.pin, plan.generation
+				member, target := plan.memberID(proxy), metadata.WildcardTarget
+				feedback = func(replied bool) {
+					if replied {
+						s.publishPin(pin, generation, member, proxy, C.UDP, target)
+					} else if s.pinPlanCurrent(generation) {
+						s.store.Pins().NoReply(pin, member, time.Now())
+					}
+				}
+			} else if !plan.keepPin && (winner != proxy || plan.refresh) {
 				s.publishPin(plan.pin, plan.generation, plan.memberID(proxy), proxy, C.UDP, metadata.WildcardTarget)
 			}
 			s.onDialSuccess()
-			return s.WrapPacketConnWithMetric(pc, proxy, metadata, connectTime), nil
+			return s.wrapPacketConnWithMetric(pc, proxy, metadata, connectTime, feedback), nil
 		}
 
 		if singleProxyRetry {
@@ -418,9 +435,13 @@ func (s *Smart) ParallelDialContext(ctx context.Context, proxies []C.Proxy, meta
 	results := make(chan dialResult, n)
 
 	for i := 0; i < n; i++ {
+		// A losing dial may still be running after the winner is tracked.
+		// Give each outbound its own copy before launching any asynchronous work.
+		attempt := metadata.Clone()
 		go func(proxyIndex int) {
-			conn, connectTime, err := singleDialFunc(childCtx, proxies[proxyIndex], metadata, start)
+			conn, connectTime, err := singleDialFunc(childCtx, proxies[proxyIndex], attempt, start)
 			results <- dialResult{
+				metadata:    attempt,
 				proxyIndex:  proxyIndex,
 				conn:        conn,
 				connectTime: connectTime,
@@ -446,6 +467,7 @@ func (s *Smart) ParallelDialContext(ctx context.Context, proxies []C.Proxy, meta
 			if res.error == nil {
 				cancel()
 				drainRemaining(n - received - 1)
+				*metadata = *res.metadata
 				return proxies[res.proxyIndex], res.conn, res.connectTime, nil
 			}
 			errs = append(errs, res.error)
@@ -541,12 +563,10 @@ func smartDialBatchBounds(total, iteration int, pinned bool) (begin, end int) {
 	return begin, end
 }
 
-func failLookupTargets(metadata *C.Metadata, isUDP bool) (string, []string) {
-	expected := []string{metadata.SmartTarget}
-	if isUDP {
-		expected = append(expected, smart.NetScopedTarget(metadata.SmartTarget, true))
-	}
-	return smart.NetScopedTarget(metadata.WildcardTarget, isUDP), expected
+// Match the keys used by markNodeFailure. Including the unscoped rule
+// on a UDP lookup would also exclude nodes that failed only on TCP.
+func failLookupTargets(metadata *C.Metadata, isUDP bool) (string, string) {
+	return smart.NetScopedTarget(metadata.WildcardTarget, isUDP), smart.NetScopedTarget(metadata.SmartTarget, isUDP)
 }
 
 func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
@@ -621,6 +641,10 @@ func (s *Smart) wrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 }
 
 func (s *Smart) WrapPacketConnWithMetric(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64) C.PacketConn {
+	return s.wrapPacketConnWithMetric(pc, proxy, metadata, connectTime, nil)
+}
+
+func (s *Smart) wrapPacketConnWithMetric(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, feedback func(bool)) C.PacketConn {
 	s.exitWatch.EnsureLoaded(proxy.Name())
 	if region, asn := s.exitWatch.Label(metadata.WildcardTarget, proxy.Name()); region != "" || asn != "" {
 		metadata.ExitGeoIP = region
@@ -637,9 +661,12 @@ func (s *Smart) WrapPacketConnWithMetric(pc C.PacketConn, proxy C.Proxy, metadat
 	pc = callback.NewErrorCallBackPacketConn(pc, &observedReadErr, &observedWriteErr)
 	pc = callback.NewFirstReadCallBackPacketConn(pc, func(latency int64) {
 		udpLatency.Store(latency)
+		if feedback != nil {
+			feedback(true)
+		}
 	})
 
-	return s.registerPacketClosureMetricsCallback(pc, proxy, metadata, connectTime, &udpLatency, &observedReadErr, &observedWriteErr)
+	return s.registerPacketClosureMetricsCallback(pc, proxy, metadata, connectTime, &udpLatency, &observedReadErr, &observedWriteErr, feedback)
 }
 
 func (s *Smart) Set(name string) error {
@@ -735,8 +762,8 @@ func (s *Smart) Proxies() []C.Proxy {
 
 func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinned C.Proxy, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) ([]C.Proxy, bool) {
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
-	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
-	wtFailNodes, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
+	lookupTarget, ruleTarget := failLookupTargets(metadata, isUDP)
+	wtFailNodes, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), ruleTarget)
 	now := time.Now()
 	s.exitWatch.Backfill(s.ctx, wildcardTarget, all)
 
@@ -1682,7 +1709,7 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 	})
 }
 
-func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, udpLatency *atomic.Int64, observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.PacketConn {
+func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, udpLatency *atomic.Int64, observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error], feedback func(bool)) C.PacketConn {
 	return callback.NewCloseCallbackPacketConn(pc, func() {
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
 		if tracker != nil {
@@ -1697,9 +1724,17 @@ func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Pr
 			if closeErr == nil {
 				closeErr = observedWriteErr.Load()
 			}
-			// a connection the group closed on purpose is not a transfer failure
-			if metadata.GetSmartBlock() == "degraded" {
-				closeErr = nil
+			block := metadata.GetSmartBlock()
+			if block == "degraded" {
+				return
+			}
+			// A one-way UDP flow is neither evidence of a working return path
+			// nor a transport error. Preserve explicit user blocks and real errors.
+			if closeErr == nil && downloadTotal == 0 && block != "blocked" {
+				if feedback != nil && uploadTotal > 0 && connectionDuration >= stalledConnectionGrace.Milliseconds() {
+					feedback(false)
+				}
+				return
 			}
 
 			s.recordConnectionStatsAsync(metadata, proxy, connectTime, udpLatency.Load(),
@@ -1936,8 +1971,8 @@ func (s *Smart) checkBlockedNodes() {
 // readTargetState reads one snapshot for the judgement of a finished connection: the host
 // failure view of the target and the exit suspicion of the node.
 func (s *Smart) readTargetState(metadata *C.Metadata, proxyName string) targetState {
-	lookupTarget, extraTargets := failLookupTargets(metadata, metadata.NetWork == C.UDP)
-	failNodes, blocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
+	lookupTarget, ruleTarget := failLookupTargets(metadata, metadata.NetWork == C.UDP)
+	failNodes, blocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), ruleTarget)
 	return targetState{
 		failNodes: failNodes,
 		blocked:   blocked,

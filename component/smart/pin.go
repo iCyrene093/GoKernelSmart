@@ -31,19 +31,23 @@ type PinGeneration struct {
 // PinAttempt captures a version of the entry before any network operation.
 // Winner is an index in the captured membership plus one. Zero is unpinned.
 type PinAttempt struct {
-	Winner     uint32
-	Expired    bool
-	Candidates []string
-	key        PinKey
-	cell       *pinCell
-	revision   uint64
+	Winner       uint32
+	Deprioritize uint32
+	Expired      bool
+	Candidates   []string
+	key          PinKey
+	cell         *pinCell
+	revision     uint64
 }
+
+func (p PinAttempt) Empty() bool { return p.cell == nil }
 
 type pinCell struct {
 	generation PinGeneration
 	order      uint64
 	revision   uint64
 	winner     uint32
+	unanswered uint32
 	expires    time.Time
 	candidates []string
 	refreshing bool
@@ -100,13 +104,18 @@ func (c *PinCache) Peek(key PinKey, generation PinGeneration, now time.Time) Pin
 }
 
 func pinAttempt(key PinKey, cell *pinCell, now time.Time) PinAttempt {
+	var deprioritize uint32
+	if now.Before(cell.expires) {
+		deprioritize = cell.unanswered
+	}
 	return PinAttempt{
-		Winner:     cell.winner,
-		Expired:    cell.winner != 0 && !now.Before(cell.expires),
-		Candidates: cell.candidates,
-		key:        key,
-		cell:       cell,
-		revision:   cell.revision,
+		Deprioritize: deprioritize,
+		Winner:       cell.winner,
+		Expired:      cell.winner != 0 && !now.Before(cell.expires),
+		Candidates:   cell.candidates,
+		key:          key,
+		cell:         cell,
+		revision:     cell.revision,
 	}
 }
 
@@ -132,11 +141,32 @@ func (c *PinCache) Publish(attempt PinAttempt, winner uint32, now time.Time) boo
 		return false
 	}
 	cell.revision++
+	if cell.winner != winner || attempt.Expired {
+		cell.expires = now.Add(c.ttl)
+	}
 	cell.winner = winner
-	cell.expires = now.Add(c.ttl)
+	cell.unanswered = 0
 	cell.candidates = nil
 	cell.refreshing = false
 	return true
+}
+
+// NoReply gives another member a chance on the next request to this UDP
+// endpoint. Never penalize the whole node, or undo a newer reply.
+func (c *PinCache) NoReply(attempt PinAttempt, member uint32, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cell := c.current(attempt)
+	if cell == nil || member == 0 || attempt.key.Network != C.UDP || (cell.winner != 0 && cell.winner != member) {
+		return
+	}
+	cell.revision++
+	cell.winner = 0
+	cell.unanswered = member
+	cell.expires = now.Add(30 * time.Second)
+	cell.candidates = nil
+	cell.refreshing = false
 }
 
 // Reconsider revokes the observed winner and its outstanding refreshes/results

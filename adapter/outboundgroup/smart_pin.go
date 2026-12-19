@@ -147,6 +147,9 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 	}
 
 	proxies, softSkipped := s.filterProxies(metadata, metadata.WildcardTarget, pinned, names, weights, members, maxSelected, isUDP)
+	if id := plan.pin.Deprioritize; id > 0 && id <= uint32(len(members)) && len(proxies) > 1 && proxies[0] == members[id-1] {
+		proxies[0], proxies[1] = proxies[1], proxies[0]
+	}
 	plan.proxies = proxies
 	plan.keepPin = plan.keepPin || (plan.pinned && softSkipped)
 	return plan
