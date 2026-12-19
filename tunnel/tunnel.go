@@ -683,10 +683,13 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 					continue
 				}
 
-				// set target for Smart gorup nodes selected
+				// Preserve the matched rule when Smart derives its effective target.
+				metadata.SmartTarget = ""
+				metadata.SmartRuleTarget = ""
 				if smartRuleType(rule.RuleType()) {
 					if rule.RuleType() != C.GEOIP || !countryCodeRegex.MatchString(rule.Payload()) {
 						metadata.SmartTarget = fmt.Sprintf("%s [%s]", rule.RuleType().String(), rule.Payload())
+						metadata.SmartRuleTarget = metadata.SmartTarget
 					}
 				}
 
@@ -709,8 +712,9 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 					}
 				}
 
-				if ! smart {
+				if !smart {
 					metadata.SmartTarget = ""
+					metadata.SmartRuleTarget = ""
 				} else {
 					metadata.SetSmartBlock("normal")
 				}

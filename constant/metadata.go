@@ -220,6 +220,8 @@ type Metadata struct {
 	ExitGeoIP      string     `json:"exitGeoIP"`      // ExitGeoIP is the region the node chosen by the smart group really lands in
 	ExitIPASN      string     `json:"exitIPASN"`      // ExitIPASN is the network the node chosen by the smart group runs on
 
+	SmartRuleTarget string `json:"-"` // Original rule before Smart derives an ASN or site key.
+
 	RawSrcAddr net.Addr `json:"-"`
 	RawDstAddr net.Addr `json:"-"`
 	// Only domain rule
