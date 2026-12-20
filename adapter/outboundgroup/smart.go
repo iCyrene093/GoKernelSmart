@@ -1687,15 +1687,12 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 				windowStats = s.lossSampler.Consume(source, stats)
 			}
 
+			// A failed upload can close the connection before the first read.
 			var closeErr error
-			if readErr != nil {
-				if readErr == io.EOF {
-					if writeErr != nil && writeErr != io.EOF {
-						closeErr = writeErr
-					}
-				} else {
-					closeErr = readErr
-				}
+			if readErr != nil && readErr != io.EOF {
+				closeErr = readErr
+			} else if writeErr != nil && writeErr != io.EOF {
+				closeErr = writeErr
 			}
 
 			// a connection the group closed on purpose is not a transfer failure
