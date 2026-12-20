@@ -22,6 +22,7 @@ import (
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/tls"
 	D "github.com/miekg/dns"
+	"golang.org/x/sync/semaphore"
 )
 
 const NextProtoDQ = "doq"
@@ -33,6 +34,8 @@ const (
 	// an internal error and is incapable of pursuing the transaction or the
 	// connection.
 	QUICCodeInternalError = quic.ApplicationErrorCode(1)
+	// RFC 9250 section 4.3, DOQ_REQUEST_CANCELLED.
+	doqRequestCancelled = quic.StreamErrorCode(0x3)
 	// QUICKeepAlivePeriod is the value that we pass to *quic.Config and that
 	// controls the period with with keep-alive frames are being sent to the
 	// connection. We set it to 20s as it would be in the quic-go@v0.27.1 with
@@ -57,7 +60,7 @@ type dnsOverQUIC struct {
 	// conn is the current active QUIC connection.  It can be closed and
 	// re-opened when needed.
 	conn   *quic.Conn
-	connMu sync.RWMutex
+	connMu *semaphore.Weighted
 
 	addr           string
 	dialer         *dnsDialer
@@ -71,6 +74,7 @@ var _ dnsClient = (*dnsOverQUIC)(nil)
 // newDoQ returns the DNS-over-QUIC Upstream.
 func newDoQ(addr string, resolver resolver.Resolver, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string) *dnsOverQUIC {
 	doq := &dnsOverQUIC{
+		connMu: semaphore.NewWeighted(1),
 		addr:   addr,
 		dialer: newDNSDialer(resolver, proxyAdapter, proxyName),
 		quicConfig: &quic.Config{
@@ -107,7 +111,7 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
 
 	// Check if there was already an active conn before sending the request.
 	// We'll only attempt to re-connect if there was one.
-	hasConnection := doq.hasConnection()
+	hasConnection := doq.hasConnection(ctx)
 
 	// Make the first attempt to send the DNS query.
 	msg, err = doq.exchangeQUIC(ctx, m)
@@ -120,17 +124,7 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
 	for i := 0; hasConnection && doq.shouldRetry(err) && ctx.Err() == nil && i < 2; i++ {
 		log.Debugln("re-creating the QUIC connection and retrying due to %v", err)
 
-		// Close the active connection to make sure we'll try to re-connect.
-		doq.closeConnWithError(err)
-
-		// Retry sending the request.
 		msg, err = doq.exchangeQUIC(ctx, m)
-	}
-
-	if err != nil {
-		// If we're unable to exchange messages, make sure the connection is
-		// closed and signal about an internal error.
-		doq.closeConnWithError(err)
 	}
 
 	return msg, err
@@ -138,8 +132,8 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
 
 // Close implements the Upstream interface for *dnsOverQUIC.
 func (doq *dnsOverQUIC) Close() (err error) {
-	doq.connMu.Lock()
-	defer doq.connMu.Unlock()
+	_ = doq.connMu.Acquire(context.Background(), 1)
+	defer doq.connMu.Release(1)
 
 	runtime.SetFinalizer(doq, nil)
 
@@ -151,7 +145,7 @@ func (doq *dnsOverQUIC) Close() (err error) {
 }
 
 func (doq *dnsOverQUIC) ResetConnection() {
-	doq.closeConnWithError(nil)
+	doq.closeConnWithError(nil, nil)
 }
 
 // exchangeQUIC attempts to open a QUIC connection, send the DNS message
@@ -173,16 +167,48 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	binary.BigEndian.PutUint16(buf, uint16(len(b)))
 
 	var conn *quic.Conn
-	conn, err = doq.getConnection(ctx, true)
-	if err != nil {
-		return nil, err
+	var stream *quic.Stream
+	for attempt := 0; ; attempt++ {
+		conn, err = doq.getConnection(ctx)
+		if err != nil {
+			return nil, err
+		}
+		stream, err = conn.OpenStreamSync(ctx)
+		if err == nil {
+			break
+		}
+		// Waiting for stream credit can end because only this caller gave up.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		doq.closeConnWithError(conn, err)
+		if attempt != 0 {
+			return nil, err
+		}
 	}
 
-	var stream *quic.Stream
-	stream, err = doq.openStream(ctx, conn)
-	if err != nil {
-		return nil, err
-	}
+	sent := false
+	defer func() {
+		if err == nil {
+			return
+		}
+		// A cancelled request or a reset stream must not tear down other
+		// queries multiplexed on the same QUIC connection.
+		var streamErr *quic.StreamError
+		if ctx.Err() != nil || errors.As(err, &streamErr) {
+			code := quic.StreamErrorCode(QUICCodeInternalError)
+			if ctx.Err() != nil {
+				code = doqRequestCancelled
+				err = ctx.Err()
+			}
+			stream.CancelRead(code)
+			if !sent {
+				stream.CancelWrite(code)
+			}
+			return
+		}
+		doq.closeConnWithError(conn, err)
+	}()
 
 	stop := contextutils.AfterFunc(ctx, func() {
 		_ = stream.SetDeadline(time.Now()) // cancel any read or write operation on this stream
@@ -199,6 +225,7 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	// be sent on that stream. Note, that stream.Close() closes the
 	// write-direction of the stream, but does not prevent reading from it.
 	_ = stream.Close()
+	sent = true
 
 	// -- reading the response ---
 	var respLen uint16
@@ -233,42 +260,28 @@ func (doq *dnsOverQUIC) shouldRetry(err error) (ok bool) {
 	return isQUICRetryError(err)
 }
 
-// getConnection opens or returns an existing *quic.Conn. useCached
-// argument controls whether we should try to use the existing cached
-// connection.  If it is false, we will forcibly create a new connection and
-// close the existing one if needed.
-func (doq *dnsOverQUIC) getConnection(ctx context.Context, useCached bool) (*quic.Conn, error) {
-	var conn *quic.Conn
-	doq.connMu.RLock()
-	conn = doq.conn
-	if conn != nil && useCached {
-		doq.connMu.RUnlock()
-
-		return conn, nil
-	}
-	if conn != nil {
-		// we're recreating the connection, let's create a new one.
-		_ = conn.CloseWithError(QUICCodeNoError, "")
-	}
-	doq.connMu.RUnlock()
-
-	doq.connMu.Lock()
-	defer doq.connMu.Unlock()
-
-	var err error
-	conn, err = doq.openConnection(ctx)
-	if err != nil {
+// Serialize discovery and creation. Concurrent cold queries share one dial.
+func (doq *dnsOverQUIC) getConnection(ctx context.Context) (*quic.Conn, error) {
+	if err := doq.connMu.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
-	doq.conn = conn
-
-	return conn, nil
+	defer doq.connMu.Release(1)
+	if doq.conn != nil {
+		return doq.conn, nil
+	}
+	conn, err := doq.openConnection(ctx)
+	if err == nil {
+		doq.conn = conn
+	}
+	return conn, err
 }
 
 // hasConnection returns true if there's an active QUIC connection.
-func (doq *dnsOverQUIC) hasConnection() (ok bool) {
-	doq.connMu.Lock()
-	defer doq.connMu.Unlock()
+func (doq *dnsOverQUIC) hasConnection(ctx context.Context) bool {
+	if err := doq.connMu.Acquire(ctx, 1); err != nil {
+		return false
+	}
+	defer doq.connMu.Release(1)
 
 	return doq.conn != nil
 }
@@ -290,26 +303,6 @@ func (doq *dnsOverQUIC) resetQUICConfig() {
 
 	doq.quicConfig = doq.quicConfig.Clone()
 	doq.quicConfig.TokenStore = newQUICTokenStore()
-}
-
-// openStream opens a new QUIC stream for the specified connection.
-func (doq *dnsOverQUIC) openStream(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	stream, err := conn.OpenStreamSync(ctx)
-	if err == nil {
-		return stream, nil
-	}
-
-	// We can get here if the old QUIC connection is not valid anymore.  We
-	// should try to re-create the connection again in this case.
-	newConn, err := doq.getConnection(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-	// Open a new stream.
-	return newConn.OpenStreamSync(ctx)
 }
 
 // openConnection opens a new QUIC connection.
@@ -371,15 +364,12 @@ func (doq *dnsOverQUIC) openConnection(ctx context.Context) (quicConn *quic.Conn
 	return quicConn, nil
 }
 
-// closeConnWithError closes the active connection with error to make sure that
-// new queries were processed in another connection.  We can do that in the case
-// of a fatal error.
-func (doq *dnsOverQUIC) closeConnWithError(err error) {
-	doq.connMu.Lock()
-	defer doq.connMu.Unlock()
-
-	if doq.conn == nil {
-		// Do nothing, there's no active conn anyways.
+// A late failure on an old connection must not close its replacement.
+// Only an explicit reset passes a nil connection.
+func (doq *dnsOverQUIC) closeConnWithError(conn *quic.Conn, err error) {
+	_ = doq.connMu.Acquire(context.Background(), 1)
+	defer doq.connMu.Release(1)
+	if doq.conn == nil || (conn != nil && conn != doq.conn) {
 		return
 	}
 
