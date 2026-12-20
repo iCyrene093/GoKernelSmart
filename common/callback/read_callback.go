@@ -16,12 +16,14 @@ type firstReadCallBackConn struct {
 	read     atomic.Bool
 }
 
+// A local deadline may be reset. Leave the first-read observer armed
+// until an actual read result arrives, including on the buffered path.
 func (c *firstReadCallBackConn) Read(b []byte) (n int, err error) {
 	if c.read.Load() {
 		return c.Conn.Read(b)
 	}
 	defer func() {
-		if c.read.CompareAndSwap(false, true) {
+		if !isConnectionLifecycle(err) && c.read.CompareAndSwap(false, true) {
 			c.callback(err)
 		}
 	}()
@@ -33,7 +35,7 @@ func (c *firstReadCallBackConn) ReadBuffer(buffer *buf.Buffer) (err error) {
 		return c.Conn.ReadBuffer(buffer)
 	}
 	defer func() {
-		if c.read.CompareAndSwap(false, true) {
+		if !isConnectionLifecycle(err) && c.read.CompareAndSwap(false, true) {
 			c.callback(err)
 		}
 	}()
