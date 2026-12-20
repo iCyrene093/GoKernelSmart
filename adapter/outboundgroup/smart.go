@@ -250,6 +250,15 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 	if len(plan.proxies) == 0 {
 		return nil, fmt.Errorf("smart group %q: no eligible %s proxy", s.Name(), metadata.NetWork)
 	}
+	// A lazy outbound may fail after DialContext returned a usable handle.
+	// Prefer untried members on this tunnel retry, preserving ties and manual choices.
+	if len(plan.proxies) > 1 {
+		if failures := tunnel.HandshakeFailures(ctx, s.Name()); len(failures) > 0 {
+			sort.SliceStable(plan.proxies, func(i, j int) bool {
+				return failures[plan.proxies[i].Name()] < failures[plan.proxies[j].Name()]
+			})
+		}
+	}
 	winner := plan.pinnedProxy()
 	var failedWinner bool
 	getBatch := func(proxies []C.Proxy, i int, pinned bool) ([]C.Proxy, time.Duration) {
@@ -1687,15 +1696,12 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 				windowStats = s.lossSampler.Consume(source, stats)
 			}
 
+			// A failed upload can close the connection before the first read.
 			var closeErr error
-			if readErr != nil {
-				if readErr == io.EOF {
-					if writeErr != nil && writeErr != io.EOF {
-						closeErr = writeErr
-					}
-				} else {
-					closeErr = readErr
-				}
+			if readErr != nil && readErr != io.EOF {
+				closeErr = readErr
+			} else if writeErr != nil && writeErr != io.EOF {
+				closeErr = writeErr
 			}
 
 			// a connection the group closed on purpose is not a transfer failure

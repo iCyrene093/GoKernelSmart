@@ -512,6 +512,27 @@ func handleUDPConn(packet C.PacketAdapter) {
 	sender.Send(packet) // nonblocking
 }
 
+type failedHandshakesKey struct{}
+
+// HandshakeFailures counts failed first writes for this inbound connection.
+// Chains run from the leaf outbound to the outermost group.
+func HandshakeFailures(ctx context.Context, group string) map[string]int {
+	chains, _ := ctx.Value(failedHandshakesKey{}).([]C.Chain)
+	var counts map[string]int
+	for _, chain := range chains {
+		for i := 1; i < len(chain); i++ {
+			if chain[i] == group {
+				if counts == nil {
+					counts = make(map[string]int)
+				}
+				counts[chain[i-1]]++
+				break
+			}
+		}
+	}
+	return counts
+}
+
 func handleTCPConn(connCtx C.ConnContext) {
 	if !isHandle(connCtx.Metadata().Type) {
 		_ = connCtx.Conn().Close()
@@ -583,10 +604,14 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	var peekBytes []byte
 	var peekLen int
+	var failedHandshakes []C.Chain
 
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+		if len(failedHandshakes) > 0 {
+			ctx = context.WithValue(ctx, failedHandshakesKey{}, failedHandshakes)
+		}
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
 		if err != nil {
 			return
@@ -610,6 +635,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 			peekBytes, _ = conn.Peek(conn.Buffered())
 			_, err = remoteConn.Write(peekBytes)
 			if err != nil {
+				failedHandshakes = append(failedHandshakes, append(C.Chain(nil), remoteConn.Chains()...))
 				return
 			}
 			if peekLen = len(peekBytes); peekLen > 0 {
