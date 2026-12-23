@@ -312,15 +312,15 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		pin, generation := plan.pin, plan.generation
 		wildcardTarget := metadata.WildcardTarget
 		publish := !plan.keepPin && (winner != p || plan.refresh)
-		fail := winner != nil && p == winner
 		var handshake func(error)
 		if N.NeedHandshake(c) {
 			// A lazy transport has only handed back a handle. Keep just the
 			// result token, not the membership slice, until its first write.
+			canRetry := !plan.keepPin && !pin.Empty() && !lo.Contains(c.Chains(), "REJECT")
 			handshake = func(err error) {
 				if err != nil {
-					if fail && !errors.Is(err, context.Canceled) {
-						s.invalidatePin(pin, generation)
+					if canRetry && !errors.Is(err, context.Canceled) && !tunnel.ShouldStopRetry(err) && s.pinPlanCurrent(generation) {
+						s.store.Pins().HandshakeFailed(pin, member, time.Now())
 					}
 				} else if publish {
 					s.publishPin(pin, generation, member, p, C.TCP, wildcardTarget)

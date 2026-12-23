@@ -154,11 +154,25 @@ func (c *PinCache) Publish(attempt PinAttempt, winner uint32, now time.Time) boo
 // NoReply gives another member a chance on the next request to this UDP
 // endpoint. Never penalize the whole node, or undo a newer reply.
 func (c *PinCache) NoReply(attempt PinAttempt, member uint32, now time.Time) {
+	if attempt.key.Network == C.UDP {
+		c.deprioritize(attempt, member, now)
+	}
+}
+
+// A blocked first write can exhaust the entire tunnel deadline, leaving
+// no opportunity to try a different member until the next TCP connection.
+func (c *PinCache) HandshakeFailed(attempt PinAttempt, member uint32, now time.Time) {
+	if attempt.key.Network == C.TCP {
+		c.deprioritize(attempt, member, now)
+	}
+}
+
+func (c *PinCache) deprioritize(attempt PinAttempt, member uint32, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	cell := c.current(attempt)
-	if cell == nil || member == 0 || attempt.key.Network != C.UDP || (cell.winner != 0 && cell.winner != member) {
+	if cell == nil || member == 0 || (cell.winner != 0 && cell.winner != member) {
 		return
 	}
 	cell.revision++
