@@ -1,6 +1,7 @@
 package outboundgroup
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -50,11 +51,7 @@ func (s *Smart) pinInstance() uint64 {
 	return instance
 }
 
-func (s *Smart) selectProxies(metadata *C.Metadata, touch bool) smartDialPlan {
-	return s.planProxies(metadata, touch, true)
-}
-
-func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDialPlan {
+func (s *Smart) planProxies(ctx context.Context, metadata *C.Metadata, touch, reserve bool) smartDialPlan {
 	var order uint64
 	if reserve {
 		order = s.pinOrder.Add(1)
@@ -62,7 +59,7 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 	if metadata.SmartRuleTarget == "" && smart.IsRuleTarget(metadata.SmartTarget) {
 		metadata.SmartRuleTarget = metadata.SmartTarget
 	}
-	s.classifyTarget(metadata)
+	s.classifyTarget(ctx, metadata)
 
 	members, membership := s.proxySnapshot(touch)
 	policy := s.manualSelection.Load()
@@ -153,6 +150,54 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 	plan.proxies = proxies
 	plan.keepPin = plan.keepPin || (plan.pinned && softSkipped)
 	return plan
+}
+
+// Leave a third of the caller's remaining time for failover. Manual
+// selections and groups with no usable alternative keep the full budget.
+func (p *smartDialPlan) attemptTimeout(ctx context.Context, timeout time.Duration, end int, udp bool, testURL string) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return timeout
+	}
+	budget := time.Until(deadline) * 2 / 3
+	if timeout <= budget || budget <= 0 {
+		return timeout
+	}
+	if end < len(p.proxies) {
+		return budget
+	}
+	if winner := p.pinnedProxy(); winner != nil && len(p.proxies) == 1 && p.proxies[0] == winner {
+		for _, other := range p.members {
+			if other != winner && (!udp || other.SupportUDP()) && other.AliveForTestUrl(testURL) {
+				return budget
+			}
+		}
+	}
+	return timeout
+}
+
+// A healthy pin deliberately has no padded candidates. Only after a real
+// failure, release that revision and rank the other members of this snapshot.
+func (s *Smart) retryPinned(plan *smartDialPlan, metadata *C.Metadata, failed C.Proxy) {
+	if len(plan.proxies) != 1 || failed != plan.pinnedProxy() || len(plan.members) < 2 || plan.keepPin {
+		return
+	}
+	if !s.pinPlanCurrent(plan.generation) {
+		return
+	}
+	attempt, ok := s.store.Pins().Reconsider(plan.pin, time.Now())
+	if !ok {
+		return
+	}
+	plan.pin = attempt
+	udp := metadata.NetWork == C.UDP
+	names, weights := s.rankedProxies(metadata.SmartTarget, udp)
+	others, _ := s.filterProxies(metadata, metadata.WildcardTarget, nil, names, weights, plan.members, maxSelected, udp)
+	for _, other := range others {
+		if other != failed {
+			plan.proxies = append(plan.proxies, other)
+		}
+	}
 }
 
 func (s *Smart) rankedProxies(target string, udp bool) ([]string, []float64) {

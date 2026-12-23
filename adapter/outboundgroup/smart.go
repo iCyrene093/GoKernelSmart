@@ -246,7 +246,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	plan := s.selectProxies(metadata, true)
+	plan := s.planProxies(ctx, metadata, true, true)
 	if len(plan.proxies) == 0 {
 		return nil, fmt.Errorf("smart group %q: no eligible %s proxy", s.Name(), metadata.NetWork)
 	}
@@ -275,7 +275,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			}
 		}
 
-		return batch, timeout
+		return batch, plan.attemptTimeout(ctx, timeout, end, false, s.testUrl)
 	}
 
 	var finalErr error
@@ -303,6 +303,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			finalErr = err
 			if winner != nil && !errors.Is(err, context.Canceled) && lo.Contains(batch, winner) {
 				failedWinner = true
+				s.retryPinned(&plan, metadata, winner)
 			}
 			continue
 		}
@@ -345,30 +346,23 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	plan := s.selectProxies(metadata, true)
+	plan := s.planProxies(ctx, metadata, true, true)
 	if len(plan.proxies) == 0 {
 		return nil, fmt.Errorf("smart group %q: no eligible %s proxy", s.Name(), metadata.NetWork)
 	}
-	proxies := plan.proxies
 	winner := plan.pinnedProxy()
 	var failedWinner bool
 
-	limit := len(proxies)
-	if limit > maxSelected {
-		limit = maxSelected
-	}
-
-	singleProxyRetry := (len(proxies) == 1)
-
-	for i := 0; i < limit; i++ {
-		proxy := proxies[i]
+	for i := 0; i < len(plan.proxies) && i < maxSelected; i++ {
+		proxy := plan.proxies[i]
 		attempts := 1
-		if singleProxyRetry {
+		if len(plan.proxies) == 1 {
 			attempts = maxRetries
 		}
 
 		for a := 0; a < attempts; a++ {
 			timeout := s.dialTimeout(metadata, proxy, C.DefaultUDPTimeout)
+			timeout = plan.attemptTimeout(ctx, timeout, i+1, true, s.testUrl)
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -390,8 +384,14 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				}
 				finalErr = err
 				if !errors.Is(err, context.Canceled) {
-					failedWinner = failedWinner || (winner != nil && proxy == winner)
 					s.recordConnectionStatsAsync(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+					if winner != nil && proxy == winner {
+						failedWinner = true
+						s.retryPinned(&plan, metadata, proxy)
+						if len(plan.proxies) > 1 {
+							break
+						}
+					}
 				}
 				continue
 			}
@@ -415,17 +415,13 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			s.onDialSuccess()
 			return s.wrapPacketConnWithMetric(pc, proxy, metadata, connectTime, feedback), nil
 		}
-
-		if singleProxyRetry {
-			break
-		}
 	}
 
 	if failedWinner {
 		s.invalidatePin(plan.pin, plan.generation)
 	}
 
-	s.groupDialFailed(proxies, finalErr)
+	s.groupDialFailed(plan.proxies, finalErr)
 
 	return nil, finalErr
 }
@@ -433,7 +429,11 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 // ref: component/dialer/dialer.go parallelDialContext
 func (s *Smart) ParallelDialContext(ctx context.Context, proxies []C.Proxy, metadata *C.Metadata, start time.Time, singleDialFunc func(context.Context, C.Proxy, *C.Metadata, time.Time) (C.Conn, int64, error)) (C.Proxy, C.Conn, int64, error) {
 	if len(proxies) == 1 {
+		before := metadata.Clone()
 		conn, connectTime, err := singleDialFunc(ctx, proxies[0], metadata, start)
+		if err != nil {
+			*metadata = *before
+		}
 		return proxies[0], conn, connectTime, err
 	}
 
@@ -520,6 +520,11 @@ func (s *Smart) dialTimeout(metadata *C.Metadata, proxy C.Proxy, max time.Durati
 		return max
 	}
 	timeout := time.Duration(float64(historyConnectTime)*connectThreshold) * time.Millisecond
+	// UDP socket creation and lazy handshakes can take only a millisecond.
+	// Such samples must not reduce a subsequent TCP dial to a few milliseconds.
+	if timeout < time.Second {
+		timeout = time.Second
+	}
 	if timeout > max {
 		return max
 	}
@@ -583,7 +588,7 @@ func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	if metadata == nil {
 		proxies = s.GetProxies(touch)
 	} else {
-		proxies = s.planProxies(metadata, touch, false).proxies
+		proxies = s.planProxies(context.Background(), metadata, touch, false).proxies
 	}
 	if len(proxies) == 0 {
 		return nil
@@ -993,8 +998,8 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 	return selected, softSkipped
 }
 
-func (s *Smart) classifyTarget(metadata *C.Metadata) {
-	asnNumber := s.getASNCode(metadata)
+func (s *Smart) classifyTarget(ctx context.Context, metadata *C.Metadata) {
+	asnNumber := s.getASNCode(ctx, metadata)
 	dstIP := ""
 	if metadata.Host == "" {
 		dstIP = metadata.DstIP.String()
@@ -1126,7 +1131,7 @@ func (s *Smart) applyPolicyPriority(policyPriority string) {
 	}
 }
 
-func (s *Smart) getASNCode(metadata *C.Metadata) string {
+func (s *Smart) getASNCode(ctx context.Context, metadata *C.Metadata) string {
 	if metadata.DstIPASN == "unknown" {
 		return ""
 	}
@@ -1137,7 +1142,13 @@ func (s *Smart) getASNCode(metadata *C.Metadata) string {
 		}
 		var ip netip.Addr
 		if metadata.Host != "" && !metadata.Resolved() {
-			ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+			// ASN enrichment is optional. A slow local resolver must not
+			// consume the dial deadline of a remote-resolving proxy.
+			budget := time.Second
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline)/4 < budget {
+				budget = time.Until(deadline) / 4
+			}
+			ctx, cancel := context.WithTimeout(ctx, budget)
 			defer cancel()
 			var err error
 			ip, err = resolver.ResolveIP(ctx, metadata.Host)
@@ -1449,7 +1460,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	cacheKey := smart.FormatDBKey(smart.KeyTypeStats, s.configName, s.Name(), target, proxyName)
 	var asnNumber string
 	if !isHealthCheck {
-		asnNumber = s.getASNCode(metadata)
+		asnNumber = s.getASNCode(s.ctx, metadata)
 	}
 	priorityFactor := s.getPriorityFactor(proxyName)
 
