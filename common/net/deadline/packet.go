@@ -3,7 +3,6 @@ package deadline
 import (
 	"net"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/net/packet"
@@ -21,18 +20,14 @@ type readResult struct {
 
 type NetPacketConn struct {
 	net.PacketConn
-	mu           sync.Mutex
-	deadline     time.Time
-	pipeDeadline PipeDeadline
-	disablePipe  bool
-	inRead       int
-	resultCh     chan *readResult
+	readDeadline
+	resultCh chan *readResult
 }
 
 func NewNetPacketConn(pc net.PacketConn) net.PacketConn {
 	npc := &NetPacketConn{
 		PacketConn:   pc,
-		pipeDeadline: MakePipeDeadline(),
+		readDeadline: readDeadline{timer: MakePipeDeadline()},
 		resultCh:     make(chan *readResult, 1),
 	}
 	npc.resultCh <- nil
@@ -72,7 +67,7 @@ func NewNetPacketConn(pc net.PacketConn) net.PacketConn {
 func (c *NetPacketConn) nextRead() (result *readResult, start bool) {
 	select {
 	case result = <-c.resultCh:
-	case <-c.pipeDeadline.Wait():
+	case <-c.timer.Wait():
 		return &readResult{err: os.ErrDeadlineExceeded}, false
 	}
 	if result != nil {
@@ -80,21 +75,12 @@ func (c *NetPacketConn) nextRead() (result *readResult, start bool) {
 		return result, false
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.disablePipe && !c.deadline.IsZero() {
+	if c.beginRead() {
 		// Keep the slot until the background reader publishes its result.
 		return nil, true
 	}
-	c.inRead++
 	c.resultCh <- nil
 	return nil, false
-}
-
-func (c *NetPacketConn) endRead() {
-	c.mu.Lock()
-	c.inRead--
-	c.mu.Unlock()
 }
 
 func (c *NetPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
@@ -123,22 +109,16 @@ func (c *NetPacketConn) pipeReadFrom(size int) {
 }
 
 func (c *NetPacketConn) SetDeadline(t time.Time) error {
-	if err := c.SetReadDeadline(t); err != nil {
-		return err
+	if c.set(t) {
+		return c.PacketConn.SetDeadline(t)
 	}
 	return c.PacketConn.SetWriteDeadline(t)
 }
 
 func (c *NetPacketConn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	if c.disablePipe || c.inRead > 0 {
-		c.disablePipe = true
-		c.mu.Unlock()
+	if c.set(t) {
 		return c.PacketConn.SetReadDeadline(t)
 	}
-	c.deadline = t
-	c.pipeDeadline.Set(t)
-	c.mu.Unlock()
 	return nil
 }
 
@@ -154,9 +134,7 @@ func (c *NetPacketConn) ReaderReplaceable() bool {
 	default:
 		return false // pipe reading
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.disablePipe || c.deadline.IsZero()
+	return c.replaceable()
 }
 
 func (c *NetPacketConn) WriterReplaceable() bool {
