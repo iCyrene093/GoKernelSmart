@@ -2033,11 +2033,10 @@ func (s *Smart) checkNodeQuality(state targetState, metadata *C.Metadata, proxy 
 		return q.weight, true, true, blockCodeStalled
 	}
 
-	// a suspected exit re-checks the suspicion: it carries traffic only when the rest failed;
-	// a connection that downloaded almost nothing may have been answered by an error page
+	// An HTTPS probe cannot establish the health of a UDP path or another port.
 	eligible := smart.ResponseProbeEligible(metadata, q.downloadMB, metadata.NetWork == C.UDP)
-	if state.suspected || eligible {
-		s.probeAfterClose(metadata, proxy, eligible)
+	if (q.uploadMB > 0 || q.downloadMB > 0) && (eligible || (state.suspected && smart.CanProbeHTTPS(metadata))) {
+		s.probeAfterClose(metadata, proxy, q.downloadMB > 0)
 		return q.weight, false, false, 0
 	}
 
@@ -2185,7 +2184,7 @@ sendLoop:
 
 // The caller holds membership while scheduling the probe. Its result checks
 // membership again under the same barrier after the network request.
-func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bool) {
+func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, receivedData bool) {
 	now := time.Now()
 	nodeName := proxy.Name()
 	// This throttle describes work in flight for one outbound, not the history
@@ -2199,7 +2198,7 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 		return
 	}
 	if !s.probeThrottle.AllowNode(metadata.WildcardTarget, instance, now) {
-		if eligible {
+		if !receivedData {
 			reason := ""
 			if s.probeThrottle.PendingFor(metadata.WildcardTarget, instance, now) > stalledProbeGrace {
 				reason = "stalled probe"
@@ -2229,6 +2228,9 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 		defer s.probeThrottle.ClearPending(clone.WildcardTarget, instance)
 
 		verdict := s.probeVerdict(proxy, clone.Host)
+		if receivedData {
+			verdict = verdict.AfterData()
+		}
 		s.commitCloseProbe(proxy, clone, nodeName, instance, verdict)
 	}()
 }

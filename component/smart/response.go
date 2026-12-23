@@ -39,6 +39,8 @@ const (
 	probeMaxBlockTTL = 30 * time.Minute
 
 	ReasonForbidden     = "forbidden"
+	reasonProbeTimeout  = "probe timed out"
+	reasonOverloaded    = "overloaded"
 	ReasonOriginError   = "origin error"
 	ReasonEdgeError     = "edge error"
 	ReasonCertAuthority = "unknown certificate authority"
@@ -179,7 +181,7 @@ func ClassifyResponse(status int, header http.Header, body []byte, now time.Time
 		return ignore("method not allowed")
 	case status >= 500:
 		if _, ok := parseRetryAfter(header.Get("Retry-After"), now); ok {
-			return record(rateLimitTTL(header, now), "overloaded")
+			return record(rateLimitTTL(header, now), reasonOverloaded)
 		}
 		if isEdgeAnswer(body) {
 			return record(probeTransientBlockTTL, ReasonEdgeError)
@@ -190,6 +192,19 @@ func ClassifyResponse(status int, header http.Header, body []byte, now time.Time
 	default:
 		return ignore("unknown status")
 	}
+}
+
+// AfterData keeps explicit restrictions and recovery evidence. An independent
+// robots.txt failure alone cannot establish that a data-bearing flow stalled.
+func (v Verdict) AfterData() Verdict {
+	if v.Unproven {
+		return ignore(v.Reason)
+	}
+	switch v.Reason {
+	case ReasonForbidden, ReasonOriginError, ReasonEdgeError, reasonProbeTimeout, reasonOverloaded:
+		return ignore(v.Reason)
+	}
+	return v
 }
 
 // RegionEvidence reports whether a refusal may be pooled per region: an answer that blames
@@ -215,7 +230,7 @@ func ClassifyProbeError(err error) Verdict {
 		return record(probeDefaultBlockTTL, ReasonCertAuthority)
 	}
 	if isTimeout(err) {
-		return record(probeTransientBlockTTL, "probe timed out")
+		return record(probeTransientBlockTTL, reasonProbeTimeout)
 	}
 	return unproven("probe failed")
 }
@@ -593,11 +608,14 @@ func TryStartProbe() (func(), bool) {
 
 // A connection that downloaded almost nothing may have been answered with an error or limit page.
 func ResponseProbeEligible(metadata *C.Metadata, downloadTotalMB float64, isUDP bool) bool {
-	return !isUDP &&
+	return !isUDP && downloadTotalMB < responseProbeDownloadThresholdMB && CanProbeHTTPS(metadata)
+}
+
+func CanProbeHTTPS(metadata *C.Metadata) bool {
+	return metadata.NetWork == C.TCP &&
 		metadata.Host != "" &&
 		metadata.Type != C.INNER &&
-		metadata.DstPort == 443 &&
-		downloadTotalMB < responseProbeDownloadThresholdMB
+		metadata.DstPort == 443
 }
 
 // API and CDN subdomains answer the root path with a 403 that says nothing about the node.
