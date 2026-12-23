@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/contextutils"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/loopback"
@@ -533,6 +534,29 @@ func HandshakeFailures(ctx context.Context, group string) map[string]int {
 	return counts
 }
 
+// A lazy transport may wait for its peer during the first write. Keep the
+// dial budget active until then, and detach it before handing off to Relay.
+func writeHandshake(ctx context.Context, conn net.Conn, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	closed := make(chan struct{})
+	stop := contextutils.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		close(closed)
+	})
+	_, err := conn.Write(payload)
+	if !stop() {
+		<-closed
+		return ctx.Err()
+	}
+	if err != nil {
+		_ = conn.Close()
+	}
+	return err
+}
+
 func handleTCPConn(connCtx C.ConnContext) {
 	if !isHandle(connCtx.Metadata().Type) {
 		_ = connCtx.Conn().Close()
@@ -620,7 +644,6 @@ func handleTCPConn(connCtx C.ConnContext) {
 		if N.NeedHandshake(remoteConn) {
 			defer func() {
 				if err != nil {
-					_ = remoteConn.Close()
 					for _, chain := range remoteConn.Chains() {
 						if chain == "REJECT" {
 							err = nil
@@ -633,7 +656,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 			peekMutex.Lock()
 			defer peekMutex.Unlock()
 			peekBytes, _ = conn.Peek(conn.Buffered())
-			_, err = remoteConn.Write(peekBytes)
+			err = writeHandshake(ctx, remoteConn, peekBytes)
 			if err != nil {
 				failedHandshakes = append(failedHandshakes, append(C.Chain(nil), remoteConn.Chains()...))
 				return
