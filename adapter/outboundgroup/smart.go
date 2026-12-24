@@ -27,6 +27,7 @@ import (
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/geodata"
+	"github.com/metacubex/mihomo/component/loopback"
 	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -70,6 +71,7 @@ const (
 	stalledProbeGrace      = 2 * time.Second
 	stalledConnectionGrace = 4 * time.Second
 	stalledProbeTTL        = 2 * time.Minute
+	failedDialTTL          = 2 * time.Minute
 	udpFailureTTL          = 3 * time.Minute
 
 	asnDiversityCacheLimit = 4096
@@ -137,6 +139,7 @@ type Smart struct {
 	asnRule           xsync.Map[string, string]
 	siteKeyCache      xsync.Map[string, bool]
 
+	floodMu       sync.RWMutex // held for reading while a record is written
 	suppressStats atomic.Bool
 	suppressCount atomic.Int64
 	suppressLast  atomic.Int64
@@ -146,7 +149,8 @@ type Smart struct {
 
 	exitWatch *smart.ExitWatcher
 
-	lastWorking atomic.TypedValue[string] // member of the last confirmed connection
+	lastWorking atomic.TypedValue[string]    // member of the last confirmed connection
+	failedDials xsync.Map[string, time.Time] // see recentlyFailed
 }
 
 type dialResult struct {
@@ -284,6 +288,11 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		return batch, plan.attemptTimeout(ctx, timeout, end, false, s.testUrl)
 	}
 
+	failures := &dialFailures{}
+	dial := func(ctx context.Context, proxy C.Proxy, metadata *C.Metadata, start time.Time) (C.Conn, int64, error) {
+		return s.singleDialContext(ctx, proxy, metadata, start, failures)
+	}
+
 	var finalErr error
 	for i := 0; i < maxRetries; i++ {
 		batch, timeout := getBatch(plan.proxies, i, plan.pinned)
@@ -300,7 +309,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		}
 		ctxDial, cancel := context.WithTimeout(ctx, timeout)
 		start := time.Now()
-		p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
+		p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, start, dial)
 		cancel()
 
 		if err != nil {
@@ -315,13 +324,20 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				failedWinner = failedWinner || (winner != nil && lo.Contains(batch, winner) && time.Since(start) >= minDialEvidence)
 				break
 			}
-			if tunnel.ShouldStopRetry(err) {
+			if errors.Is(err, loopback.ErrReject) {
 				return nil, err
 			}
-			finalErr = err
+			// A lookup error can concern the server of one member only, so the
+			// others are still tried. Returning it stops the retries of the tunnel.
+			if finalErr == nil || !tunnel.ShouldStopRetry(err) {
+				finalErr = err
+			}
 			if winner != nil && !errors.Is(err, context.Canceled) && lo.Contains(batch, winner) {
 				failedWinner = true
 				s.retryPinned(&plan, metadata, winner)
+			}
+			if tunnel.ShouldStopRetry(err) && len(plan.proxies) == 1 {
+				break
 			}
 			continue
 		}
@@ -336,6 +352,10 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			// result token, not the membership slice, until its first write.
 			canRetry := !plan.keepPin && !pin.Empty() && !lo.Contains(c.Chains(), "REJECT")
 			handshake = func(err error) {
+				failures.settle(err == nil)
+				if err == nil {
+					s.failedDials.Delete(p.Name())
+				}
 				if err != nil {
 					if canRetry && !errors.Is(err, context.Canceled) && !tunnel.ShouldStopRetry(err) && s.pinPlanCurrent(generation) {
 						s.store.Pins().HandshakeFailed(pin, member, time.Now())
@@ -344,18 +364,68 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 					s.publishPin(pin, generation, member, p, C.TCP, wildcardTarget)
 				}
 			}
-		} else if publish {
-			s.publishPin(pin, generation, member, p, C.TCP, wildcardTarget)
+		} else {
+			failures.settle(true)
+			s.failedDials.Delete(p.Name())
+			if publish {
+				s.publishPin(pin, generation, member, p, C.TCP, wildcardTarget)
+			}
 		}
 		s.onDialSuccess()
 		return s.wrapConnWithMetric(c, p, metadata, connectTime, handshake), nil
 	}
 
+	failures.settle(false)
 	if failedWinner {
 		s.invalidatePin(plan.pin, plan.generation)
 	}
-	s.groupDialFailed(plan.proxies, finalErr)
+	s.groupDialFailed(plan.proxies, metadata, finalErr)
 	return nil, finalErr
+}
+
+// dialFailures holds the members that failed until the outcome of the dial is
+// known. Another member that worked proves the failure was the node's own. If
+// none did, the local network may be down, and good nodes must not be excluded
+// for long because of that.
+type dialFailures struct {
+	mu      sync.Mutex
+	settled bool
+	worked  bool
+	pending []func(worked bool)
+}
+
+func (t *dialFailures) add(record func(worked bool)) {
+	t.mu.Lock()
+	if !t.settled {
+		t.pending = append(t.pending, record)
+		t.mu.Unlock()
+		return
+	}
+	worked := t.worked
+	t.mu.Unlock()
+	record(worked)
+}
+
+func (t *dialFailures) settle(worked bool) {
+	t.mu.Lock()
+	if t.settled {
+		t.mu.Unlock()
+		return
+	}
+	t.settled, t.worked = true, worked
+	pending := t.pending
+	t.pending = nil
+	t.mu.Unlock()
+	for _, record := range pending {
+		record(worked)
+	}
+}
+
+// recentlyFailed reports a member that failed a dial in which no other member
+// worked either. New destinations try it last for a short time.
+func (s *Smart) recentlyFailed(name string, now time.Time) bool {
+	at, ok := s.failedDials.Load(name)
+	return ok && now.Sub(at) < failedDialTTL
 }
 
 func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
@@ -407,12 +477,18 @@ dial:
 					}
 					break dial
 				}
-				if tunnel.ShouldStopRetry(err) {
+				if errors.Is(err, loopback.ErrReject) {
 					return nil, err
 				}
-				finalErr = err
+				unresolved := tunnel.ShouldStopRetry(err)
+				if finalErr == nil || !unresolved {
+					finalErr = err
+				}
 				if !errors.Is(err, context.Canceled) {
-					s.recordConnectionStatsAsync(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+					// The destination may be what cannot be resolved.
+					if !unresolved {
+						s.recordConnectionStatsAsync(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+					}
 					if winner != nil && proxy == winner {
 						failedWinner = true
 						s.retryPinned(&plan, metadata, proxy)
@@ -420,6 +496,9 @@ dial:
 							break
 						}
 					}
+				}
+				if unresolved {
+					break
 				}
 				continue
 			}
@@ -449,7 +528,9 @@ dial:
 		s.invalidatePin(plan.pin, plan.generation)
 	}
 
-	s.groupDialFailed(plan.proxies, finalErr)
+	if !tunnel.ShouldStopRetry(finalErr) {
+		s.groupDialFailed(plan.proxies, metadata, finalErr)
+	}
 
 	return nil, finalErr
 }
@@ -544,22 +625,34 @@ func (s *Smart) ParallelDialContext(ctx context.Context, proxies []C.Proxy, meta
 	return nil, nil, 0, os.ErrDeadlineExceeded
 }
 
-func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *C.Metadata, start time.Time) (c C.Conn, connectTime int64, err error) {
+func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *C.Metadata, start time.Time, failures *dialFailures) (c C.Conn, connectTime int64, err error) {
 	c, err = proxy.DialContext(ctx, metadata)
 	connectTime = time.Since(start).Milliseconds()
 
 	if err != nil {
-		// errors that stop the retry loop are not recorded as node failures
-		if tunnel.ShouldStopRetry(err) {
+		if errors.Is(err, loopback.ErrReject) {
 			return nil, connectTime, err
 		}
+		// Only an L3 outbound looks up the destination itself. A lookup error of
+		// any other outbound concerns the address of its own server.
+		unresolved := tunnel.ShouldStopRetry(err) && proxy.IsL3Protocol(metadata)
 		// A losing dial is canceled and says nothing about its node, but a node that
 		// let a fair attempt time out must be learned like any other failure.
 		// Otherwise every new destination waits for it again.
-		if !errors.Is(err, context.Canceled) && (ctx.Err() == nil ||
-			(errors.Is(ctx.Err(), context.DeadlineExceeded) && time.Since(start) >= s.dialTimeout(metadata, proxy, maxDialEvidence))) {
+		if errors.Is(err, context.Canceled) {
+			return nil, connectTime, err
+		}
+		if ctx.Err() == nil || (errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+			time.Since(start) >= s.dialTimeout(metadata, proxy, maxDialEvidence)) {
 			// metadata may be re-written by a later retry's selectProxies.
-			s.recordConnectionStatsAsync(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+			failed := metadata.Clone()
+			failures.add(func(worked bool) {
+				if worked {
+					s.recordConnectionStatsAsync(failed, proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+				} else if !unresolved {
+					s.failedDials.Store(proxy.Name(), time.Now())
+				}
+			})
 		}
 		return nil, connectTime, err
 	}
@@ -586,11 +679,15 @@ func (s *Smart) dialTimeout(metadata *C.Metadata, proxy C.Proxy, max time.Durati
 	return timeout
 }
 
-func (s *Smart) groupDialFailed(proxies []C.Proxy, err error) {
+func (s *Smart) groupDialFailed(proxies []C.Proxy, metadata *C.Metadata, err error) {
 	if errors.Is(err, context.Canceled) {
 		return
 	}
+	unresolved := tunnel.ShouldStopRetry(err)
 	for _, p := range proxies {
+		if unresolved && p.IsL3Protocol(metadata) {
+			continue
+		}
 		t := p.Type()
 		if t == C.Direct || t == C.Compatible || t == C.Reject || t == C.Pass || t == C.RejectDrop {
 			continue
@@ -856,6 +953,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 	}
 
 	selected := make([]C.Proxy, 0, minCount+1)
+	var suspects []C.Proxy
 	softSkipped := false
 
 	for i, proxy := range candidates {
@@ -885,6 +983,10 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 			if i == 0 {
 				softSkipped = true
 			}
+			continue
+		}
+		if pinned == nil && s.recentlyFailed(name, now) {
+			suspects = append(suspects, proxy)
 			continue
 		}
 		selected = append(selected, proxy)
@@ -976,6 +1078,10 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 		if s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout) {
 			continue
 		}
+		if s.recentlyFailed(name, now) {
+			suspects = append(suspects, kp.proxy)
+			continue
+		}
 		filtered = append(filtered, kp)
 	}
 
@@ -986,6 +1092,12 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 		if len(selected) >= minCount {
 			break
 		}
+	}
+	for _, p := range suspects {
+		if len(selected) >= minCount {
+			break
+		}
+		selected = append(selected, p)
 	}
 
 	rankedSorted := false
@@ -1033,7 +1145,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 				switch {
 				case p == pinned:
 					return 0
-				case blockedNodes[name] || wtFailNodes[name] != 0:
+				case blockedNodes[name] || wtFailNodes[name] != 0 || s.recentlyFailed(name, now):
 					return 3
 				case name == lastWorking:
 					return 1
@@ -1584,9 +1696,20 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	if isHealthCheck {
 		return
 	}
-	if s.suppressConnectionStats(err) {
+	// Records that passed the check must be written before the flood records are
+	// cleared. A late one would store the exclusions again.
+	s.floodMu.RLock()
+	suppressed, clearRecords := s.suppressConnectionStats(err)
+	if suppressed {
+		s.floodMu.RUnlock()
+		if clearRecords {
+			s.floodMu.Lock()
+			s.store.ClearFloodRecordsByGroup(s.Name(), s.configName)
+			s.floodMu.Unlock()
+		}
 		return
 	}
+	defer s.floodMu.RUnlock()
 
 	lock := smart.GetTargetNodeLock(target, s.Name(), proxyName)
 	lock.Lock()
@@ -1750,11 +1873,11 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 }
 
 // Short-circuit heavy work when recent failures reach the flood threshold.
-func (s *Smart) suppressConnectionStats(err error) bool {
+func (s *Smart) suppressConnectionStats(err error) (suppressed, clearRecords bool) {
 	if err == nil {
 		s.suppressStats.Store(false)
 		s.suppressCount.Store(0)
-		return false
+		return false, false
 	}
 	now := time.Now().Unix()
 	if now-s.suppressLast.Load() > int64(floodWindow.Seconds()) {
@@ -1762,9 +1885,9 @@ func (s *Smart) suppressConnectionStats(err error) bool {
 	}
 	s.suppressLast.Store(now)
 	if s.suppressCount.Add(1) >= floodThreshold && s.suppressStats.CompareAndSwap(false, true) {
-		s.store.ClearFloodRecordsByGroup(s.Name(), s.configName)
+		return true, true
 	}
-	return s.suppressStats.Load()
+	return s.suppressStats.Load(), false
 }
 
 func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.Conn {
