@@ -172,7 +172,19 @@ func (c *PinCache) deprioritize(attempt PinAttempt, member uint32, now time.Time
 	defer c.mu.Unlock()
 
 	cell := c.current(attempt)
-	if cell == nil || member == 0 || (cell.winner != 0 && cell.winner != member) {
+	if cell == nil || member == 0 {
+		return
+	}
+	if cell.winner != 0 && cell.winner != member {
+		// The failed member came from the refreshed candidates of an expired pin.
+		// Return to the previous winner instead of trying it again on every request.
+		if attempt.Expired {
+			cell.revision++
+			cell.unanswered = 0
+			cell.expires = now.Add(c.ttl)
+			cell.candidates = nil
+			cell.refreshing = false
+		}
 		return
 	}
 	cell.revision++

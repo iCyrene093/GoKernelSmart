@@ -8,6 +8,8 @@ import (
 	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
+
+	"github.com/samber/lo"
 )
 
 // The epoch distinguishes a new manual choice even when the name is reused.
@@ -130,6 +132,11 @@ func (s *Smart) planProxies(ctx context.Context, metadata *C.Metadata, touch, re
 			if len(plan.pin.Candidates) != 0 {
 				pinned = nil
 				names = plan.pin.Candidates
+				if name := winner.Name(); !lo.Contains(names, name) {
+					// The list is dialed as is. Keep the member that works now as
+					// the last resort, the ranking may only know unreachable ones.
+					names = append(append(make([]string, 0, len(names)+1), names...), name)
+				}
 				plan.refresh = true
 			} else if reserve && cache.StartRefresh(plan.pin) {
 				target := metadata.SmartTarget
@@ -226,7 +233,14 @@ func (s *Smart) pinPlanCurrent(generation smart.PinGeneration) bool {
 }
 
 func (s *Smart) publishPin(pin smart.PinAttempt, generation smart.PinGeneration, member uint32, proxy C.Proxy, network C.NetWork, wildcardTarget string) {
-	if member == 0 || !proxy.AliveForTestUrl(s.testUrl) || (network == C.UDP && !proxy.SupportUDP()) {
+	if member == 0 || (network == C.UDP && !proxy.SupportUDP()) {
+		return
+	}
+	s.lastWorking.Store(proxy.Name())
+	// While no member passes the health check, one that just worked is the best choice.
+	if !proxy.AliveForTestUrl(s.testUrl) && lo.ContainsBy(s.GetProxies(false), func(p C.Proxy) bool {
+		return p.AliveForTestUrl(s.testUrl)
+	}) {
 		return
 	}
 	// A half-open dial may carry traffic. Its transport success does not prove

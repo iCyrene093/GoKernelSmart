@@ -60,6 +60,10 @@ const (
 	parallelDials           = 5
 	connectThreshold        = 5.0
 
+	// a dial cut short by the caller's deadline is judged only after this long
+	minDialEvidence = time.Second
+	maxDialEvidence = 3 * time.Second
+
 	floodWindow    = 2 * time.Second
 	floodThreshold = 50
 
@@ -141,6 +145,8 @@ type Smart struct {
 	lossSampler   *tcpstats.LossSampler
 
 	exitWatch *smart.ExitWatcher
+
+	lastWorking atomic.TypedValue[string] // member of the last confirmed connection
 }
 
 type dialResult struct {
@@ -286,7 +292,11 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		}
 
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			if finalErr == nil || errors.Is(err, context.Canceled) {
+				return nil, err
+			}
+			finalErr = err
+			break
 		}
 		ctxDial, cancel := context.WithTimeout(ctx, timeout)
 		start := time.Now()
@@ -294,8 +304,16 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		cancel()
 
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if errors.Is(ctxErr, context.Canceled) {
+					return nil, ctxErr
+				}
+				// Unresponsive members use up the whole budget. That is a failed
+				// dial of the group and must still release the pin and count
+				// towards the health check.
+				finalErr = ctxErr
+				failedWinner = failedWinner || (winner != nil && lo.Contains(batch, winner) && time.Since(start) >= minDialEvidence)
+				break
 			}
 			if tunnel.ShouldStopRetry(err) {
 				return nil, err
@@ -353,6 +371,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	winner := plan.pinnedProxy()
 	var failedWinner bool
 
+dial:
 	for i := 0; i < len(plan.proxies) && i < maxSelected; i++ {
 		proxy := plan.proxies[i]
 		attempts := 1
@@ -364,20 +383,29 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			timeout := s.dialTimeout(metadata, proxy, C.DefaultUDPTimeout)
 			timeout = plan.attemptTimeout(ctx, timeout, i+1, true, s.testUrl)
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				if finalErr == nil || errors.Is(err, context.Canceled) {
+					return nil, err
+				}
+				finalErr = err
+				break dial
 			}
 			ctxDial, cancel := context.WithTimeout(ctx, timeout)
 			start := time.Now()
-			// A failed resolver must not choose the address for the next outbound.
-			before := metadata.Clone()
-			pc, err = proxy.ListenPacketContext(ctxDial, metadata)
+			pc, err = listenPacketAttempt(ctxDial, proxy, metadata)
 			cancel()
 			connectTime := time.Since(start).Milliseconds()
 
 			if err != nil {
-				*metadata = *before
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					if errors.Is(ctxErr, context.Canceled) {
+						return nil, ctxErr
+					}
+					finalErr = ctxErr
+					if time.Since(start) >= minDialEvidence {
+						s.recordConnectionStatsAsync(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+						failedWinner = failedWinner || (winner != nil && proxy == winner)
+					}
+					break dial
 				}
 				if tunnel.ShouldStopRetry(err) {
 					return nil, err
@@ -426,17 +454,40 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	return nil, finalErr
 }
 
+// listenPacketAttempt returns once ctx is done even if the outbound does not. A
+// late socket is closed. Only a successful attempt changes metadata, a failed
+// resolver must not choose the address for the next outbound.
+func listenPacketAttempt(ctx context.Context, proxy C.Proxy, metadata *C.Metadata) (C.PacketConn, error) {
+	type result struct {
+		pc  C.PacketConn
+		err error
+	}
+	attempt := metadata.Clone()
+	ch := make(chan result, 1)
+	go func() {
+		pc, err := proxy.ListenPacketContext(ctx, attempt)
+		ch <- result{pc, err}
+	}()
+	select {
+	case res := <-ch:
+		if res.err == nil {
+			*metadata = *attempt
+		}
+		return res.pc, res.err
+	case <-ctx.Done():
+		go func() {
+			if res := <-ch; res.err == nil && res.pc != nil {
+				_ = res.pc.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
+}
+
 // ref: component/dialer/dialer.go parallelDialContext
 func (s *Smart) ParallelDialContext(ctx context.Context, proxies []C.Proxy, metadata *C.Metadata, start time.Time, singleDialFunc func(context.Context, C.Proxy, *C.Metadata, time.Time) (C.Conn, int64, error)) (C.Proxy, C.Conn, int64, error) {
-	if len(proxies) == 1 {
-		before := metadata.Clone()
-		conn, connectTime, err := singleDialFunc(ctx, proxies[0], metadata, start)
-		if err != nil {
-			*metadata = *before
-		}
-		return proxies[0], conn, connectTime, err
-	}
-
+	// A single proxy takes the same path: some outbounds only return after a
+	// timeout of their own, and waiting for that would use up the failover budget.
 	n := len(proxies)
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -502,7 +553,11 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		if tunnel.ShouldStopRetry(err) {
 			return nil, connectTime, err
 		}
-		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+		// A losing dial is canceled and says nothing about its node, but a node that
+		// let a fair attempt time out must be learned like any other failure.
+		// Otherwise every new destination waits for it again.
+		if !errors.Is(err, context.Canceled) && (ctx.Err() == nil ||
+			(errors.Is(ctx.Err(), context.DeadlineExceeded) && time.Since(start) >= s.dialTimeout(metadata, proxy, maxDialEvidence))) {
 			// metadata may be re-written by a later retry's selectProxies.
 			s.recordConnectionStatsAsync(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 		}
@@ -968,6 +1023,30 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 		}
 
 		if len(selected) == 0 {
+			// No member passes the health check, so the delays say nothing. Its URL can
+			// be unreachable while members still work: start from those that did last,
+			// else from a random one. A fixed order would spend the budget of every
+			// connection on the same unresponsive members.
+			lastWorking := s.lastWorking.Load()
+			tier := func(p C.Proxy) int {
+				name := p.Name()
+				switch {
+				case p == pinned:
+					return 0
+				case blockedNodes[name] || wtFailNodes[name] != 0:
+					return 3
+				case name == lastWorking:
+					return 1
+				}
+				return 2
+			}
+			rand.Shuffle(len(ranked), func(i, j int) { ranked[i], ranked[j] = ranked[j], ranked[i] })
+			sort.SliceStable(ranked, func(i, j int) bool {
+				if a, b := tier(ranked[i].proxy), tier(ranked[j].proxy); a != b {
+					return a < b
+				}
+				return hasPriority && ranked[i].key.factor > ranked[j].key.factor
+			})
 			for _, kp := range ranked {
 				p := kp.proxy
 				if wtFailNodes[p.Name()] == blockCodeManual || (isUDP && !p.SupportUDP()) || s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
@@ -983,16 +1062,23 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 
 	if len(selected) < minCount {
 		sortFallback()
-		for _, kp := range ranked {
-			p := kp.proxy
-			if wtFailNodes[p.Name()] == blockCodeManual || !p.AliveForTestUrl(s.testUrl) || (isUDP && !p.SupportUDP()) {
-				continue
+		fallback := func(aliveOnly bool) {
+			for _, kp := range ranked {
+				p := kp.proxy
+				if wtFailNodes[p.Name()] == blockCodeManual || (aliveOnly && !p.AliveForTestUrl(s.testUrl)) || (isUDP && !p.SupportUDP()) {
+					continue
+				}
+				if s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) &&
+					s.exitWatch.AllowFallback(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
+					selected = append(selected, p)
+					return
+				}
 			}
-			if s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) &&
-				s.exitWatch.AllowFallback(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
-				selected = append(selected, p)
-				break
-			}
+		}
+		fallback(true)
+		if len(selected) == 0 {
+			// A failed health check must not leave the target without any member.
+			fallback(false)
 		}
 	}
 	return selected, softSkipped
