@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"net"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -23,6 +24,7 @@ type Server struct {
 	service   resolver.Service
 	tcpServer *D.Server
 	udpServer *D.Server
+	failed    atomic.Bool // couldn't listen, so the next reload has to try again
 }
 
 type serverHandler struct {
@@ -62,7 +64,7 @@ func (s *Server) SetService(service resolver.Service) {
 }
 
 func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
-	if addr == address && service != nil {
+	if addr == address && service != nil && !server.failed.Load() {
 		server.SetService(service)
 		return
 	}
@@ -98,11 +100,13 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 
 	address = addr
 	server = &Server{service: service}
+	server := server
 
 	go func() {
 		p, err := lc.ListenPacket(context.Background(), "udp", addr)
 		if err != nil {
 			log.Errorln("Start DNS server(UDP) error: %s", err.Error())
+			server.failed.Store(true)
 			return
 		}
 
@@ -119,6 +123,7 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 		l, err := lc.Listen(context.Background(), "tcp", addr)
 		if err != nil {
 			log.Errorln("Start DNS server(TCP) error: %s", err.Error())
+			server.failed.Store(true)
 			return
 		}
 
