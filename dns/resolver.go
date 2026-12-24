@@ -47,6 +47,7 @@ type Resolver struct {
 	group                 singleflight.Group[*D.Msg]
 	cache                 dnsCache
 	policy                []dnsPolicy
+	policyClients         []dnsClient // clients that only exist because of policy
 	defaultResolver       *Resolver
 }
 
@@ -408,6 +409,9 @@ func (r *Resolver) ResetConnection() {
 		for _, c := range r.fallback {
 			c.ResetConnection()
 		}
+		for _, c := range r.policyClients {
+			c.ResetConnection()
+		}
 		if dr := r.defaultResolver; dr != nil {
 			dr.ResetConnection()
 		}
@@ -572,7 +576,8 @@ func NewResolver(config Config) (rs Resolvers) {
 		return
 	}
 
-	makePolicy := func(policies []Policy) (dnsPolicies []dnsPolicy) {
+	makePolicy := func(policies []Policy) (dnsPolicies []dnsPolicy, clients []dnsClient) {
+		known := len(nameServerCache)
 		var triePolicy *trie.DomainTrie[[]dnsClient]
 		insertPolicy := func(policy dnsPolicy) {
 			if triePolicy != nil {
@@ -598,6 +603,9 @@ func NewResolver(config Config) (rs Resolvers) {
 			}
 		}
 		insertPolicy(nil)
+		for _, nsc := range nameServerCache[known:] {
+			clients = append(clients, nsc.dnsClient)
+		}
 		return
 	}
 
@@ -606,8 +614,8 @@ func NewResolver(config Config) (rs Resolvers) {
 		main:        cacheTransform(config.Main),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
-		policy:      makePolicy(config.Policy),
 	}
+	r.policy, r.policyClients = makePolicy(config.Policy)
 	r.defaultResolver = defaultResolver
 	rs.Resolver = r
 
@@ -617,8 +625,8 @@ func NewResolver(config Config) (rs Resolvers) {
 			main:        cacheTransform(config.ProxyServer),
 			cache:       config.newCache(),
 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
-			policy:      makePolicy(config.ProxyServerPolicy),
 		}
+		rs.ProxyResolver.policy, rs.ProxyResolver.policyClients = makePolicy(config.ProxyServerPolicy)
 	}
 
 	if len(config.DirectServer) != 0 {

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -37,9 +38,13 @@ const (
 	// connections in HTTP transport.
 	transportDefaultIdleConnTimeout = 5 * time.Minute
 
-	dialTimeout        = 10 * time.Second
+	dialTimeout = 10 * time.Second
 
-	maxElapsedTime  = time.Second * 30
+	maxElapsedTime = time.Second * 30
+
+	// silentConnTimeout is how long a shared connection may stay without any
+	// answer before a query that reached its deadline gives up on it.
+	silentConnTimeout = time.Second * 2
 )
 
 var DefaultHTTPVersions = []C.HTTPVersion{C.HTTPVersion11, C.HTTPVersion2}
@@ -52,6 +57,8 @@ type dnsOverHTTPS struct {
 	// needed. Clients are safe for concurrent use by multiple goroutines.
 	client   *http.Client
 	clientMu *semaphore.Weighted
+	// answers counts the responses received over any client.
+	answers atomic.Uint64
 
 	// quicConfig is the QUIC configuration that is used if HTTP/3 is enabled
 	// for this upstream.
@@ -132,6 +139,14 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 		return nil, fmt.Errorf("failed to init http client: %w", err)
 	}
 
+	start, answers := time.Now(), doh.answers.Load()
+	defer func() {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+			time.Since(start) >= silentConnTimeout && doh.answers.Load() == answers {
+			doh.retireClient(client)
+		}
+	}()
+
 	// Make the first attempt to send the DNS query.
 	msg, err = doh.exchangeHTTPS(ctx, client, m)
 
@@ -145,6 +160,7 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 		if err != nil {
 			return nil, fmt.Errorf("failed to reset http client: %w", err)
 		}
+		start = time.Now()
 
 		msg, err = doh.exchangeHTTPS(ctx, client, m)
 	}
@@ -184,6 +200,22 @@ func (doh *dnsOverHTTPS) ResetConnection() {
 
 	_ = doh.closeClient(doh.client)
 	doh.client = nil
+}
+
+// retireClient makes the next query open a new connection. The query deadline
+// expires before the transport notices a path that silently drops packets, and
+// every query until then would be lost on it. Queries that are still using the
+// old client are given the time to finish.
+func (doh *dnsOverHTTPS) retireClient(client *http.Client) {
+	if client == nil || !doh.clientMu.TryAcquire(1) {
+		return // someone else is already replacing the client
+	}
+	defer doh.clientMu.Release(1)
+	if doh.client != client {
+		return
+	}
+	doh.client = nil
+	time.AfterFunc(DefaultTimeout, func() { _ = doh.closeClient(client) })
 }
 
 // closeClient cleans up resources used by client if necessary.
@@ -231,6 +263,7 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 		return nil, fmt.Errorf("requesting %s: %w", doh.url, err)
 	}
 	defer httpResp.Body.Close()
+	doh.answers.Add(1)
 
 	body, err := io.ReadAll(httpResp.Body)
 	if err != nil {
@@ -467,9 +500,6 @@ func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripp
 // helps mitigate race issues with quic-go.
 type http3Transport struct {
 	baseTransport *http3.Transport
-
-	closed bool
-	mu     sync.RWMutex
 }
 
 // type check
@@ -477,19 +507,16 @@ var _ http.RoundTripper = (*http3Transport)(nil)
 
 // RoundTrip implements the http.RoundTripper interface for *http3Transport.
 func (h *http3Transport) RoundTrip(req *http.Request) (resp *http.Response, err error) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	if h.closed {
-		return nil, net.ErrClosed
-	}
-
 	// Try to use cached connection to the target host if it's available.
 	resp, err = h.baseTransport.RoundTripOpt(req, http3.RoundTripOpt{OnlyCachedConn: true})
 
 	if errors.Is(err, http3.ErrNoCachedConn) {
 		// If there are no cached connection, trigger creating a new one.
 		resp, err = h.baseTransport.RoundTrip(req)
+	}
+
+	if errors.Is(err, http3.ErrTransportClosed) {
+		err = net.ErrClosed
 	}
 
 	return resp, err
@@ -499,19 +526,14 @@ func (h *http3Transport) RoundTrip(req *http.Request) (resp *http.Response, err 
 var _ io.Closer = (*http3Transport)(nil)
 
 // Close implements the io.Closer interface for *http3Transport.
+// It must not wait for pending requests: they can hang until their deadline on
+// a dead path while the caller keeps new queries from getting a client.
+// *http3.Transport does its own locking.
 func (h *http3Transport) Close() (err error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	h.closed = true
-
 	return h.baseTransport.Close()
 }
 
 func (h *http3Transport) CloseIdleConnections() {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
 	h.baseTransport.CloseIdleConnections()
 }
 

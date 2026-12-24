@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/contextutils"
@@ -61,6 +62,8 @@ type dnsOverQUIC struct {
 	// re-opened when needed.
 	conn   *quic.Conn
 	connMu *semaphore.Weighted
+	// answers counts the responses received over any connection.
+	answers atomic.Uint64
 
 	addr           string
 	dialer         *dnsDialer
@@ -168,11 +171,20 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 
 	var conn *quic.Conn
 	var stream *quic.Stream
+	var start time.Time
+	var answers uint64
+	defer func() {
+		if conn != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+			time.Since(start) >= silentConnTimeout && doq.answers.Load() == answers {
+			doq.retireConn(conn)
+		}
+	}()
 	for attempt := 0; ; attempt++ {
 		conn, err = doq.getConnection(ctx)
 		if err != nil {
 			return nil, err
 		}
+		start, answers = time.Now(), doq.answers.Load()
 		stream, err = conn.OpenStreamSync(ctx)
 		if err == nil {
 			break
@@ -233,6 +245,7 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	if err != nil {
 		return nil, fmt.Errorf("reading response length from %s: %w", doq.Address(), err)
 	}
+	doq.answers.Add(1)
 	if respLen == 0 {
 		return nil, fmt.Errorf("received empty response from %s", doq.Address())
 	}
@@ -284,6 +297,22 @@ func (doq *dnsOverQUIC) hasConnection(ctx context.Context) bool {
 	defer doq.connMu.Release(1)
 
 	return doq.conn != nil
+}
+
+// retireConn makes the next query open a new connection. The query deadline
+// expires before QUIC notices a path that silently drops packets, and every
+// query until then would be lost on it. Queries that are still using the old
+// connection are given the time to finish.
+func (doq *dnsOverQUIC) retireConn(conn *quic.Conn) {
+	if !doq.connMu.TryAcquire(1) {
+		return // someone else is already replacing the connection
+	}
+	defer doq.connMu.Release(1)
+	if doq.conn != conn {
+		return
+	}
+	doq.conn = nil
+	time.AfterFunc(DefaultTimeout, func() { _ = conn.CloseWithError(QUICCodeNoError, "") })
 }
 
 // getQUICConfig returns the QUIC config in a thread-safe manner.  Note, that
