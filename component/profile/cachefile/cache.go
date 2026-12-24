@@ -1,7 +1,11 @@
 package cachefile
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -16,6 +20,8 @@ var (
 	initOnce     sync.Once
 	fileMode     os.FileMode = 0o666
 	defaultCache *CacheFile
+
+	errDamaged = errors.New("damaged cache file")
 
 	bucketSelected         = []byte("selected")
 	bucketFakeip           = []byte("fakeip")
@@ -78,17 +84,61 @@ func (c *CacheFile) Close() error {
 	return c.DB.Close()
 }
 
+func openCache() (db *bbolt.DB, err error) {
+	// The file is memory-mapped, reading behind the end of a truncated one is a
+	// fault that would end the process without this.
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if r := recover(); r != nil {
+			if db != nil {
+				_ = db.Close()
+			}
+			db, err = nil, fmt.Errorf("%w: %v", errDamaged, r)
+		}
+	}()
+	db, err = bbolt.Open(C.Path.Cache(), fileMode, &bbolt.Options{Timeout: time.Second, NoStatistics: true})
+	if err != nil {
+		return nil, err
+	}
+	err = db.View(func(t *bbolt.Tx) error {
+		return t.ForEach(func(_ []byte, b *bbolt.Bucket) error {
+			return readBucket(b)
+		})
+	})
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// readBucket visits every page of b. bbolt panics on a damaged page, and that
+// has to happen here instead of in a connection using the cache later.
+func readBucket(b *bbolt.Bucket) error {
+	return b.ForEach(func(k, v []byte) error {
+		if v == nil {
+			if nested := b.Bucket(k); nested != nil {
+				return readBucket(nested)
+			}
+			return nil
+		}
+		if len(v) > 0 {
+			runtime.KeepAlive(v[0] ^ v[len(v)-1])
+		}
+		return nil
+	})
+}
+
 func initCache() {
-	options := bbolt.Options{Timeout: time.Second, NoStatistics: true}
-	db, err := bbolt.Open(C.Path.Cache(), fileMode, &options)
-	switch err {
-	case bbolt.ErrInvalid, bbolt.ErrChecksum, bbolt.ErrVersionMismatch:
+	db, err := openCache()
+	if errors.Is(err, bbolt.ErrInvalid) || errors.Is(err, bbolt.ErrChecksum) || errors.Is(err, bbolt.ErrVersionMismatch) || errors.Is(err, errDamaged) {
+		log.Warnln("[CacheFile] invalid cache file: %s", err.Error())
 		if err = os.Remove(C.Path.Cache()); err != nil {
 			log.Warnln("[CacheFile] remove invalid cache file error: %s", err.Error())
-			break
+		} else {
+			log.Infoln("[CacheFile] remove invalid cache file and create new one")
+			db, err = openCache()
 		}
-		log.Infoln("[CacheFile] remove invalid cache file and create new one")
-		db, err = bbolt.Open(C.Path.Cache(), fileMode, &options)
 	}
 	if err != nil {
 		log.Warnln("[CacheFile] can't open cache file: %s", err.Error())

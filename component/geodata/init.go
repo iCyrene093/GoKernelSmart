@@ -2,6 +2,7 @@ package geodata
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -77,6 +78,9 @@ func downloadToPath(url string, path string) (err error) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return errors.New(resp.Status)
+	}
 
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -159,6 +163,10 @@ func InitGeoIP() error {
 			}
 			if err := downloadToPath(MmdbUrl(), C.Path.MMDB()); err != nil {
 				return fmt.Errorf("can't download MMDB: %s", err.Error())
+			}
+			// The first lookup ends the process if the database can't be loaded.
+			if !mmdb.Verify(C.Path.MMDB()) {
+				return errors.New("invalid MMDB database")
 			}
 		}
 		initGeoIP = 2
