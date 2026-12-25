@@ -151,6 +151,7 @@ type Smart struct {
 
 	lastWorking atomic.TypedValue[string]    // member of the last confirmed connection
 	failedDials xsync.Map[string, time.Time] // see recentlyFailed
+	silentNodes xsync.Map[string, *silentNode]
 }
 
 type dialResult struct {
@@ -504,6 +505,7 @@ dial:
 			}
 
 			var feedback func(bool)
+			var noReply func()
 			// DNS and HTTPS over UDP normally require a reply. Opening the
 			// socket alone tells us nothing about the remote path.
 			if !plan.keepPin && (metadata.DstPort == 53 || metadata.DstPort == 443) && !plan.pin.Empty() {
@@ -516,10 +518,20 @@ dial:
 						s.store.Pins().NoReply(pin, member, time.Now())
 					}
 				}
-			} else if !plan.keepPin && (winner != proxy || plan.refresh) {
-				s.publishPin(plan.pin, plan.generation, plan.memberID(proxy), proxy, C.UDP, metadata.WildcardTarget)
+			} else if !plan.keepPin {
+				member, generation := plan.memberID(proxy), plan.generation
+				if winner != proxy || plan.refresh {
+					s.publishPin(plan.pin, generation, member, proxy, C.UDP, metadata.WildcardTarget)
+				}
+				pin := s.store.Pins().Latest(plan.pin, time.Now())
+				noReply = func() {
+					if s.pinPlanCurrent(generation) {
+						s.store.Pins().NoReply(pin, member, time.Now())
+					}
+				}
 			}
 			s.onDialSuccess()
+			pc = s.watchPacketSilence(pc, proxy, metadata, noReply)
 			return s.wrapPacketConnWithMetric(pc, proxy, metadata, connectTime, feedback), nil
 		}
 	}
@@ -788,12 +800,14 @@ func (s *Smart) wrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 		}
 	}
 
+	c, onAnswer := s.watchSilence(c, proxy, metadata)
 	if needHandshake {
 		c = callback.NewFirstWriteCallBackConn(c, handshake)
 	}
 
 	c = callback.NewFirstReadCallBackConn(c, func(err error) {
 		firstReadLatency.Store(time.Since(start).Milliseconds())
+		onAnswer(err)
 		if err != nil {
 			firstReadErr.Store(err)
 		}

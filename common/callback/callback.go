@@ -66,3 +66,53 @@ func NewFirstWriteCallBackConn(c C.Conn, callback func(error)) C.Conn {
 		callback: callback,
 	}
 }
+
+type firstPayloadCallBackConn struct {
+	C.Conn
+	callback func()
+	written  atomic.Bool
+}
+
+func (c *firstPayloadCallBackConn) onWrite(n int) {
+	if n > 0 && c.written.CompareAndSwap(false, true) {
+		c.callback()
+	}
+}
+
+func (c *firstPayloadCallBackConn) Write(b []byte) (int, error) {
+	c.onWrite(len(b))
+	return c.Conn.Write(b)
+}
+
+func (c *firstPayloadCallBackConn) WriteBuffer(buffer *buf.Buffer) error {
+	c.onWrite(buffer.Len())
+	return c.Conn.WriteBuffer(buffer)
+}
+
+func (c *firstPayloadCallBackConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *firstPayloadCallBackConn) WriterReplaceable() bool {
+	return c.written.Load()
+}
+
+func (c *firstPayloadCallBackConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *firstPayloadCallBackConn) WriterPossiblyReplaceable() bool {
+	return !c.written.Load()
+}
+
+var _ N.ExtendedConn = (*firstPayloadCallBackConn)(nil)
+
+// NewFirstPayloadCallBackConn reports the first write that carries data, before it
+// is passed on since it may block. The empty write that only triggers a lazy
+// handshake does not count.
+func NewFirstPayloadCallBackConn(c C.Conn, callback func()) C.Conn {
+	return &firstPayloadCallBackConn{
+		Conn:     c,
+		callback: callback,
+	}
+}

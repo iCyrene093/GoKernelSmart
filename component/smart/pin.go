@@ -103,6 +103,20 @@ func (c *PinCache) Peek(key PinKey, generation PinGeneration, now time.Time) Pin
 	return pinAttempt(key, cell, now)
 }
 
+// Latest returns the attempt with the state its own publication left behind.
+func (c *PinCache) Latest(attempt PinAttempt, now time.Time) PinAttempt {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if attempt.cell == nil {
+		return PinAttempt{}
+	}
+	if cell, _ := c.entries.Get(attempt.key); cell != attempt.cell {
+		return PinAttempt{}
+	}
+	return pinAttempt(attempt.key, attempt.cell, now)
+}
+
 func pinAttempt(key PinKey, cell *pinCell, now time.Time) PinAttempt {
 	var deprioritize uint32
 	if now.Before(cell.expires) {
