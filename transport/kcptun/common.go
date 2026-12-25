@@ -2,6 +2,7 @@ package kcptun
 
 import (
 	"crypto/sha1"
+	"math"
 
 	"github.com/metacubex/mihomo/log"
 
@@ -56,46 +57,47 @@ func (config *Config) FillDefaults() {
 	if config.Mode == "" {
 		config.Mode = "fast"
 	}
-	if config.Conn == 0 {
+	// A negative value would panic a ticker or the session index later on.
+	if config.Conn <= 0 || config.Conn > math.MaxUint16 {
 		config.Conn = 1
 	}
-	if config.ScavengeTTL == 0 {
+	if config.ScavengeTTL <= 0 {
 		config.ScavengeTTL = 600
 	}
-	if config.MTU == 0 {
+	if config.MTU <= 0 {
 		config.MTU = 1350
 	}
-	if config.SndWnd == 0 {
+	if config.SndWnd <= 0 {
 		config.SndWnd = 128
 	}
-	if config.RcvWnd == 0 {
+	if config.RcvWnd <= 0 {
 		config.RcvWnd = 512
 	}
-	if config.DataShard == 0 {
+	if config.DataShard <= 0 {
 		config.DataShard = 10
 	}
-	if config.ParityShard == 0 {
+	if config.ParityShard <= 0 {
 		config.ParityShard = 3
 	}
-	if config.Interval == 0 {
+	if config.Interval <= 0 {
 		config.Interval = 50
 	}
-	if config.SockBuf == 0 {
+	if config.SockBuf <= 0 {
 		config.SockBuf = 4194304
 	}
-	if config.SmuxVer == 0 {
+	if config.SmuxVer <= 0 {
 		config.SmuxVer = 1
 	}
-	if config.SmuxBuf == 0 {
+	if config.SmuxBuf <= 0 {
 		config.SmuxBuf = 4194304
 	}
-	if config.FrameSize == 0 {
+	if config.FrameSize <= 0 {
 		config.FrameSize = 8192
 	}
-	if config.StreamBuf == 0 {
+	if config.StreamBuf <= 0 {
 		config.StreamBuf = 2097152
 	}
-	if config.KeepAlive == 0 {
+	if config.KeepAlive <= 0 {
 		config.KeepAlive = 10
 	}
 	switch config.Mode {

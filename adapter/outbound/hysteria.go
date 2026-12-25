@@ -195,15 +195,16 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 	if option.Protocol == "" {
 		option.Protocol = DefaultProtocol
 	}
-	if option.HopInterval == 0 {
+	if option.HopInterval <= 0 {
 		option.HopInterval = DefaultHopInterval
 	}
 	hopInterval := time.Duration(int64(option.HopInterval)) * time.Second
-	if option.ReceiveWindow == 0 {
+	// quic-go panics on a window out of range, so also replace negative values
+	if option.ReceiveWindowConn <= 0 {
 		quicConfig.InitialStreamReceiveWindow = DefaultStreamReceiveWindow / 10
 		quicConfig.MaxStreamReceiveWindow = DefaultStreamReceiveWindow
 	}
-	if option.ReceiveWindow == 0 {
+	if option.ReceiveWindow <= 0 {
 		quicConfig.InitialConnectionReceiveWindow = DefaultConnectionReceiveWindow / 10
 		quicConfig.MaxConnectionReceiveWindow = DefaultConnectionReceiveWindow
 	}

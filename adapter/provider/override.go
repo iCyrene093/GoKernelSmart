@@ -75,6 +75,9 @@ func (o *overrideSchema) Apply(mapping map[string]any) error {
 	}
 
 	for _, expr := range o.ProxyName {
+		if expr.Pattern == nil {
+			return fmt.Errorf("proxy name replace error: missing pattern")
+		}
 		name := mapping["name"].(string)
 		newName, err := expr.Pattern.Replace(name, expr.Target, 0, -1)
 		if err != nil {

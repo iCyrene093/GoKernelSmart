@@ -123,7 +123,7 @@ func splitAndAddFiltersToExtra(filter string, option *extraOption) {
 }
 
 func (hc *HealthCheck) auto() bool {
-	return hc.interval != 0
+	return hc.interval > 0 // a ticker panics on a negative interval
 }
 
 func (hc *HealthCheck) touch() {

@@ -148,11 +148,12 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
 	if option.KeepAliveInterval > 0 {
 		quicConfig.KeepAlivePeriod = time.Duration(option.KeepAliveInterval) * time.Millisecond
 	}
-	if option.ReceiveWindowConn == 0 {
+	// quic-go panics on a window out of range, so also replace negative values
+	if option.ReceiveWindowConn <= 0 {
 		quicConfig.InitialStreamReceiveWindow = tuic.DefaultStreamReceiveWindow / 10
 		quicConfig.MaxStreamReceiveWindow = tuic.DefaultStreamReceiveWindow
 	}
-	if option.ReceiveWindow == 0 {
+	if option.ReceiveWindow <= 0 {
 		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow / 10
 		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
 	}

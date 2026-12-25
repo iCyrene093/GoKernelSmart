@@ -19,6 +19,7 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
+	"github.com/metacubex/quic-go/quicvarint"
 	qtls "github.com/metacubex/sing-quic"
 	"github.com/metacubex/sing-quic/hysteria2"
 	"github.com/metacubex/sing-quic/hysteria2/realm"
@@ -198,6 +199,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		option.UdpMTU = 1200 - 3
 	}
 
+	// quic-go panics on a window out of range
+	if option.InitialStreamReceiveWindow > quicvarint.Max || option.InitialConnectionReceiveWindow > quicvarint.Max {
+		return nil, errors.New("initial receive window is too large")
+	}
 	quicConfig := &quic.Config{
 		InitialStreamReceiveWindow:     option.InitialStreamReceiveWindow,
 		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
@@ -297,6 +302,11 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 					IdleConnTimeout:       90 * time.Second,
 					TLSHandshakeTimeout:   10 * time.Second,
 					ExpectContinueTimeout: 1 * time.Second,
+					// a connection that died silently must not be used again and again
+					HTTP2: &http.HTTP2Config{
+						SendPingTimeout: 15 * time.Second,
+						PingTimeout:     15 * time.Second,
+					},
 				},
 			},
 			Resolver: func(ctx context.Context, host string, ipv4, ipv6 bool) ([]netip.Addr, error) {

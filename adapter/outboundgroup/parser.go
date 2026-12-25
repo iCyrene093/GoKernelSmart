@@ -71,6 +71,16 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 
 	groupName := groupOption.Name
 
+	// NewGroupBase panics on an invalid expression, which must not happen to a
+	// running process that reloads its config.
+	for _, filters := range []string{groupOption.Filter, groupOption.ExcludeFilter} {
+		for _, filter := range strings.Split(filters, "`") {
+			if _, err := regexp2.Compile(filter, regexp2.None); err != nil {
+				return nil, fmt.Errorf("%s: invalid filter regex: %w", groupName, err)
+			}
+		}
+	}
+
 	if groupOption.EmptyFallback == "" {
 		groupOption.EmptyFallback = "COMPATIBLE"
 	}
