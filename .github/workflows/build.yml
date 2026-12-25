@@ -5,32 +5,20 @@ on:
       version:
         description: "Tag version to release"
         required: true
-  push:
-    paths-ignore:
-      - "docs/**"
-      - "README.md"
-      - ".github/ISSUE_TEMPLATE/**"
-    branches:
-      - Alpha
-    tags:
-      - "v*"
-  pull_request:
-    branches:
-      - Alpha
-concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
-  cancel-in-progress: true
-
+        default: v2026.12.25
 permissions:
-  contents: write
-  packages: write
-
-env:
-  REGISTRY: ghcr.io
+  contents: read
+concurrency:
+  group: GoKernelSmart-v2026.12.25-release
+  cancel-in-progress: false
 jobs:
   build:
+    if: ${{ github.event.inputs.version == 'v2026.12.25' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
+      fail-fast: false
       matrix:
         jobs:
           - { goos: linux, goarch: '386', go386: sse2, output: '386', debian: i386, rpm: i386}
@@ -162,6 +150,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v6
+      with:
+        ref: c241903382e2d56533cbb9d7f08897ac4e372124
+        persist-credentials: false
 
     - name: Set up Go
       if: ${{ matrix.jobs.goversion == '' }}
@@ -192,16 +183,9 @@ jobs:
 
     - name: Set variables
       run: |
-        VERSION="${GITHUB_REF_NAME,,}-smart-$(git rev-parse --short HEAD)"
-        VERSION="${VERSION//\//-}"
-        PackageVersion="$(curl -s "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" | jq -r '.tag_name' | sed 's/v//g' | awk -F '.' '{$NF = $NF + 1; print}' OFS='.').${VERSION/-/.}"
-        if [ -n "${{ github.event.inputs.version }}" ]; then
-          VERSION=${{ github.event.inputs.version }}
-          PackageVersion="${VERSION#v}"
-        fi
-        echo "VERSION=${VERSION}" >> $GITHUB_ENV
-        echo "PackageVersion=${PackageVersion}-smart" >> $GITHUB_ENV
-      
+        VERSION="v2026.12.25-smart-c241903"
+        echo "VERSION=$VERSION" >> $GITHUB_ENV
+        echo "PackageVersion=2026.12.25-smart" >> $GITHUB_ENV
         echo "BUILDTIME=$(date)" >> $GITHUB_ENV
         echo "CGO_ENABLED=0" >> $GITHUB_ENV
         echo "BUILDTAG=-extldflags --static" >> $GITHUB_ENV
@@ -329,223 +313,84 @@ jobs:
           toolchain.tar.gz
           vendor.tar.gz
           version.txt
-          checksums.txt
 
-  Upload-Prerelease:
-    permissions: write-all
-    if: ${{ github.event_name != 'workflow_dispatch' && github.ref_type == 'branch' && !startsWith(github.event_name, 'pull_request') }}
-    needs: [build]
+  Publish:
     runs-on: ubuntu-latest
-    steps:
-    - name: Download all workflow run artifacts
-      uses: actions/download-artifact@v8
-      with:
-        path: bin/
-        merge-multiple: true
-
-    - name: Calculate checksums
-      run: |
-        cd bin/
-        find . -type f -not -name "checksums.*" -not -name "version.txt" | sort | xargs sha256sum > checksums.txt
-        cat checksums.txt
-      shell: bash
-
-    - name: Delete current release assets
-      uses: 8Mi-Tech/delete-release-assets-action@main
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        tag: Prerelease-${{ github.ref_name }}
-        deleteOnlyFromDrafts: false
-    - name: Set Env
-      run: |
-        echo "BUILDTIME=$(TZ=Asia/Shanghai date)" >> $GITHUB_ENV
-      shell: bash
-
-    - name: Tag Repo
-      uses: richardsimko/update-tag@v3
-      with:
-        tag_name: Prerelease-${{ github.ref_name }}
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      
-    - run: |
-        cat > release.txt << 'EOF'
-        **[声明]** 本分支是在上游代码的基础上增加Smart策略组功能，关于Smart策略组的任何问题均与上游无关!
-        **[Announcement]** This branch is based on the upstream code to add Smart Groups functionality, any questions about Smart Groups are not related to the upstream!
-
-        Release created at  ${{ env.BUILDTIME }}
-        Synchronize ${{ github.ref_name }} branch code updates, keeping only the latest version
-        <br>
-        [我应该下载哪个文件? / Which file should I download?](https://github.com/MetaCubeX/mihomo/wiki/FAQ)
-        [二进制文件筛选 / Binary file selector](https://metacubex.github.io/Meta-Docs/startup/#_1)
-        [查看文档 / Docs](https://metacubex.github.io/Meta-Docs/)
-
-        [Smart 策略组使用 / Smart Group Introduce](https://github.com/vernesong/OpenClash/releases/tag/mihomo)
-
-        EOF
-
-    - name: Upload Prerelease
-      uses: softprops/action-gh-release@v3
-      if: ${{  success() }}
-      with:
-        tag_name: Prerelease-${{ github.ref_name }}
-        name: "Mihomo ${{ github.ref_name }} with Smart Group"
-        files: |
-          bin/*
-        prerelease: true
-        generate_release_notes: true
-        body_path: release.txt
-
-  Upload-Release:
-    permissions: write-all
-    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' }}
     needs: [build]
-    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          ref: Meta
-          fetch-depth: '0'
-          fetch-tags: 'true'
-
-      - name: Get tags
-        run: |
-          echo "CURRENTVERSION=${{ github.event.inputs.version }}" >> $GITHUB_ENV
-          git fetch --tags
-          echo "PREVERSION=$(git describe --tags --abbrev=0 HEAD)" >> $GITHUB_ENV
-
-      - name: Force push Alpha branch to Meta
-        run: |
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git config --global user.name "github-actions[bot]"
-          git fetch origin Alpha:Alpha
-          git push origin Alpha:Meta --force
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Tag the commit on Alpha
-        run: |
-          git checkout Alpha 
-          git tag ${{ github.event.inputs.version }}
-          git push origin ${{ github.event.inputs.version }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate release notes
-        run: |
-            cp ./.github/genReleaseNote.sh ./
-            bash ./genReleaseNote.sh -v ${PREVERSION}...${CURRENTVERSION}
-            rm ./genReleaseNote.sh
-  
       - uses: actions/download-artifact@v8
         with:
-          path: bin/
+          path: bin
           merge-multiple: true
-  
-      - name: Display structure of downloaded files
-        run: ls -R
-        working-directory: bin
-  
-      - name: Upload Release
-        uses: softprops/action-gh-release@v3
-        if: ${{ success() }}
-        with:
-          tag_name: ${{ github.event.inputs.version }}
-          files: bin/*
-          body_path: release.md
-
-  Docker:
-    if: ${{ !startsWith(github.event_name, 'pull_request') }}
-    permissions: write-all
-    needs: [build]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@v8
-        with:
-          path: bin/
-          merge-multiple: true
-
-      - name: Display structure of downloaded files
-        run: ls -R
-        working-directory: bin
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Setup Docker buildx
-        uses: docker/setup-buildx-action@v4
-        with:
-          version: latest
-      
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
-      - name: Extract Docker metadata
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-        id: meta_alpha
-        uses: docker/metadata-action@v6
-        with:
-          images: '${{ env.REGISTRY }}/${{ github.repository }}'
-      
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
-      - name: Extract Docker metadata
-        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' }}
-        id: meta_release
-        uses: docker/metadata-action@v6
-        with:
-          images: '${{ env.REGISTRY }}/${{ github.repository }}'
-          tags: |
-            ${{ github.event.inputs.version }}
-          flavor: |
-            latest=true
-          labels: org.opencontainers.image.version=${{ github.event.inputs.version }}
-      
-      - name: Show files
+      - name: Verify release files and checksums
+        shell: bash
         run: |
-          ls .
-          ls bin/
-      
-      - name: login to docker REGISTRY
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Build and push Docker image with Buildx (don't push on PR)
-      # https://github.com/docker/build-push-action
-      - name: Build and push Docker image
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
-          platforms: |
-            linux/386
-            linux/amd64
-            linux/arm64
-            linux/arm/v7
-          tags: ${{ steps.meta_alpha.outputs.tags }}
-          labels: ${{ steps.meta_alpha.outputs.labels }}
-      
-      - name: Build and push Docker image
-        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' }}
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
-          platforms: |
-            linux/386
-            linux/amd64
-            linux/arm64
-            linux/arm/v7
-          tags: ${{ steps.meta_release.outputs.tags }}
-          labels: ${{ steps.meta_release.outputs.labels }}
+          set -euo pipefail
+          cd bin
+          test "$(cat version.txt)" = v2026.12.25-smart-c241903
+          test "$(find . -maxdepth 1 -name 'mihomo-*.gz' -o -name 'mihomo-*.zip' | wc -l)" -eq 90
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 127
+          LC_ALL=C sha256sum * > checksums.txt.tmp
+          mv checksums.txt.tmp checksums.txt
+          sha256sum -c checksums.txt
+      - name: Publish verified files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=v2026.12.25
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite it."
+            exit 1
+          fi
+          cat > release.md <<'RELEASE_NOTES'
+          **[声明]** 本分支是在上游代码的基础上增加Smart策略组功能，关于Smart策略组的任何问题均与上游无关!
+          **[Announcement]** This branch is based on the upstream code to add Smart Groups functionality, any questions about Smart Groups are not related to the upstream!
+          
+          Built from [main-smart at c241903](https://github.com/iCyrene093/GoKernelSmart/commit/c241903382e2d56533cbb9d7f08897ac4e372124) with the [upstream Alpha build matrix](https://github.com/iCyrene093/GoKernelSmart/blob/c241903382e2d56533cbb9d7f08897ac4e372124/.github/workflows/build.yml).
+          <br>
+          [我应该下载哪个文件? / Which file should I download?](https://github.com/MetaCubeX/mihomo/wiki/FAQ)
+          [二进制文件筛选 / Binary file selector](https://metacubex.github.io/Meta-Docs/startup/#_1)
+          [查看文档 / Docs](https://metacubex.github.io/Meta-Docs/)
+          
+          [Smart 策略组使用 / Smart Group Introduce](https://github.com/vernesong/OpenClash/releases/tag/mihomo)
+          
+          下载后可用 [checksums.txt](https://github.com/iCyrene093/GoKernelSmart/releases/download/v2026.12.25/checksums.txt) 校验文件。  
+          Verify downloads against [checksums.txt](https://github.com/iCyrene093/GoKernelSmart/releases/download/v2026.12.25/checksums.txt).
+          
+          ## What's Changed
+          
+          - **Smart 自动选路更可靠。** 网页或 AI 服务打不开、节点能连却始终没有响应时，Smart 会更及时地检查问题节点，并在存在可用替代节点时留出时间重试。节点恢复后可重新参与选路；个别网站访问失败也不再轻易影响其他网站的选择。  
+            **More reliable Smart routing.** Smart checks unresponsive nodes sooner, leaves time to try alternatives when available, and restores recovered nodes. A failure affecting one destination is less likely to disrupt others.
+          - **DNS 故障恢复更及时。** DNS 服务器无响应、连接中断或本地网络信息获取失败时，会尝试重新建立连接或重新查询，减少长时间无法解析域名的情况。  
+            **Faster DNS recovery.** Reconnects or retries after an unresponsive DNS server, broken connection, or failed local network lookup.
+          - **减少连接卡住和异常断开。** 修复下载最后一部分数据丢失、连接关闭后仍占用资源，以及部分代理协议在网络波动时无法及时恢复的问题。  
+            **Fewer stalled and interrupted connections.** Prevents losing the last part of a download, releases lingering connections, and improves recovery for several proxy protocols after network disruptions.
+          - **新增 Naive 代理支持。** 同步上游对 Naive 作为代理客户端和服务器的支持，并支持通过该协议发送 UDP 数据；实际可用性取决于所用平台及编译版本。  
+            **New Naive proxy support.** Includes upstream client, server and UDP-over-TCP support, subject to the platform and build.
+          - **订阅、规则和配置更新更稳定。** 支持更多旧格式 Shadowsocks 分享链接；订阅或规则下载异常时尽量保留原有可用内容，错误配置和损坏的数据库不再轻易导致整个内核退出。  
+            **More resilient subscriptions, rules and configuration reloads.** Accepts more legacy Shadowsocks links, preserves usable data when downloads fail, and handles invalid settings and damaged databases more safely.
+          - **改善长期运行稳定性。** 修复部分协议收到异常数据、配置重载切换监听端口、以及短暂资源不足时可能导致崩溃或服务无法恢复的问题。  
+            **Improved long-running stability.** Fixes crashes or recovery failures caused by malformed network data, listener changes during reload, and temporary resource exhaustion.
+          
+          ### UDP
+          
+          没有收到回包不一定代表节点失败；Smart 会结合实际流量和节点检查来判断。持续无响应的 UDP 会话会适时结束，以便后续连接尝试其他可用节点。手动选择优先。  
+          
+          Lack of a reply alone does not necessarily mean a node has failed. Smart considers traffic and node checks, and can end persistently unresponsive UDP sessions so subsequent connections can try other eligible nodes. Manual selections take precedence.
+          
+          ### Credits
+          
+          Thanks to the upstream maintainers and contributors to [#20](https://github.com/vernesong/mihomo/pull/20), [#21](https://github.com/vernesong/mihomo/pull/21), [#22](https://github.com/vernesong/mihomo/pull/22), [#23](https://github.com/vernesong/mihomo/pull/23), [#24](https://github.com/vernesong/mihomo/pull/24), [#27](https://github.com/vernesong/mihomo/pull/27) and [#28](https://github.com/vernesong/mihomo/pull/28) for the fixes and reproductions that informed this fork.
+          
+          [Full changelog · 上一版本至本版本](https://github.com/iCyrene093/GoKernelSmart/compare/v2026.12.21...v2026.12.25)
+          RELEASE_NOTES
+          gh release create "$tag" --target c241903382e2d56533cbb9d7f08897ac4e372124 --draft --title "Mihomo main-smart with Smart Group · v2026.12.25" --notes-file release.md
+          gh release upload "$tag" bin/*
+          count="$(gh release view "$tag" --json assets --jq '.assets | length')"
+          test "$count" -eq 128
+          gh release edit "$tag" --draft=false --latest
