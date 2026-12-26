@@ -195,7 +195,7 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 				// its own or a silent server leaves a connection behind each time.
 				ctx, cancel := context.WithTimeout(ctx, masqueH2DialTimeout)
 				defer cancel()
-				c, err := outbound.dialer.DialContext(ctx, "tcp", outbound.addr)
+				c, err := outbound.dialer.DialContext(dialer.WithPeerTimeout(ctx, muxPeerTimeout), "tcp", outbound.addr)
 				if err != nil {
 					return nil, err
 				}
@@ -353,6 +353,7 @@ func (w *Masque) startLocked(ctx context.Context) error {
 	var pc net.PacketConn
 	var closer io.Closer
 	var ipConn masque.IpConn
+	var watch *masque.StallWatch
 	if w.h2Transport != nil {
 		closer, ipConn, err = masque.ConnectTunnelH2(ctx, w.h2Transport, w.uri)
 		if err != nil {
@@ -370,6 +371,7 @@ func (w *Masque) startLocked(ctx context.Context) error {
 			_ = pc.Close()
 			return err
 		}
+		watch = masque.NewStallWatch(quicConn)
 	}
 
 	w.running.Store(true)
@@ -384,6 +386,25 @@ func (w *Masque) startLocked(ctx context.Context) error {
 		}
 	})
 
+	if watch != nil {
+		go func() {
+			ticker := time.NewTicker(masque.StallTimeout / 4)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					if watch.Stalled() {
+						log.Warnln("[Masque](%s) no response from the server, reconnecting", w.name)
+						runCancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+
 	go func() {
 		defer runCancel()
 		buf := make([]byte, mtu)
@@ -396,6 +417,9 @@ func (w *Masque) startLocked(ctx context.Context) error {
 					log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
 				}
 				return
+			}
+			if watch != nil {
+				watch.Sent()
 			}
 			icmp, err := ipConn.WritePacket(packet)
 			if err != nil {

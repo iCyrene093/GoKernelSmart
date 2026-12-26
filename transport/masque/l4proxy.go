@@ -25,6 +25,7 @@ type L4Client struct {
 	runLock    *semaphore.Weighted
 	runCtx     context.Context
 	clientConn *http3.ClientConn
+	watch      *StallWatch // of clientConn
 }
 
 func NewL4Client(runCtx context.Context, dialFn DialQuicFn) *L4Client {
@@ -64,7 +65,12 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, error) {
 	}
 	defer c.runLock.Release(1)
 	if c.clientConn != nil {
-		return c.clientConn, nil
+		if !c.watch.Stalled() {
+			c.watch.Sent()
+			return c.clientConn, nil
+		}
+		_ = c.clientConn.CloseWithError(0, "no response")
+		c.clientConn = nil
 	}
 
 	if err = c.runCtx.Err(); err != nil {
@@ -83,6 +89,8 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, error) {
 	tr := &http3.Transport{}
 	clientConn := tr.NewClientConn(quicConn)
 	c.clientConn = clientConn
+	c.watch = NewStallWatch(quicConn)
+	c.watch.Sent()
 	return clientConn, nil
 }
 

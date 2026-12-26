@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/metacubex/mihomo/common/contextutils"
+
 	connectip "github.com/metacubex/connect-ip-go"
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
@@ -203,6 +205,12 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect-ip: failed to open request stream: %w", err)
 	}
+	// Nothing below looks at ctx, and a server may never answer.
+	stopAbort := contextutils.AfterFunc(ctx, func() {
+		rstr.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+		rstr.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+	})
+	defer stopAbort()
 	if err := rstr.SendRequestHeader(&http.Request{
 		Method: http.MethodConnect,
 		Proto:  requestProtocol,
@@ -214,6 +222,9 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
 	}
 	// TODO: optimistically return the connection
 	rsp, err := rstr.ReadResponse()
+	if !stopAbort() && ctx.Err() != nil {
+		return nil, nil, context.Cause(ctx)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect-ip: failed to read response: %w", err)
 	}
