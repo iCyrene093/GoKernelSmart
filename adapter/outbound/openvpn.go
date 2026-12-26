@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/common/contextutils"
@@ -315,7 +316,7 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 }
 
 func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.Resolver, error) {
-	packetIO, err := o.openPacketIO(handshakeCtx)
+	packetIO, renewing, err := o.openPacketIO(handshakeCtx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect OpenVPN server: %w", err)
 	}
@@ -330,6 +331,10 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 		return nil, nil, fmt.Errorf("make OpenVPN handshake: %w", err)
 	}
 	log.Debugln("[OpenVPN](%s) handshake complete: prefixes=%v routes=%v peer-id=%d dns=%v redirect=%t block-ipv6=%t", o.name, push.Prefixes, push.Routes, push.PeerID, push.DNS, push.Redirect, push.BlockIPv6)
+
+	if renewing != nil && push.PeerID != ovpn.PeerIDUnset {
+		renewing.enable()
+	}
 
 	mtu := o.option.MTU
 	if mtu == 0 {
@@ -367,7 +372,16 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 	if pingRestart == 0 {
 		pingRestart = push.PingRestart
 	}
-	o.startPacketLoops(pingInterval, pingRestart)
+	silentRestart := openVPNSilentRestart
+	if pingRestart > 0 {
+		silentRestart = 0 // covered by that
+		if o.config.PingRestart == 0 && push.Ping > 0 {
+			// The server sends a ping as often as it asks for, so when several are
+			// missing while packets wait for an answer, the tunnel is dead already.
+			silentRestart = 2*push.Ping + 5*time.Second
+		}
+	}
+	o.startPacketLoops(pingInterval, pingRestart, silentRestart)
 	return o.tunDevice, o.resolver, nil
 }
 
@@ -380,22 +394,32 @@ func openVPNPrefixesHas6(prefixes []netip.Prefix) bool {
 	return false
 }
 
-func (o *OpenVPN) openPacketIO(ctx context.Context) (ovpn.PacketIO, error) {
+// openVPNMinDataSize is that of a TCP SYN in the tunnel, a ping is shorter.
+const openVPNMinDataSize = 76
+
+// openPacketIO also returns the UDP connection to enable when the server knows the client
+// by a peer id, and not only by its address.
+func (o *OpenVPN) openPacketIO(ctx context.Context) (ovpn.PacketIO, *renewingConn, error) {
 	switch o.config.Proto {
 	case ovpn.ProtoUDP:
-		conn, err := o.dialer.DialContext(ctx, "udp", o.addr)
+		dial := func(ctx context.Context) (net.Conn, error) { return o.dialer.DialContext(ctx, "udp", o.addr) }
+		conn, err := dial(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return ovpn.NewDatagramPacketIO(conn), nil
+		renewing := newRenewingConn(conn, openVPNMinDataSize, dial)
+		if _, ok := conn.(syscall.Conn); ok {
+			return ovpn.NewDatagramPacketIO(renewingSocketConn{renewing}), renewing, nil
+		}
+		return ovpn.NewDatagramPacketIO(renewing), renewing, nil
 	case ovpn.ProtoTCP:
-		conn, err := o.dialer.DialContext(ctx, "tcp", o.addr)
+		conn, err := o.dialer.DialContext(dialer.WithPeerTimeout(ctx, muxPeerTimeout), "tcp", o.addr)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return ovpn.NewTCPPacketIO(conn), nil
+		return ovpn.NewTCPPacketIO(conn), nil, nil
 	default:
-		return nil, fmt.Errorf("unsupported openvpn proto %q", o.config.Proto)
+		return nil, nil, fmt.Errorf("unsupported openvpn proto %q", o.config.Proto)
 	}
 }
 
@@ -423,7 +447,7 @@ func (w *silenceWatch) silence(now time.Time, sinceReceive time.Duration) time.D
 	return now.Sub(time.Unix(0, waitingSince))
 }
 
-func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart time.Duration) {
+func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart, silentRestart time.Duration) {
 	runCtx, runCancel := context.WithCancel(o.runCtx)
 	client := o.client
 	tunDevice := o.tunDevice
@@ -462,7 +486,7 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart time.Duration) {
 				}
 				return
 			}
-			if pingRestart <= 0 {
+			if silentRestart > 0 {
 				watch.sent(time.Now(), client.SinceReceive())
 			}
 		}
@@ -536,15 +560,17 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart time.Duration) {
 				}
 			}
 		}()
-	} else {
+	}
+
+	if silentRestart > 0 {
 		go func() {
 			defer stop()
-			ticker := time.NewTicker(openVPNSilentRestart / 8)
+			ticker := time.NewTicker(silentRestart / 8)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ticker.C:
-					if silence := watch.silence(time.Now(), client.SinceReceive()); silence >= openVPNSilentRestart {
+					if silence := watch.silence(time.Now(), client.SinceReceive()); silence >= silentRestart {
 						log.Warnln("[OpenVPN](%s) no answer from the server for %s, reconnect", o.name, silence.Round(time.Second))
 						return
 					}

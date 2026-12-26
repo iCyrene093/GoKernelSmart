@@ -1,0 +1,197 @@
+package outbound
+
+import (
+	"context"
+	"net"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	M "github.com/metacubex/sing/common/metadata"
+	N "github.com/metacubex/sing/common/network"
+)
+
+const (
+	renewAfter       = 5 * time.Second // without an answer
+	renewMaxInterval = time.Minute
+	renewRetry       = 2 * time.Second // after a failed dial
+	renewDialTimeout = 5 * time.Second
+)
+
+// renewingConn is a UDP connection that gets a new socket when nothing answers what is
+// sent. The path of a socket can die for good (its interface is gone, a NAT or a
+// firewall holds on to a stale entry) while a new one works. It is for tunnels whose
+// server follows a client to another address, so nothing inside of them notices, not
+// even when the server was only slow to answer.
+type renewingConn struct {
+	dial    func(ctx context.Context) (net.Conn, error)
+	minSize int // of the packets that need an answer, unlike a keepalive
+
+	enabled  atomic.Bool
+	waiting  atomic.Bool  // for an answer
+	renewAt  atomic.Int64 // in unix nanoseconds
+	renewing atomic.Bool
+
+	mu          sync.Mutex
+	conn        net.Conn
+	closed      bool
+	interval    time.Duration
+	readBuffer  int
+	writeBuffer int
+}
+
+func newRenewingConn(conn net.Conn, minSize int, dial func(ctx context.Context) (net.Conn, error)) *renewingConn {
+	return &renewingConn{conn: conn, minSize: minSize, dial: dial}
+}
+
+// enable starts it. The peer must be able to recognize the client from here on.
+func (c *renewingConn) enable() { c.enabled.Store(true) }
+
+func (c *renewingConn) current() net.Conn {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.conn
+}
+
+func (c *renewingConn) Read(b []byte) (int, error) {
+	for {
+		conn := c.current()
+		n, err := conn.Read(b)
+		if err == nil {
+			if c.waiting.Load() {
+				c.waiting.Store(false)
+			}
+			return n, nil
+		}
+		c.mu.Lock()
+		replaced := c.conn != conn && !c.closed
+		c.mu.Unlock()
+		if !replaced {
+			return n, err
+		}
+	}
+}
+
+func (c *renewingConn) Write(b []byte) (int, error) {
+	if c.enabled.Load() && len(b) >= c.minSize {
+		c.sent(time.Now())
+	}
+	conn := c.current()
+	n, err := conn.Write(b)
+	if err != nil && c.current() != conn {
+		return len(b), nil // lost with the old socket
+	}
+	return n, err
+}
+
+func (c *renewingConn) sent(now time.Time) {
+	if !c.waiting.Load() {
+		c.mu.Lock()
+		c.interval = renewAfter
+		c.mu.Unlock()
+		c.renewAt.Store(now.Add(renewAfter).UnixNano())
+		c.waiting.Store(true)
+		return
+	}
+	if now.UnixNano() >= c.renewAt.Load() && c.renewing.CompareAndSwap(false, true) {
+		go func() {
+			defer c.renewing.Store(false)
+			c.renew()
+		}()
+	}
+}
+
+func (c *renewingConn) renew() {
+	ctx, cancel := context.WithTimeout(context.Background(), renewDialTimeout)
+	defer cancel()
+	conn, err := c.dial(ctx)
+	if err != nil {
+		c.renewAt.Store(time.Now().Add(renewRetry).UnixNano())
+		return
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	setUDPBuffers(conn, c.readBuffer, c.writeBuffer)
+	old := c.conn
+	c.conn = conn
+	if c.interval *= 3; c.interval > renewMaxInterval {
+		c.interval = renewMaxInterval
+	}
+	c.renewAt.Store(time.Now().Add(c.interval).UnixNano())
+	c.mu.Unlock()
+	_ = old.Close()
+}
+
+func setUDPBuffers(conn net.Conn, read, write int) {
+	if c, ok := conn.(interface{ SetReadBuffer(int) error }); ok && read > 0 {
+		_ = c.SetReadBuffer(read)
+	}
+	if c, ok := conn.(interface{ SetWriteBuffer(int) error }); ok && write > 0 {
+		_ = c.SetWriteBuffer(write)
+	}
+}
+
+func (c *renewingConn) SetReadBuffer(bytes int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readBuffer = bytes
+	setUDPBuffers(c.conn, bytes, 0)
+	return nil
+}
+
+func (c *renewingConn) SetWriteBuffer(bytes int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writeBuffer = bytes
+	setUDPBuffers(c.conn, 0, bytes)
+	return nil
+}
+
+func (c *renewingConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	conn := c.conn
+	c.mu.Unlock()
+	return conn.Close()
+}
+
+func (c *renewingConn) LocalAddr() net.Addr                { return c.current().LocalAddr() }
+func (c *renewingConn) RemoteAddr() net.Addr               { return c.current().RemoteAddr() }
+func (c *renewingConn) SetDeadline(t time.Time) error      { return c.current().SetDeadline(t) }
+func (c *renewingConn) SetReadDeadline(t time.Time) error  { return c.current().SetReadDeadline(t) }
+func (c *renewingConn) SetWriteDeadline(t time.Time) error { return c.current().SetWriteDeadline(t) }
+
+// renewingSocketConn is for a conn that is a socket, which its users can tell by this.
+type renewingSocketConn struct{ *renewingConn }
+
+func (c renewingSocketConn) SyscallConn() (syscall.RawConn, error) {
+	if conn, ok := c.current().(syscall.Conn); ok {
+		return conn.SyscallConn()
+	}
+	return nil, syscall.EINVAL
+}
+
+// wireGuardMinDataSize is that of a TCP SYN in the tunnel. A server answers packets with
+// content within 10 seconds, but a keepalive not at all.
+const wireGuardMinDataSize = 96
+
+// renewingDialer dials the UDP connection of a WireGuard device.
+type renewingDialer struct{ N.Dialer }
+
+func (d renewingDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil || N.NetworkName(network) != N.NetworkUDP {
+		return conn, err
+	}
+	c := newRenewingConn(conn, wireGuardMinDataSize, func(ctx context.Context) (net.Conn, error) {
+		return d.Dialer.DialContext(ctx, network, destination)
+	})
+	c.enable()
+	return c, nil
+}

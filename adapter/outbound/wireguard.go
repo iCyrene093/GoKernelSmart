@@ -385,7 +385,7 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
 		}
 	}
 	outbound.runCtx, outbound.runCancel = context.WithCancel(context.Background())
-	outbound.bind = wireguard.NewClientBind(outbound.runCtx, wgSingErrorHandler{outbound.Name()}, singDialer, isConnect, outbound.connectAddr.AddrPort(), reserved)
+	outbound.bind = wireguard.NewClientBind(outbound.runCtx, wgSingErrorHandler{outbound.Name()}, renewingDialer{singDialer}, isConnect, outbound.connectAddr.AddrPort(), reserved)
 
 	if outbound.bind == nil {
 		return nil, E.New("failed to create wireguard client bind")
