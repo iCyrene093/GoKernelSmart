@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"syscall"
@@ -52,6 +53,45 @@ func TestPathWatchConn(t *testing.T) {
 	_, err := conn.Read(make([]byte, 1))
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, w.progress.Load())
+}
+
+// One connection that works must not hide another one that doesn't.
+func TestPathWatchMuxConn(t *testing.T) {
+	w := &pathWatch{}
+	dial := func() (net.Conn, net.Conn) {
+		left, right := net.Pipe()
+		t.Cleanup(func() { _ = right.Close() })
+		go func() { _, _ = io.Copy(io.Discard, right) }()
+		return w.watchMuxConn(left), right
+	}
+	alive, peer := dial()
+	dead, _ := dial()
+	idle, _ := dial()
+	defer idle.Close()
+	write := func(conn net.Conn) {
+		_, err := conn.Write([]byte("x"))
+		require.NoError(t, err)
+	}
+	now := time.Now()
+	assert.False(t, w.stalled(now))
+	write(dead)
+	for i := 1; i < 5; i++ {
+		write(alive)
+		go peer.Write([]byte("x"))
+		_, err := alive.Read(make([]byte, 1))
+		require.NoError(t, err)
+		assert.False(t, w.stalled(now.Add(time.Duration(i)*time.Second)))
+	}
+	assert.True(t, w.stalled(now.Add(stallTimeout)))
+	require.NoError(t, dead.Close())
+	assert.False(t, w.stalled(now.Add(stallTimeout)), "the others are fine")
+
+	write(alive)
+	go peer.Write([]byte("x"))
+	_, err := alive.Read(make([]byte, 1))
+	require.NoError(t, err)
+	write(alive) // the end of a stream, nobody answers that
+	assert.False(t, w.stalled(now.Add(time.Hour)), "first stream after a pause")
 }
 
 type testClient struct {

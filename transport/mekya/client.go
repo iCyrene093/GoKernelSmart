@@ -37,6 +37,10 @@ type Client struct {
 	url    string
 	rt     http.RoundTripper
 	once   sync.Once
+
+	mu        sync.Mutex
+	lingering int // closed connections with something left to deliver
+	closed    bool
 }
 
 func NewClient(ctx context.Context, dial DialFunc, cfg Config) (*Client, error) {
@@ -57,8 +61,11 @@ func NewClient(ctx context.Context, dial DialFunc, cfg Config) (*Client, error) 
 }
 
 func (c *Client) Dial(ctx context.Context) (net.Conn, error) {
-	if err := c.ctx.Err(); err != nil {
-		return nil, err
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -72,15 +79,38 @@ func (c *Client) Dial(ctx context.Context) (net.Conn, error) {
 		_ = raw.Close()
 		return nil, err
 	}
-	return &clientConn{Conn: conn, raw: raw}, nil
+	return &clientConn{Conn: conn, raw: raw, client: c}, nil
 }
 
+// Close waits in the background for closed connections that have something left to deliver.
 func (c *Client) Close() error {
+	c.mu.Lock()
+	closed, lingering := c.closed, c.lingering
+	c.closed = true
+	c.mu.Unlock()
+	if lingering == 0 {
+		c.shutdown()
+	} else if !closed {
+		time.AfterFunc(maxLinger, c.shutdown)
+	}
+	return nil
+}
+
+func (c *Client) linger(n int) {
+	c.mu.Lock()
+	c.lingering += n
+	last := c.closed && c.lingering == 0
+	c.mu.Unlock()
+	if last {
+		c.shutdown()
+	}
+}
+
+func (c *Client) shutdown() {
 	c.once.Do(func() {
 		c.cancel()
 		httputils.CloseTransport(c.rt)
 	})
-	return nil
 }
 
 func newRoundTripper(dial DialFunc, h2PoolSize int) http.RoundTripper {
@@ -348,29 +378,40 @@ func (c *Client) newSession() (*requestClientSession, error) {
 // closeLinger is for the polls that tell the server that a connection ended.
 const closeLinger = time.Second
 
+// maxLinger is how long a closed Client waits for its connections to linger.
+const maxLinger = 5 * time.Second
+
 type clientConn struct {
 	*mkcp.Conn
-	raw *requestClientSession
+	raw    *requestClientSession
+	client *Client
+	once   sync.Once
 }
 
 // Close ends the session only after what was written has been delivered.
 func (c *clientConn) Close() error {
 	err := c.Conn.Close()
-	go func() {
-		select {
-		case <-c.Flushed():
-		case <-c.raw.ctx.Done():
-			return
-		}
-		timer := time.NewTimer(closeLinger)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			_ = c.raw.Close()
-		case <-c.raw.ctx.Done():
-		}
-	}()
+	c.once.Do(func() {
+		c.client.linger(1)
+		go c.linger()
+	})
 	return err
+}
+
+func (c *clientConn) linger() {
+	defer c.client.linger(-1)
+	select {
+	case <-c.Flushed():
+	case <-c.raw.ctx.Done():
+		return
+	}
+	timer := time.NewTimer(closeLinger)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		_ = c.raw.Close()
+	case <-c.raw.ctx.Done():
+	}
 }
 
 func (c *clientConn) LocalAddr() net.Addr {

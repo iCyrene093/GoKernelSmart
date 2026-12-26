@@ -50,6 +50,32 @@ func TestCloseDeliversAndEndsSession(t *testing.T) {
 	require.Eventually(t, func() bool { return countSessions(l) == 0 }, 15*time.Second, 50*time.Millisecond)
 }
 
+// The outbound closes a replaced client together with its last connection.
+func TestClientCloseDelivers(t *testing.T) {
+	l, c := newTestPair(t)
+	conn, err := c.Dial(context.Background())
+	require.NoError(t, err)
+	data := make([]byte, 100_000)
+	_, err = conn.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	_ = conn.Close()
+	require.NoError(t, c.Close())
+	_, err = c.Dial(context.Background())
+	require.Error(t, err)
+
+	accepted, err := l.Accept()
+	require.NoError(t, err)
+	_ = accepted.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, _ := io.Copy(io.Discard, accepted)
+	require.EqualValues(t, len(data), n, "written before Close")
+	select {
+	case <-c.ctx.Done():
+	case <-time.After(maxLinger + time.Second):
+		t.Fatal("still running")
+	}
+}
+
 func TestIdleSessionIsClosed(t *testing.T) {
 	l, c := newTestPair(t)
 	s := l.server.Handler.(*server)

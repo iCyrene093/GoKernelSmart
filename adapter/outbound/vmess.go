@@ -653,7 +653,7 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 						if err != nil {
 							return nil, err
 						}
-						return watch.watchConn(c), nil
+						return watch.watchMuxConn(c), nil
 					}, tlsConfig, gunConfig)
 				},
 				option.GrpcOpts.MaxConnections,

@@ -191,6 +191,26 @@ type pathWatch struct {
 	since        time.Time     // of the first stream that saw no progress
 	received     func() uint64 // packets, by the latest QUIC connection
 	lastReceived uint64
+	conns        map[*connActivity]struct{} // see watchMuxConn
+}
+
+// connActivity is for a client that has several connections at a time and picks one of
+// them for a stream: those that work would hide the ones whose path died.
+type connActivity struct {
+	reads, writes atomic.Uint64
+
+	// guarded by pathWatch.mu
+	seenReads, seenWrites uint64
+	since                 time.Time // of the first stream after which nothing was read
+}
+
+func (a *connActivity) stalled(now time.Time) bool {
+	reads, writes := a.reads.Load(), a.writes.Load()
+	if a.since.IsZero() || reads != a.seenReads || writes == a.seenWrites { // or nothing was asked
+		a.seenReads, a.seenWrites, a.since = reads, writes, now
+		return false
+	}
+	return now.Sub(a.since) >= stallTimeout
 }
 
 // stalled is called for each new stream. As streams are only opened to send
@@ -199,6 +219,15 @@ type pathWatch struct {
 func (w *pathWatch) stalled(now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	connStalled := false
+	for conn := range w.conns {
+		if conn.stalled(now) {
+			connStalled = true
+		}
+	}
+	if connStalled {
+		return true
+	}
 	if w.received != nil {
 		if received := w.received(); received != w.lastReceived {
 			w.lastReceived = received
@@ -232,6 +261,37 @@ func (w *pathWatch) watchConn(conn net.Conn) net.Conn {
 	return &watchedConn{Conn: conn, watch: w}
 }
 
+// watchMuxConn also takes the client as stalled when only this connection is. It is for
+// protocols where the peer reacts to every stream on the connection of that stream.
+func (w *pathWatch) watchMuxConn(conn net.Conn) net.Conn {
+	w.progress.Add(1)
+	c := &watchedConn{Conn: conn, watch: w, activity: &connActivity{}}
+	w.addActivity(c.activity)
+	return c
+}
+
+func (w *pathWatch) watchMuxPacketConn(conn net.PacketConn) net.PacketConn {
+	w.progress.Add(1)
+	c := &watchedPacketConn{PacketConn: conn, watch: w, activity: &connActivity{}}
+	w.addActivity(c.activity)
+	return c
+}
+
+func (w *pathWatch) addActivity(a *connActivity) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.conns == nil {
+		w.conns = map[*connActivity]struct{}{}
+	}
+	w.conns[a] = struct{}{}
+}
+
+func (w *pathWatch) removeActivity(a *connActivity) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.conns, a)
+}
+
 func (w *pathWatch) watchPacketConn(conn net.PacketConn) net.PacketConn {
 	w.progress.Add(1)
 	return &watchedPacketConn{PacketConn: conn, watch: w}
@@ -240,7 +300,8 @@ func (w *pathWatch) watchPacketConn(conn net.PacketConn) net.PacketConn {
 // watchedConn has no ReaderReplaceable: reads past it would not be counted.
 type watchedConn struct {
 	net.Conn
-	watch *pathWatch
+	watch    *pathWatch
+	activity *connActivity // nil unless from watchMuxConn
 }
 
 func (c *watchedConn) Upstream() any { return c.Conn }
@@ -249,21 +310,56 @@ func (c *watchedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		c.watch.progress.Add(1)
+		if c.activity != nil {
+			c.activity.reads.Add(1)
+		}
 	}
 	return n, err
 }
 
+func (c *watchedConn) Write(b []byte) (int, error) {
+	if c.activity != nil {
+		c.activity.writes.Add(1)
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *watchedConn) Close() error {
+	if c.activity != nil {
+		c.watch.removeActivity(c.activity)
+	}
+	return c.Conn.Close()
+}
+
 type watchedPacketConn struct {
 	net.PacketConn
-	watch *pathWatch
+	watch    *pathWatch
+	activity *connActivity // nil unless from watchMuxPacketConn
 }
 
 func (c *watchedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(b)
 	if err == nil {
 		c.watch.progress.Add(1)
+		if c.activity != nil {
+			c.activity.reads.Add(1)
+		}
 	}
 	return n, addr, err
+}
+
+func (c *watchedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if c.activity != nil {
+		c.activity.writes.Add(1)
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+func (c *watchedPacketConn) Close() error {
+	if c.activity != nil {
+		c.watch.removeActivity(c.activity)
+	}
+	return c.PacketConn.Close()
 }
 
 func (c *watchedPacketConn) SetReadBuffer(bytes int) error {

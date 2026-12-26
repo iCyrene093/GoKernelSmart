@@ -30,5 +30,5 @@ func (d peerTimeoutDialer) DialContext(ctx context.Context, network, address str
 	if err != nil {
 		return nil, err
 	}
-	return d.watch.watchConn(c), nil
+	return d.watch.watchMuxConn(c), nil
 }
