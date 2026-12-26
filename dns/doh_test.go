@@ -88,7 +88,7 @@ func TestDoHStuckDial(t *testing.T) {
 		} else {
 			require.EqualValues(t, 1, proto.Load())
 		}
-		_ = c.(*dnsOverHTTPS).Close()
+		_ = c.(*dohWrapper).Close()
 	}
 }
 
@@ -106,6 +106,6 @@ func TestDoHRedirect(t *testing.T) {
 	require.NoError(t, err)
 
 	c := newDoHClient(srv.URL+"/dns-query", nil, false, map[string]string{"skip-cert-verify": "true"}, nil, "")
-	defer c.(*dnsOverHTTPS).Close()
+	defer c.(*dohWrapper).Close()
 	queryDoH(t, c)
 }

@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"runtime"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,6 +47,7 @@ type pool[T any] struct {
 	factory Factory[T]
 	evict   func(T)
 	maxAge  int64
+	closed  atomic.Bool
 }
 
 func (p *pool[T]) GetContext(ctx context.Context) (T, error) {
@@ -80,6 +82,9 @@ func (p *pool[T]) Put(item T) {
 
 	select {
 	case p.ch <- e:
+		if p.closed.Load() { // the drain of Close may have missed it
+			p.drain()
+		}
 		return
 	default:
 		// pool is full
@@ -90,12 +95,27 @@ func (p *pool[T]) Put(item T) {
 	}
 }
 
-func recycle[T any](p *Pool[T]) {
-	for item := range p.pool.ch {
-		if p.pool.evict != nil {
-			p.pool.evict(item.elm)
+func (p *pool[T]) drain() {
+	for {
+		select {
+		case item := <-p.ch:
+			if p.evict != nil {
+				p.evict(item.elm)
+			}
+		default:
+			// Never wait for more: this may run as a finalizer, and all finalizers
+			// of the process share one goroutine.
+			return
 		}
 	}
+}
+
+// Close evicts the elements of the pool, and all that are put into it later. An owner
+// that is reachable from the factory has to call it: it makes the pool part of a
+// cycle, so that the finalizer never runs.
+func (p *Pool[T]) Close() {
+	p.closed.Store(true)
+	p.drain()
 }
 
 func New[T any](factory Factory[T], options ...Option[T]) *Pool[T] {
@@ -109,6 +129,6 @@ func New[T any](factory Factory[T], options ...Option[T]) *Pool[T] {
 	}
 
 	P := &Pool[T]{p}
-	runtime.SetFinalizer(P, recycle[T])
+	runtime.SetFinalizer(P, (*Pool[T]).Close)
 	return P
 }

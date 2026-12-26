@@ -13,21 +13,73 @@ import (
 	list "github.com/bahlo/generic-list-go"
 )
 
+// stallTimeout is how long nothing may arrive on a connection, while new streams are
+// opened on it, before it is taken as stalled.
+const stallTimeout = 5 * time.Second
+
+type pooledClient struct {
+	Client
+	seen  uint64    // packets received at since
+	since time.Time // of the first stream that saw no other packet
+}
+
+// use is called for each new stream.
+func (c *pooledClient) use(now time.Time) {
+	if received := c.PacketsReceived(); received == 0 || received != c.seen {
+		c.seen, c.since = received, now
+	}
+	c.SetLastVisited(now)
+}
+
+// stalled tells whether the path of the connection looks dead: the server acknowledges
+// every stream, but nothing arrived since one was opened. QUIC takes much longer to
+// notice, and a new connection would work meanwhile.
+func (c *pooledClient) stalled(now time.Time) bool {
+	received := c.PacketsReceived() // 0 without a connection, there is nothing to replace then
+	return received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
+}
+
 type PoolClient struct {
 	newClientOptionV4 *ClientOptionV4
 	newClientOptionV5 *ClientOptionV5
 
 	dialFn          DialFunc
-	tcpClients      list.List[Client]
+	tcpClients      list.List[*pooledClient]
 	tcpClientsMutex sync.Mutex
-	udpClients      list.List[Client]
+	udpClients      list.List[*pooledClient]
 	udpClientsMutex sync.Mutex
+	closed          bool // guarded by both mutexes
+}
+
+// Close closes the connections. The clients can't rely on their finalizer for that:
+// they reach themselves through dialFn and the outbound it belongs to.
+func (t *PoolClient) Close() error {
+	t.tcpClientsMutex.Lock()
+	defer t.tcpClientsMutex.Unlock()
+	t.udpClientsMutex.Lock()
+	defer t.udpClientsMutex.Unlock()
+	t.closed = true
+	for _, clients := range []*list.List[*pooledClient]{&t.tcpClients, &t.udpClients} {
+		for it := clients.Front(); it != nil; it = it.Next() {
+			it.Value.Close()
+		}
+		clients.Init()
+	}
+	return nil
 }
 
 func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
-	conn, err := t.getClient(false).DialContext(ctx, metadata)
+	client, err := t.getClient(false)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := client.DialContext(ctx, metadata)
 	if errors.Is(err, TooManyOpenStreams) {
-		conn, err = t.newClient(false).DialContext(ctx, metadata)
+		client, err = t.newClient(false)
+		if err != nil {
+			return nil, err
+		}
+		conn, err = client.DialContext(ctx, metadata)
 	}
 	if err != nil {
 		return nil, err
@@ -36,9 +88,17 @@ func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net
 }
 
 func (t *PoolClient) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error) {
-	pc, err := t.getClient(true).ListenPacket(ctx, metadata)
+	client, err := t.getClient(true)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := client.ListenPacket(ctx, metadata)
 	if errors.Is(err, TooManyOpenStreams) {
-		pc, err = t.newClient(true).ListenPacket(ctx, metadata)
+		client, err = t.newClient(true)
+		if err != nil {
+			return nil, err
+		}
+		pc, err = client.ListenPacket(ctx, metadata)
 	}
 	if err != nil {
 		return nil, err
@@ -46,7 +106,7 @@ func (t *PoolClient) ListenPacket(ctx context.Context, metadata *C.Metadata) (ne
 	return N.NewRefPacketConn(pc, t), nil
 }
 
-func (t *PoolClient) newClient(udp bool) (client Client) {
+func (t *PoolClient) newClient(udp bool) (client Client, err error) {
 	clients := &t.tcpClients
 	clientsMutex := &t.tcpClientsMutex
 	if udp {
@@ -57,30 +117,34 @@ func (t *PoolClient) newClient(udp bool) (client Client) {
 	clientsMutex.Lock()
 	defer clientsMutex.Unlock()
 
+	if t.closed {
+		return nil, net.ErrClosed
+	}
 	if t.newClientOptionV4 != nil {
 		client = NewClientV4(t.newClientOptionV4, udp, t.dialFn)
 	} else {
 		client = NewClientV5(t.newClientOptionV5, udp, t.dialFn)
 	}
 
-	client.SetLastVisited(time.Now())
-
-	clients.PushFront(client)
-	return client
+	pooled := &pooledClient{Client: client}
+	pooled.use(time.Now())
+	clients.PushFront(pooled)
+	return client, nil
 }
 
-func (t *PoolClient) getClient(udp bool) Client {
+func (t *PoolClient) getClient(udp bool) (Client, error) {
 	clients := &t.tcpClients
 	clientsMutex := &t.tcpClientsMutex
 	if udp {
 		clients = &t.udpClients
 		clientsMutex = &t.udpClientsMutex
 	}
-	var bestClient Client
+	var bestClient *pooledClient
 
 	func() {
 		clientsMutex.Lock()
 		defer clientsMutex.Unlock()
+		now := time.Now()
 		for it := clients.Front(); it != nil; {
 			client := it.Value
 			if client == nil {
@@ -89,10 +153,9 @@ func (t *PoolClient) getClient(udp bool) Client {
 				it = next
 				continue
 			}
-			if bestClient == nil {
-				bestClient = client
-			} else {
-				if client.OpenStreams() < bestClient.OpenStreams() {
+			if bestClient == nil || client.OpenStreams() < bestClient.OpenStreams() {
+				// its streams go on if the path recovers, only new ones avoid it
+				if !client.stalled(now) {
 					bestClient = client
 				}
 			}
@@ -100,7 +163,7 @@ func (t *PoolClient) getClient(udp bool) Client {
 		}
 		for it := clients.Front(); it != nil; {
 			client := it.Value
-			if client != bestClient && client.OpenStreams() == 0 && time.Now().Sub(client.LastVisited()) > 30*time.Minute {
+			if client != bestClient && client.OpenStreams() == 0 && now.Sub(client.LastVisited()) > 30*time.Minute {
 				client.Close()
 				next := it.Next()
 				clients.Remove(it)
@@ -109,13 +172,15 @@ func (t *PoolClient) getClient(udp bool) Client {
 			}
 			it = it.Next()
 		}
+		if bestClient != nil {
+			bestClient.use(now)
+		}
 	}()
 
 	if bestClient == nil {
 		return t.newClient(udp)
 	} else {
-		bestClient.SetLastVisited(time.Now())
-		return bestClient
+		return bestClient, nil
 	}
 }
 

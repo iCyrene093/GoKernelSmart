@@ -19,6 +19,7 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
+	"github.com/metacubex/quic-go"
 	"golang.org/x/exp/slices"
 )
 
@@ -43,6 +44,7 @@ type ClientOptions struct {
 
 type Client struct {
 	ctx              context.Context
+	cancel           context.CancelFunc
 	dialer           C.Dialer
 	dialOptions      DialOptionsFunc
 	server           string
@@ -52,11 +54,75 @@ type Client struct {
 	healthCheck      bool
 	healthCheckTimer *time.Timer
 	count            atomic.Int64
+
+	reads    atomic.Uint64
+	quicConn atomic.Pointer[quic.Conn]
+	retired  atomic.Bool
+
+	seen  uint64    // received at since, both guarded by PoolClient.mutex
+	since time.Time // of the first stream after which nothing arrived
+}
+
+// stallTimeout is how long nothing may arrive on a connection, while new streams are
+// opened on it, before it is taken as stalled.
+const stallTimeout = 5 * time.Second
+
+func (c *Client) received() uint64 {
+	n := c.reads.Load()
+	if quicConn := c.quicConn.Load(); quicConn != nil {
+		n += quicConn.ConnectionStats().PacketsReceived
+	}
+	return n
+}
+
+// use is called for each new stream.
+func (c *Client) use(now time.Time) {
+	if received := c.received(); received == 0 || received != c.seen {
+		c.seen, c.since = received, now
+	}
+}
+
+// stalled tells whether the path of the connection looks dead: the server reacts to every
+// stream, but nothing arrived since one was opened. The transport takes much longer to
+// notice, and a new connection would work meanwhile.
+func (c *Client) stalled(now time.Time) bool {
+	received := c.received() // 0 without a connection, there is nothing to replace then
+	return received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
+}
+
+// retire closes the client after its last stream, which may go on if the path recovers.
+func (c *Client) retire() {
+	c.retired.Store(true)
+	if c.count.Load() == 0 {
+		_ = c.Close()
+	}
+}
+
+type readCounter struct {
+	net.Conn
+	reads *atomic.Uint64
+}
+
+func (c *readCounter) Upstream() any { return c.Conn }
+
+func (c *readCounter) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.reads.Add(1)
+	}
+	return n, err
 }
 
 func NewClient(ctx context.Context, options ClientOptions) (client *Client, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
 	client = &Client{
 		ctx:         ctx,
+		cancel:      cancel,
 		dialer:      options.Dialer,
 		dialOptions: options.DialOptions,
 		server:      options.Server,
@@ -108,7 +174,7 @@ func (c *Client) h2RoundTripper(tlsConfig *vmess.TLSConfig) {
 			if err != nil {
 				return nil, err
 			}
-			tlsConn, err := vmess.StreamTLSConn(ctx, conn, tlsConfig)
+			tlsConn, err := vmess.StreamTLSConn(ctx, &readCounter{Conn: conn, reads: &c.reads}, tlsConfig)
 			if err != nil {
 				_ = conn.Close()
 				return nil, err
@@ -158,7 +224,9 @@ func (c *Client) roundTrip(ctx context.Context, request *http.Request, conn *htt
 	}
 	c.count.Add(1)
 	conn.closeFn = once.OnceFunc(func() {
-		c.count.Add(-1)
+		if c.count.Add(-1) == 0 && c.retired.Load() {
+			_ = c.Close()
+		}
 	})
 	requestCtx, cancel := context.WithCancel(c.ctx) // requestCtx must alive during conn not closed
 	conn.cancelFn = cancel                          // cancel ctx when conn closed
@@ -256,10 +324,9 @@ func (c *Client) ListenICMP(ctx context.Context) (*IcmpConn, error) {
 }
 
 func (c *Client) Close() error {
+	// Ends the health check too, which would otherwise connect again.
+	c.cancel()
 	httputils.CloseTransport(c.roundTripper)
-	if c.healthCheckTimer != nil {
-		c.healthCheckTimer.Stop()
-	}
 	return nil
 }
 
@@ -290,6 +357,8 @@ type PoolClient struct {
 	ctx            context.Context
 	options        ClientOptions
 	clients        []*Client
+	retired        []*Client // no new streams, see Client.retire
+	closed         bool
 }
 
 func NewPoolClient(ctx context.Context, options ClientOptions) (*PoolClient, error) {
@@ -342,18 +411,44 @@ func (c *PoolClient) Close() error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	var errs []error
-	for _, t := range c.clients {
+	for _, t := range append(c.clients, c.retired...) {
 		if err := t.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	c.clients = nil
+	c.clients, c.retired, c.closed = nil, nil, true
 	return errors.Join(errs...)
 }
 
 func (c *PoolClient) getClient() (*Client, error) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	if c.closed {
+		return nil, net.ErrClosed
+	}
+	now := time.Now()
+	c.retireStalledLocked(now)
+	transport, err := c.selectClientLocked()
+	if err != nil {
+		return nil, err
+	}
+	transport.use(now)
+	return transport, nil
+}
+
+func (c *PoolClient) retireStalledLocked(now time.Time) {
+	c.retired = slices.DeleteFunc(c.retired, func(t *Client) bool { return t.count.Load() == 0 })
+	c.clients = slices.DeleteFunc(c.clients, func(t *Client) bool {
+		if !t.stalled(now) {
+			return false
+		}
+		c.retired = append(c.retired, t)
+		t.retire()
+		return true
+	})
+}
+
+func (c *PoolClient) selectClientLocked() (*Client, error) {
 	var transport *Client
 	for _, t := range c.clients {
 		if transport == nil || t.count.Load() < transport.count.Load() {

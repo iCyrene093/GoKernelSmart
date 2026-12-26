@@ -113,9 +113,20 @@ func newDoHClient(urlString string, r resolver.Resolver, preferH3 bool, params m
 	}
 	doh.nameCertVerify = params["name-cert-verify"]
 
-	runtime.SetFinalizer(doh, (*dnsOverHTTPS).Close)
+	wrapper := &dohWrapper{doh}
+	runtime.SetFinalizer(wrapper, (*dohWrapper).Close)
+	return wrapper
+}
 
-	return doh
+// dohWrapper is what the finalizer is for: the dial functions of a transport refer to
+// the dnsOverHTTPS that holds it, and a finalizer never runs for an object in a cycle.
+type dohWrapper struct {
+	*dnsOverHTTPS
+}
+
+func (w *dohWrapper) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	defer runtime.KeepAlive(w)
+	return w.dnsOverHTTPS.ExchangeContext(ctx, m)
 }
 
 // Address implements the Upstream interface for *dnsOverHTTPS.
@@ -188,8 +199,6 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 func (doh *dnsOverHTTPS) Close() (err error) {
 	_ = doh.clientMu.Acquire(context.Background(), 1)
 	defer doh.clientMu.Release(1)
-
-	runtime.SetFinalizer(doh, nil)
 
 	if doh.client == nil {
 		return nil

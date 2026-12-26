@@ -38,6 +38,7 @@ type clientImpl struct {
 
 	quicConn  *quic.Conn
 	connMutex sync.Mutex
+	statsConn atomic.Pointer[quic.Conn] // quicConn, connMutex is held while dialing
 
 	openStreams atomic.Int64
 	closed      atomic.Bool
@@ -50,6 +51,13 @@ type clientImpl struct {
 
 func (t *clientImpl) OpenStreams() int64 {
 	return t.openStreams.Load()
+}
+
+func (t *clientImpl) PacketsReceived() uint64 {
+	if quicConn := t.statsConn.Load(); quicConn != nil {
+		return quicConn.ConnectionStats().PacketsReceived
+	}
+	return 0
 }
 
 func (t *clientImpl) LastVisited() time.Time {
@@ -85,6 +93,7 @@ func (t *clientImpl) getQuicConn(ctx context.Context) (*quic.Conn, error) {
 	}()
 
 	t.quicConn = quicConn
+	t.statsConn.Store(quicConn)
 	t.openStreams.Store(0)
 	return quicConn, nil
 }
@@ -240,6 +249,7 @@ func (t *clientImpl) forceClose(quicConn *quic.Conn, err error) {
 	if quicConn != nil {
 		if quicConn == t.quicConn {
 			t.quicConn = nil
+			t.statsConn.Store(nil)
 		}
 	}
 	errStr := ""
@@ -260,7 +270,7 @@ func (t *clientImpl) forceClose(quicConn *quic.Conn, err error) {
 
 func (t *clientImpl) Close() {
 	t.closed.Store(true)
-	if t.openStreams.Load() == 0 {
+	if t.openStreams.Load() <= 0 {
 		t.forceClose(nil, types.ClientClosed)
 	}
 }
@@ -304,7 +314,7 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
 			func() {
 				time.AfterFunc(C.DefaultTCPTimeout, func() {
 					openStreams := t.openStreams.Add(-1)
-					if openStreams == 0 && t.closed.Load() {
+					if openStreams <= 0 && t.closed.Load() {
 						t.forceClose(quicConn, types.ClientClosed)
 					}
 				})
@@ -355,7 +365,7 @@ func (t *clientImpl) ListenPacket(ctx context.Context, metadata *C.Metadata) (ne
 			t.udpInputMap.Delete(connId)
 			time.AfterFunc(C.DefaultUDPTimeout, func() {
 				openStreams := t.openStreams.Add(-1)
-				if openStreams == 0 && t.closed.Load() {
+				if openStreams <= 0 && t.closed.Load() {
 					t.forceClose(quicConn, types.ClientClosed)
 				}
 			})

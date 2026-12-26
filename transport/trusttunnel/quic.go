@@ -40,6 +40,7 @@ func (c *Client) quicRoundTripper(tlsConfig *vmess.TLSConfig, congestionControlN
 				return nil, err
 			}
 			common.SetCongestionController(quicConn, congestionControlName, cwnd, bbrProfile)
+			c.quicConn.Store(quicConn)
 			return quicConn, nil
 		},
 	}
