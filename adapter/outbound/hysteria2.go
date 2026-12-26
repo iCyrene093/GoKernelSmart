@@ -294,7 +294,14 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			STUNServers: option.RealmOpts.STUNServers,
 			HTTPClient: &http.Client{
 				Transport: &http.Transport{
-					DialContext:     outbound.dialer.DialContext,
+					// The transport detaches dials from the request and lets all
+					// requests to a host wait for the same one, so a dial that got
+					// stuck must end on its own or it blocks every reconnect.
+					DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+						ctx, cancel := context.WithTimeout(ctx, C.DefaultTCPTimeout)
+						defer cancel()
+						return outbound.dialer.DialContext(ctx, network, address)
+					},
 					TLSClientConfig: httpTLSClientConfig,
 					// from http.DefaultTransport
 					ForceAttemptHTTP2:     true,
