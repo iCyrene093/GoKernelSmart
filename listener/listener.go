@@ -6,8 +6,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	"github.com/metacubex/mihomo/common/atomic"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/http"
@@ -506,27 +508,29 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 	log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())
 }
 
-func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
-	tunConf.Sort()
+// tunRetryDelays are the waits before another attempt after TUN failed to start.
+// The causes are often gone soon, like a device that is still being released or a
+// network that isn't up yet at boot, and nothing is proxied until TUN is there.
+var tunRetryDelays = []time.Duration{5 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute}
 
+// tunGeneration changes with every config for TUN, which ends the attempts for an older one.
+var tunGeneration atomic.Int64
+
+func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 	tunMux.Lock()
+	defer tunMux.Unlock()
+	reCreateTun(tunConf, tunnel, tunGeneration.Add(1), 0)
+}
+
+// reCreateTun must be called with tunMux held.
+func reCreateTun(tunConf LC.Tun, tunnel C.Tunnel, generation int64, attempt int) {
+	tunConf.Sort()
 	defer func() {
 		LastTunConf = tunConf
-		tunMux.Unlock()
-	}()
-
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("Start TUN listening error: %s", err.Error())
-			tunConf.Enable = false
-		}
 	}()
 
 	if tunConf.Equal(LastTunConf) {
-		if tunLister != nil { // some default value in dialer maybe changed when config reload, reset at here
-			tunLister.OnReload()
-		}
+		reloadTun()
 		return
 	}
 
@@ -536,13 +540,42 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		return
 	}
 
-	lister, err := sing_tun.New(tunConf, tunnel)
+	lister, err := newTunListener(tunConf, tunnel)
 	if err != nil {
+		log.Errorln("Start TUN listening error: %s", err.Error())
+		// a file descriptor is gone after the first attempt
+		if attempt < len(tunRetryDelays) && tunConf.FileDescriptor == 0 {
+			delay, retryConf := tunRetryDelays[attempt], tunConf
+			log.Warnln("[TUN] Will try to start again in %s", delay)
+			time.AfterFunc(delay, func() {
+				tunMux.Lock()
+				defer tunMux.Unlock()
+				if tunGeneration.Load() == generation {
+					reCreateTun(retryConf, tunnel, generation, attempt+1)
+				}
+			})
+		}
+		tunConf.Enable = false
 		return
 	}
 	tunLister = lister
 
 	log.Infoln("[TUN] Tun adapter listening at: %s", tunLister.Address())
+}
+
+var newTunListener = sing_tun.New
+
+// ReloadTun is for config changes that aren't about TUN.
+func ReloadTun() {
+	tunMux.Lock()
+	defer tunMux.Unlock()
+	reloadTun()
+}
+
+func reloadTun() {
+	if tunLister != nil { // some default value in dialer maybe changed when config reload, reset at here
+		tunLister.OnReload()
+	}
 }
 
 func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
@@ -559,7 +592,7 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 	tcpOld := lo.Map(
 		lo.Keys(tunnelTCPListeners),
 		func(key string, _ int) addrProxy {
-			parts := strings.Split(key, "/")
+			parts := strings.SplitN(key, "/", 3) // the proxy name may have a "/" too
 			return addrProxy{
 				network: "tcp",
 				addr:    parts[0],
@@ -571,7 +604,7 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 	udpOld := lo.Map(
 		lo.Keys(tunnelUDPListeners),
 		func(key string, _ int) addrProxy {
-			parts := strings.Split(key, "/")
+			parts := strings.SplitN(key, "/", 3) // the proxy name may have a "/" too
 			return addrProxy{
 				network: "udp",
 				addr:    parts[0],
@@ -794,5 +827,6 @@ func closeTunListener() {
 }
 
 func Cleanup() {
+	tunGeneration.Add(1)
 	closeTunListener()
 }

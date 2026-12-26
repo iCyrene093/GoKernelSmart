@@ -34,6 +34,9 @@ import (
 
 const tailscaleExitNodeRetryInterval = 10 * time.Second
 
+// tailscaleStartRetryInterval is how long a failed start is reported without another attempt.
+const tailscaleStartRetryInterval = 10 * time.Second
+
 type Tailscale struct {
 	*Base
 	server      *tsnet.Server
@@ -41,15 +44,15 @@ type Tailscale struct {
 	option      TailscaleOption
 	ctx         context.Context
 	cancel      context.CancelFunc
-	startOnce   sync.Once
-	startErr    error
-	started     bool
 
-	backendInitOnce sync.Once
-	backendInitCh   chan struct{}
-	backendInitErr  error
-
+	startMux      sync.Mutex // guards the fields below
+	started       bool
 	serverStarted bool
+	closed        bool
+	startErr      error
+	startErrTime  time.Time
+
+	backendInitCh chan struct{}
 
 	unregisterDNSResolver func()
 }
@@ -155,7 +158,16 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		backendInitCh: make(chan struct{}),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
-	outbound.server = &tsnet.Server{
+	outbound.server = outbound.newServer()
+	dnsTransport := tailscaleDNSTransport{tailscale: outbound}
+	outbound.dnsResolver = dns.NewResolverFromClient(dnsTransport)
+	outbound.unregisterDNSResolver = dns.RegisterTailscaleDnsClient(option.Name, dnsTransport)
+	return outbound, nil
+}
+
+func (t *Tailscale) newServer() *tsnet.Server {
+	option := t.option
+	return &tsnet.Server{
 		Dir:           option.StateDir,
 		Hostname:      option.Hostname,
 		AuthKey:       option.AuthKey,
@@ -164,7 +176,7 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		AdvertiseTags: option.AdvertiseTags,
 		SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
 			log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", option.Name, network, address)
-			conn, err := outbound.dialer.DialContext(ctx, network, address)
+			conn, err := t.dialer.DialContext(ctx, network, address)
 			log.Debugln("[Tailscale](%s) SystemDialer: finish dial %s %s, err: %v", option.Name, network, address, err)
 			return conn, err
 		},
@@ -176,7 +188,7 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 			} else {
 				rAddrPort = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
 			}
-			pc, err := outbound.dialer.ListenPacket(ctx, network, address, rAddrPort)
+			pc, err := t.dialer.ListenPacket(ctx, network, address, rAddrPort)
 			log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", option.Name, network, address, err)
 			return pc, err
 		},
@@ -194,30 +206,45 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 			log.Debugln("[Tailscale](%s) %s", option.Name, fmt.Sprintf(format, args...))
 		},
 	}
-	dnsTransport := tailscaleDNSTransport{tailscale: outbound}
-	outbound.dnsResolver = dns.NewResolverFromClient(dnsTransport)
-	outbound.unregisterDNSResolver = dns.RegisterTailscaleDnsClient(option.Name, dnsTransport)
-	return outbound, nil
 }
 
 func (t *Tailscale) start() error {
-	t.startOnce.Do(func() {
+	t.startMux.Lock()
+	defer t.startMux.Unlock()
+	if t.closed {
+		return errors.New("tailscale outbound closed")
+	}
+	if t.started {
+		return nil
+	}
+	if t.startErr != nil {
+		if time.Since(t.startErrTime) < tailscaleStartRetryInterval {
+			return t.startErr
+		}
+		if !t.serverStarted {
+			t.server = t.newServer() // tsnet.Server keeps the result of its first start for good
+		}
+	}
+	if t.startErr = t.startLocked(); t.startErr != nil {
+		t.startErrTime = time.Now()
+		log.Warnln("[Tailscale](%s) start failed: %v", t.Name(), t.startErr)
+		return t.startErr
+	}
+	t.started = true
+	go t.watchBackendState()
+	return nil
+}
+
+func (t *Tailscale) startLocked() error {
+	if !t.serverStarted {
 		if err := t.server.Start(); err != nil {
-			t.startErr = err
-			t.setBackendInitialized(err)
-			return
+			return err
 		}
 		t.serverStarted = true
-		ctx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
-		defer cancel()
-		if err := t.applyPrefs(ctx); err != nil {
-			t.startErr = err
-			t.setBackendInitialized(err)
-			return
-		}
-		go t.watchBackendState()
-	})
-	return t.startErr
+	}
+	ctx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
+	defer cancel()
+	return t.applyPrefs(ctx)
 }
 
 func (t *Tailscale) ensureStarted(ctx context.Context) error {
@@ -227,41 +254,56 @@ func (t *Tailscale) ensureStarted(ctx context.Context) error {
 	return t.waitBackendInitialized(ctx)
 }
 
+// watchBackendState watches until the backend is initialized and the exit node is set.
 func (t *Tailscale) watchBackendState() {
+	initialized := false
+	for {
+		err := t.watchBackendStateOnce(&initialized)
+		if err == nil || t.ctx.Err() != nil {
+			return
+		}
+		log.Warnln("[Tailscale](%s) watch backend state failed, will keep retrying: %v", t.Name(), err)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-timer.C:
+		case <-t.ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
+}
+
+func (t *Tailscale) watchBackendStateOnce(initialized *bool) error {
 	lc, err := t.server.LocalClient()
 	if err != nil {
-		t.setBackendInitialized(err)
-		return
+		return err
 	}
 	watcher, err := lc.WatchIPNBus(t.ctx, ipn.NotifyInitialState)
 	if err != nil {
-		t.setBackendInitialized(err)
-		return
+		return err
 	}
 	defer watcher.Close()
 
-	backendInitialized := false
 	exitNodeNeedsStatus := tailscaleExitNodeNeedsStatus(t.option)
 	for {
 		n, err := watcher.Next()
 		if err != nil {
-			t.setBackendInitialized(err)
-			return
+			return err
 		}
 		if n.State == nil {
 			continue
 		}
 
-		if *n.State != ipn.NoState && !backendInitialized {
-			t.setBackendInitialized(nil)
-			backendInitialized = true
-			if !exitNodeNeedsStatus {
-				return
-			}
+		if *n.State != ipn.NoState && !*initialized {
+			*initialized = true
+			close(t.backendInitCh)
+		}
+		if *initialized && !exitNodeNeedsStatus {
+			return nil
 		}
 		if exitNodeNeedsStatus && *n.State == ipn.Running {
 			t.setExitNode()
-			return
+			return nil
 		}
 	}
 }
@@ -290,17 +332,10 @@ func (t *Tailscale) setExitNode() {
 	}
 }
 
-func (t *Tailscale) setBackendInitialized(err error) {
-	t.backendInitOnce.Do(func() {
-		t.backendInitErr = err
-		close(t.backendInitCh)
-	})
-}
-
 func (t *Tailscale) waitBackendInitialized(ctx context.Context) error {
 	select {
 	case <-t.backendInitCh:
-		return t.backendInitErr
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-t.ctx.Done():
@@ -508,10 +543,10 @@ func (t *Tailscale) Close() error {
 	if t.unregisterDNSResolver != nil {
 		t.unregisterDNSResolver()
 	}
-	t.startOnce.Do(func() {
-		t.startErr = errors.New("tailscale outbound closed")
-	})
-	if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
+	t.startMux.Lock() // waits for a start in progress
+	defer t.startMux.Unlock()
+	t.closed = true
+	if t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
 		return t.server.Close()
 	}
 	return nil

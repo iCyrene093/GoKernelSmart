@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/singledo"
@@ -31,6 +32,11 @@ type ifaceCache struct {
 	ifMapByAddr map[netip.Addr]*Interface
 	ifTable     bart.Table[*Interface]
 }
+
+// missInterval limits how often a name that isn't in the cache leads to a new lookup.
+const missInterval = time.Second
+
+var lastMiss atomic.Int64
 
 var caches = singledo.NewSingle[*ifaceCache](time.Second * 20)
 
@@ -94,6 +100,9 @@ func getCache() (*ifaceCache, error) {
 
 		return cache, nil
 	})
+	if err != nil {
+		FlushCache() // don't keep the error for as long as a result
+	}
 	return value, err
 }
 
@@ -113,7 +122,18 @@ func ResolveInterface(name string) (*Interface, error) {
 
 	iface, ok := ifaces[name]
 	if !ok {
-		return nil, ErrIfaceNotFound
+		// it may have appeared since the cache was filled
+		now := time.Now().UnixNano()
+		if last := lastMiss.Load(); now-last < int64(missInterval) || !lastMiss.CompareAndSwap(last, now) {
+			return nil, ErrIfaceNotFound
+		}
+		FlushCache()
+		if ifaces, err = Interfaces(); err != nil {
+			return nil, err
+		}
+		if iface, ok = ifaces[name]; !ok {
+			return nil, ErrIfaceNotFound
+		}
 	}
 
 	return iface, nil
