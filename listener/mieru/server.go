@@ -1,8 +1,6 @@
 package mieru
 
 import (
-	"errors"
-	"io"
 	"net"
 	"net/netip"
 
@@ -64,11 +62,9 @@ func Handle(conn net.Conn, tunnel C.Tunnel, request *mierumodel.Request, additio
 					// Unresolved UDP packet, return buffer to the pool.
 					put()
 				}
-				// mieru returns EOF or ErrUnexpectedEOF when a session is closed.
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) {
-					break
-				}
-				continue
+				// The packets are framed in a stream. After any error it is either closed
+				// or at an unknown position, so reading on would only spin.
+				break
 			}
 			target, payload, err := socks5.DecodeUDPPacket(data)
 			if err != nil {

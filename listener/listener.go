@@ -180,19 +180,23 @@ func ReCreateSocks(port int, tunnel C.Tunnel) {
 		return
 	}
 
-	tcpListener, err := socks.New(addr, tunnel)
-	if err != nil {
-		return
+	if !shouldTCPIgnore {
+		var tcpListener *socks.Listener
+		tcpListener, err = socks.New(addr, tunnel)
+		if err != nil {
+			return
+		}
+		socksListener = tcpListener
 	}
 
-	udpListener, err := socks.NewUDP(addr, tunnel)
-	if err != nil {
-		tcpListener.Close()
-		return
+	if !shouldUDPIgnore {
+		udpListener, udpErr := socks.NewUDP(addr, tunnel)
+		if udpErr != nil { // TCP is still useful, UDP is tried again with the next config
+			log.Errorln("Start SOCKS UDP server error: %s", udpErr.Error())
+		} else {
+			socksUDPListener = udpListener
+		}
 	}
-
-	socksListener = tcpListener
-	socksUDPListener = udpListener
 
 	log.Infoln("SOCKS proxy listening at: %s", socksListener.Address())
 }
@@ -481,15 +485,22 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 		return
 	}
 
-	mixedListener, err = mixed.New(addr, tunnel)
-	if err != nil {
-		return
+	if !shouldTCPIgnore {
+		var tcpListener *mixed.Listener
+		tcpListener, err = mixed.New(addr, tunnel)
+		if err != nil {
+			return
+		}
+		mixedListener = tcpListener
 	}
 
-	mixedUDPLister, err = socks.NewUDP(addr, tunnel)
-	if err != nil {
-		mixedListener.Close()
-		return
+	if !shouldUDPIgnore {
+		udpListener, udpErr := socks.NewUDP(addr, tunnel)
+		if udpErr != nil { // TCP is still useful, UDP is tried again with the next config
+			log.Errorln("Start Mixed(http+socks) UDP server error: %s", udpErr.Error())
+		} else {
+			mixedUDPLister = udpListener
+		}
 	}
 
 	log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())

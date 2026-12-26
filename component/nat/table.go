@@ -69,6 +69,16 @@ func (t *Table) GetOrCreateLockForLocalConn(lAddr, key string) (*sync.Cond, bool
 	return item, loaded
 }
 
+// HasLockForLocalConn tells whether cond is still held for key.
+func (t *Table) HasLockForLocalConn(lAddr, key string, cond *sync.Cond) bool {
+	entry, loaded := t.getEntry(lAddr)
+	if !loaded {
+		return false
+	}
+	item, loaded := entry.LocalLockMap.Load(key)
+	return loaded && item == cond
+}
+
 func (t *Table) DeleteForLocalConn(lAddr, key string) {
 	entry, loaded := t.getEntry(lAddr)
 	if !loaded {

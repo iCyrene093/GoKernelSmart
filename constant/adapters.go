@@ -359,6 +359,8 @@ type NatTable interface {
 
 	GetOrCreateLockForLocalConn(lAddr string, key string) (*sync.Cond, bool)
 
+	HasLockForLocalConn(lAddr, key string, cond *sync.Cond) bool
+
 	DeleteForLocalConn(lAddr, key string)
 
 	DeleteLockForLocalConn(lAddr, key string)
