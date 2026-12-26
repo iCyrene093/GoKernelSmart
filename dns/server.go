@@ -2,7 +2,10 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"net"
+	"os"
+	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/sockopt"
@@ -63,6 +66,48 @@ func (s *Server) SetService(service resolver.Service) {
 	s.service.Store(service)
 }
 
+// udpReadSize is larger than any sane query. A longer one is an error for the
+// read on Windows.
+const udpReadSize = 4096
+
+// udpReader keeps the server going when a read fails. D.Server otherwise stops
+// at the first error that isn't temporary and closes the socket, after which
+// nothing answers until the listener is created again.
+type udpReader struct {
+	D.PacketConnReader
+}
+
+func newUDPReader(r D.Reader) D.Reader {
+	if pr, ok := r.(D.PacketConnReader); ok {
+		return udpReader{pr}
+	}
+	return r
+}
+
+func (r udpReader) ReadUDP(conn *net.UDPConn, timeout time.Duration) ([]byte, *D.SessionUDP, error) {
+	m, s, err := r.PacketConnReader.ReadUDP(conn, timeout)
+	return m, s, recoverableReadError(err)
+}
+
+func (r udpReader) ReadPacketConn(conn net.PacketConn, timeout time.Duration) ([]byte, net.Addr, error) {
+	m, addr, err := r.PacketConnReader.ReadPacketConn(conn, timeout)
+	return m, addr, recoverableReadError(err)
+}
+
+type temporaryError struct{ error }
+
+func (temporaryError) Timeout() bool   { return false }
+func (temporaryError) Temporary() bool { return true }
+
+func recoverableReadError(err error) error {
+	if err == nil || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return err
+	}
+	log.Debugln("DNS server(UDP) read error: %s", err)
+	time.Sleep(10 * time.Millisecond) // don't spin on an error that stays
+	return temporaryError{err}
+}
+
 func (s *Server) close() {
 	// Shutdown refuses a server whose goroutine is still about to start, and
 	// leaves its socket open.
@@ -116,7 +161,13 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 		}
 
 		log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
-		server.udpServer = &D.Server{Addr: addr, PacketConn: p, Handler: server.UDPHandler()}
+		server.udpServer = &D.Server{
+			Addr:           addr,
+			PacketConn:     p,
+			Handler:        server.UDPHandler(),
+			UDPSize:        udpReadSize,
+			DecorateReader: newUDPReader,
+		}
 		go server.udpServer.ActivateAndServe()
 	}
 

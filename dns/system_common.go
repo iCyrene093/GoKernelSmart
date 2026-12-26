@@ -70,4 +70,7 @@ func (c *systemClient) getDnsClients() ([]dnsClient, error) {
 	return nil, err
 }
 
-func (c *systemClient) ResetConnection() {}
+// ResetConnection is called when the network changed, and its servers with it.
+func (c *systemClient) ResetConnection() {
+	c.expire(0)
+}

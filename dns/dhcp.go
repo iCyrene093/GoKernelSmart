@@ -60,6 +60,10 @@ func (d *dhcpClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg,
 func (d *dhcpClient) ResetConnection() {
 	d.lock.Lock()
 	clients := d.clients
+	// The network changed, ask its DHCP server on the next query. The known
+	// servers stay in use until it answered.
+	d.ifaceInvalidate = time.Time{}
+	d.dnsInvalidate = time.Time{}
 	d.lock.Unlock()
 
 	for _, client := range clients {

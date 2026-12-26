@@ -58,7 +58,14 @@ func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) 
 			UDPSize: dClient.UDPSize,
 		}
 
+		var stopResend func()
+		if network == "udp" {
+			stopResend = resendQuery(m, conn)
+		}
 		msg, _, err := dClient.ExchangeWithConn(m, dConn)
+		if stopResend != nil {
+			stopResend()
+		}
 
 		// Resolvers MUST resend queries over TCP if they receive a truncated UDP response (with TC=1 set)!
 		if msg != nil && msg.Truncated && network == "udp" {
@@ -84,6 +91,36 @@ func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) 
 	case ret := <-ch:
 		return ret.msg, ret.err
 	}
+}
+
+// udpResendAfter is when a query without an answer is sent again. A single lost
+// datagram would otherwise cost the whole timeout.
+var udpResendAfter = []time.Duration{time.Second, 3 * time.Second}
+
+// resendQuery repeats m on conn until the returned function is called. The ID
+// stays the same, so the answer to any of the copies is accepted.
+func resendQuery(m *D.Msg, conn net.Conn) (stop func()) {
+	packed, err := m.Pack()
+	if err != nil {
+		return func() {} // the exchange reports it
+	}
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		for _, after := range udpResendAfter {
+			timer := time.NewTimer(time.Until(start.Add(after)))
+			select {
+			case <-done:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if _, err := conn.Write(packed); err != nil {
+				return
+			}
+		}
+	}()
+	return func() { close(done) }
 }
 
 func (c *client) ResetConnection() {}
