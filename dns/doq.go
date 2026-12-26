@@ -60,15 +60,19 @@ type dnsOverQUIC struct {
 
 	// conn is the current active QUIC connection.  It can be closed and
 	// re-opened when needed.
-	conn   *quic.Conn
+	conn   *doqConn
 	connMu *semaphore.Weighted
-	// answers counts the responses received over any connection.
-	answers atomic.Uint64
 
 	addr           string
 	dialer         *dnsDialer
 	skipCertVerify bool
 	nameCertVerify string
+}
+
+// Count completed responses on the connection that carried them.
+type doqConn struct {
+	*quic.Conn
+	answers atomic.Uint64
 }
 
 // type check
@@ -169,13 +173,13 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	}
 	binary.BigEndian.PutUint16(buf, uint16(len(b)))
 
-	var conn *quic.Conn
+	var conn *doqConn
 	var stream *quic.Stream
 	var start time.Time
 	var answers uint64
 	defer func() {
 		if conn != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
-			time.Since(start) >= silentConnTimeout && doq.answers.Load() == answers {
+			time.Since(start) >= silentConnTimeout && conn.answers.Load() == answers {
 			doq.retireConn(conn)
 		}
 	}()
@@ -184,7 +188,7 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 		if err != nil {
 			return nil, err
 		}
-		start, answers = time.Now(), doq.answers.Load()
+		start, answers = time.Now(), conn.answers.Load()
 		stream, err = conn.OpenStreamSync(ctx)
 		if err == nil {
 			break
@@ -245,7 +249,6 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	if err != nil {
 		return nil, fmt.Errorf("reading response length from %s: %w", doq.Address(), err)
 	}
-	doq.answers.Add(1)
 	if respLen == 0 {
 		return nil, fmt.Errorf("received empty response from %s", doq.Address())
 	}
@@ -258,6 +261,7 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 		return nil, fmt.Errorf("reading response from %s: %w", doq.Address(), err)
 	}
 
+	conn.answers.Add(1)
 	resp = new(D.Msg)
 	err = resp.Unpack(buf[:respLen])
 	if err != nil {
@@ -274,7 +278,7 @@ func (doq *dnsOverQUIC) shouldRetry(err error) (ok bool) {
 }
 
 // Serialize discovery and creation. Concurrent cold queries share one dial.
-func (doq *dnsOverQUIC) getConnection(ctx context.Context) (*quic.Conn, error) {
+func (doq *dnsOverQUIC) getConnection(ctx context.Context) (*doqConn, error) {
 	if err := doq.connMu.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
@@ -283,10 +287,11 @@ func (doq *dnsOverQUIC) getConnection(ctx context.Context) (*quic.Conn, error) {
 		return doq.conn, nil
 	}
 	conn, err := doq.openConnection(ctx)
-	if err == nil {
-		doq.conn = conn
+	if err != nil {
+		return nil, err
 	}
-	return conn, err
+	doq.conn = &doqConn{Conn: conn}
+	return doq.conn, nil
 }
 
 // hasConnection returns true if there's an active QUIC connection.
@@ -303,7 +308,7 @@ func (doq *dnsOverQUIC) hasConnection(ctx context.Context) bool {
 // expires before QUIC notices a path that silently drops packets, and every
 // query until then would be lost on it. Queries that are still using the old
 // connection are given the time to finish.
-func (doq *dnsOverQUIC) retireConn(conn *quic.Conn) {
+func (doq *dnsOverQUIC) retireConn(conn *doqConn) {
 	if !doq.connMu.TryAcquire(1) {
 		return // someone else is already replacing the connection
 	}
@@ -395,7 +400,7 @@ func (doq *dnsOverQUIC) openConnection(ctx context.Context) (quicConn *quic.Conn
 
 // A late failure on an old connection must not close its replacement.
 // Only an explicit reset passes a nil connection.
-func (doq *dnsOverQUIC) closeConnWithError(conn *quic.Conn, err error) {
+func (doq *dnsOverQUIC) closeConnWithError(conn *doqConn, err error) {
 	_ = doq.connMu.Acquire(context.Background(), 1)
 	defer doq.connMu.Release(1)
 	if doq.conn == nil || (conn != nil && conn != doq.conn) {
