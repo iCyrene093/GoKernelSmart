@@ -1628,7 +1628,7 @@ proxies: # socks5
     # quic-versions: [v1] # support v1/v2, default v1
     # udp-over-stream: false # UDP over stream, default false
     # zero-rtt: false # 官方 server 的 0-RTT 路径可能在 JLS 认证完成前读取用户状态（已确认影响 v0.3.11）；使用官方 server 如果遇到不通或断联情况，请在服务端关闭 zero-rtt
-    # keep-alive-interval: 10000
+    # keep-alive-interval: 10000 # 单位为毫秒，默认 10000，负数表示关闭（关闭后空闲约 30 秒的连接会被断开）
     # congestion-controller: bbr # Available: "cubic", "new_reno", "bbr". Default: "cubic"
     # up: 100 Mbps # enables brutal negotiation via a mihomo private extension; client upload speed; falls back to congestion-controller when unsupported
     # down: 100 Mbps # enables brutal negotiation via a mihomo private extension; requested client download speed, capped by listener up; falls back to congestion-controller when unsupported

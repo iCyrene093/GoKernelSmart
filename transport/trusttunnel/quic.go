@@ -24,7 +24,8 @@ func (c *Client) quicRoundTripper(tlsConfig *vmess.TLSConfig, congestionControlN
 		TLSClientConfig: stdConfig,
 		QUICConfig: &quic.Config{
 			Versions:                   []quic.Version{quic.Version1},
-			MaxIdleTimeout:             DefaultQuicMaxIdleTimeout,
+			MaxIdleTimeout:             DefaultQuicDeadTimeout,
+			KeepAlivePeriod:            DefaultQuicKeepAlivePeriod, // idle tunnels must survive MaxIdleTimeout
 			InitialStreamReceiveWindow: DefaultQuicStreamReceiveWindow,
 			DisablePathMTUDiscovery:    !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
 			Allow0RTT:                  false,

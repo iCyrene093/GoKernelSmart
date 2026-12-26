@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/contextutils"
@@ -398,6 +399,30 @@ func (o *OpenVPN) openPacketIO(ctx context.Context) (ovpn.PacketIO, error) {
 	}
 }
 
+// openVPNSilentRestart is how long a server that asks for no ping-restart may stay
+// silent while packets are sent to it. Without that limit nothing ever notices
+// that a UDP tunnel died, and it stays unusable until the config is reloaded.
+const openVPNSilentRestart = 120 * time.Second
+
+// silenceWatch tells for how long sent packets are left without any answer.
+type silenceWatch struct {
+	waitingSince atomic.Int64 // when the first unanswered packet was sent, in unix nanoseconds
+}
+
+func (w *silenceWatch) sent(now time.Time, sinceReceive time.Duration) {
+	if w.waitingSince.Load() <= now.Add(-sinceReceive).UnixNano() {
+		w.waitingSince.Store(now.UnixNano())
+	}
+}
+
+func (w *silenceWatch) silence(now time.Time, sinceReceive time.Duration) time.Duration {
+	waitingSince := w.waitingSince.Load()
+	if waitingSince <= now.Add(-sinceReceive).UnixNano() {
+		return 0 // answered, or nothing was sent
+	}
+	return now.Sub(time.Unix(0, waitingSince))
+}
+
 func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart time.Duration) {
 	runCtx, runCancel := context.WithCancel(o.runCtx)
 	client := o.client
@@ -417,6 +442,7 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart time.Duration) {
 			o.runLock.Release(1)
 		})
 	}
+	var watch silenceWatch
 	go func() {
 		defer stop()
 		buf := make([]byte, 64*1024)
@@ -435,6 +461,9 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart time.Duration) {
 					log.Warnln("[OpenVPN](%s) error writing packet to OpenVPN link: %v", o.name, err)
 				}
 				return
+			}
+			if pingRestart <= 0 {
+				watch.sent(time.Now(), client.SinceReceive())
 			}
 		}
 	}()
@@ -502,6 +531,23 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart time.Duration) {
 						return
 					}
 					timer.Reset(pingRestart - sinceReceive)
+				case <-runCtx.Done():
+					return
+				}
+			}
+		}()
+	} else {
+		go func() {
+			defer stop()
+			ticker := time.NewTicker(openVPNSilentRestart / 8)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					if silence := watch.silence(time.Now(), client.SinceReceive()); silence >= openVPNSilentRestart {
+						log.Warnln("[OpenVPN](%s) no answer from the server for %s, reconnect", o.name, silence.Round(time.Second))
+						return
+					}
 				case <-runCtx.Done():
 					return
 				}

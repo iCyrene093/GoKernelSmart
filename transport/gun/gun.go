@@ -306,6 +306,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 		},
 		Protocols:          protocols,
 		DisableCompression: true,
+		IdleConnTimeout:    idleConnTimeout,
 		HTTP2: &http.HTTP2Config{
 			SendPingTimeout: time.Duration(gunCfg.PingInterval) * time.Second, // If zero, no health check is performed,
 			PingTimeout:     0,
@@ -321,6 +322,10 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 	}
 	return wrap
 }
+
+// idleConnTimeout closes a connection without streams before a NAT on the way
+// forgets it, the next stream would have to wait until that is noticed.
+const idleConnTimeout = 5 * time.Minute
 
 func ServiceNameToPath(serviceName string) string {
 	if strings.HasPrefix(serviceName, "/") { // custom paths

@@ -26,6 +26,8 @@ const (
 	DefaultConnectionTimeout       = 30 * time.Second
 	DefaultHealthCheckTimeout      = 7 * time.Second
 	DefaultQuicMaxIdleTimeout      = 2 * (DefaultConnectionTimeout + DefaultHealthCheckTimeout)
+	DefaultQuicDeadTimeout         = 30 * time.Second // with keep alives, without any answer
+	DefaultQuicKeepAlivePeriod     = 10 * time.Second
 	DefaultSessionTimeout          = 30 * time.Second
 )
 

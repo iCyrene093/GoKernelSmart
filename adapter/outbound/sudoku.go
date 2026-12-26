@@ -12,6 +12,7 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/transport/sudoku"
@@ -284,7 +285,7 @@ func NewSudoku(option SudokuOption) (*Sudoku, error) {
 	if baseConf.SessionMuxEnabled() {
 		outbound.muxDialer, err = sudoku.NewMultiplexDialer(func(ctx context.Context) (net.Conn, error) {
 			cfg := outbound.baseConf
-			return outbound.dialAndHandshake(ctx, &cfg)
+			return outbound.dialAndHandshake(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), &cfg)
 		})
 		if err != nil {
 			return nil, err

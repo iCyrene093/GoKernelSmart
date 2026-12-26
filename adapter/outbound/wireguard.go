@@ -45,6 +45,7 @@ const (
 type wireguardGoDevice interface {
 	Close()
 	IpcSet(uapiConf string) error
+	IpcGet() (string, error)
 }
 
 type WireGuard struct {
@@ -610,28 +611,99 @@ func (w *WireGuard) updateServerAddr(ctx context.Context) {
 	if w.option.RefreshServerIPInterval != 0 && time.Since(w.serverAddrTime.Load()) > time.Second*time.Duration(w.option.RefreshServerIPInterval) {
 		if w.serverAddrMutex.TryLock() {
 			defer w.serverAddrMutex.Unlock()
-			var applied bool
-			defer func() {
-				if !applied {
-					// Send every address again next time. A new address of another
-					// peer may be recorded there without having reached the device.
-					w.serverAddrMap = make(map[M.Socksaddr]netip.AddrPort)
-				}
-			}()
-			ipcConf, err := w.genIpcConf(ctx, true)
-			if err != nil {
-				log.Warnln("[WG](%s)UpdateServerAddr failed to generate wireguard ipc conf: %s", w.option.Name, err)
-				return
-			}
-			err = w.device.IpcSet(ipcConf)
-			if err != nil {
-				log.Warnln("[WG](%s)UpdateServerAddr failed to update wireguard ipc conf: %s", w.option.Name, err)
-				return
-			}
-			applied = true
-			w.serverAddrTime.Store(time.Now())
+			w.applyServerAddr(ctx)
 		}
 	}
+}
+
+// applyServerAddr must be called with serverAddrMutex held.
+func (w *WireGuard) applyServerAddr(ctx context.Context) {
+	var applied bool
+	defer func() {
+		if !applied {
+			// Send every address again next time. A new address of another
+			// peer may be recorded there without having reached the device.
+			w.serverAddrMap = make(map[M.Socksaddr]netip.AddrPort)
+		}
+	}()
+	ipcConf, err := w.genIpcConf(ctx, true)
+	if err != nil {
+		log.Warnln("[WG](%s)UpdateServerAddr failed to generate wireguard ipc conf: %s", w.option.Name, err)
+		return
+	}
+	err = w.device.IpcSet(ipcConf)
+	if err != nil {
+		log.Warnln("[WG](%s)UpdateServerAddr failed to update wireguard ipc conf: %s", w.option.Name, err)
+		return
+	}
+	applied = true
+	w.serverAddrTime.Store(time.Now())
+}
+
+const (
+	// A session is used for at most 180s, so a tunnel in use whose last handshake
+	// is older has lost its server.
+	wireGuardSessionLifetime = 180 * time.Second
+	wireGuardResolveInterval = 60 * time.Second
+	wireGuardResolveTimeout  = 10 * time.Second
+)
+
+// recoverServerAddr resolves the server again when a dial through the tunnel
+// timed out and the server doesn't answer handshakes either. Its address may have
+// changed, which nothing notices without refresh-server-ip-interval.
+func (w *WireGuard) recoverServerAddr(ctx context.Context) {
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return
+	}
+	if !w.canRecoverServerAddr() || time.Since(w.serverAddrTime.Load()) < wireGuardResolveInterval {
+		return
+	}
+	if !w.serverAddrMutex.TryLock() {
+		return
+	}
+	go func() {
+		defer w.serverAddrMutex.Unlock()
+		state, err := w.device.IpcGet()
+		if err != nil || !wireGuardHandshakeExpired(state, time.Now()) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(w.runCtx, wireGuardResolveTimeout)
+		defer cancel()
+		log.Debugln("[WG](%s) no handshake, resolve the server again", w.option.Name)
+		w.applyServerAddr(ctx)
+		w.serverAddrTime.Store(time.Now()) // also wait after a failure
+	}()
+}
+
+func (w *WireGuard) canRecoverServerAddr() bool {
+	if len(w.option.Peers) == 0 {
+		return w.connectAddr.IsFqdn()
+	}
+	hasDomain := false
+	for _, peer := range w.option.Peers {
+		if len(peer.Reserved) > 0 {
+			return false // the bind can't change it while packets are sent
+		}
+		addr := peer.Addr()
+		hasDomain = hasDomain || addr.IsFqdn()
+	}
+	return hasDomain
+}
+
+// wireGuardHandshakeExpired tells from the state of a device whether one of its
+// peers has no session.
+func wireGuardHandshakeExpired(state string, now time.Time) bool {
+	for _, line := range strings.Split(state, "\n") {
+		value, found := strings.CutPrefix(line, "last_handshake_time_sec=")
+		if !found {
+			continue
+		}
+		sec, err := strconv.ParseInt(value, 10, 64)
+		if err == nil && now.Sub(time.Unix(sec, 0)) > wireGuardSessionLifetime {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, error) {
@@ -841,6 +913,7 @@ func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 		conn, err = w.tunDevice.DialTCP(ctx, "tcp", netip.AddrPort{}, metadata.AddrPort())
 	}
 	if err != nil {
+		w.recoverServerAddr(ctx)
 		return nil, err
 	}
 	if conn == nil {
@@ -855,6 +928,7 @@ func (w *WireGuard) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 		return nil, err
 	}
 	if err = w.ResolveUDP(ctx, metadata); err != nil {
+		w.recoverServerAddr(ctx)
 		return nil, err
 	}
 	// The ipStack contract guarantees that a generic UDP wildcard supports both address families.

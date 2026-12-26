@@ -124,7 +124,7 @@ func (m *Mieru) ensureClientIsRunning() error {
 	if err != nil {
 		return err
 	}
-	config.Dialer = m.dialer
+	config.Dialer = peerTimeoutDialer{m.dialer}
 	config.PacketDialer = mieruPacketDialer{Dialer: m.dialer}
 	config.Resolver = mieruDNSResolver{prefer: m.prefer}
 	if err := m.client.Store(config); err != nil {

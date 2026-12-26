@@ -96,7 +96,8 @@ func (c *Client) h2RoundTripper(tlsConfig *vmess.TLSConfig) {
 	protocols.SetUnencryptedHTTP2(true)
 	c.roundTripper = &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := c.dialer.DialContext(ctx, network, c.server)
+			// Streams share the connection, and nothing else notices when it died.
+			conn, err := c.dialer.DialContext(dialer.WithPeerTimeout(ctx, DefaultSessionTimeout), network, c.server)
 			if err != nil {
 				return nil, err
 			}

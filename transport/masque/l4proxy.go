@@ -96,19 +96,34 @@ func (c *L4Client) DialContext(ctx context.Context, network, address string) (ne
 		_ = c.closeConn(clientConn) // close underlay connection if we failed to open a stream
 		return nil, err
 	}
+	// The stream keeps a slot of the connection until both directions are ended.
+	abort := func() {
+		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+		stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://"+address, nil)
 	if err != nil {
+		abort()
 		return nil, err
 	}
 	req.Host = address
+	// Nothing below looks at ctx, and a server may never answer.
+	stopAbort := contextutils.AfterFunc(ctx, abort)
+	defer stopAbort()
 	if err = stream.SendRequestHeader(req); err != nil {
+		abort()
 		return nil, err
 	}
 	response, err := stream.ReadResponse()
+	if !stopAbort() && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
+		abort()
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
+		abort()
 		return nil, fmt.Errorf("CONNECT rejected with status %d", response.StatusCode)
 	}
 	return &l4StreamConn{stream, clientConn}, nil

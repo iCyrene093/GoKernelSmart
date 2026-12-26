@@ -159,6 +159,7 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 
 	if DefaultSocketHook != nil { // ignore interfaceName, routingMark and tfo when DefaultSocketHook not null (in CMFA)
 		socketHookToToDialer(dialer)
+		setPeerTimeout(ctx, dialer)
 	} else {
 		if opt.interfaceName == "" {
 			opt.interfaceName = DefaultInterface.Load()
@@ -183,6 +184,7 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		if opt.routingMark != 0 {
 			bindMarkToDialer(opt.routingMark, dialer, network, destination)
 		}
+		setPeerTimeout(ctx, dialer)
 		if opt.tfo && !DisableTFO {
 			return dialTFO(ctx, *dialer, network, address)
 		}

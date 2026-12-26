@@ -163,11 +163,23 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 		if keepAlivePeriod < 0 {
 			keepAlivePeriod = 0
 		}
+		maxIdleTimeout := ConnIdleTimeout
+		if keepAlivePeriod > 0 {
+			// The connection is never idle with keep alives, so silence means that it
+			// is dead. Don't put new requests on it for the whole ConnIdleTimeout.
+			maxIdleTimeout = 3 * keepAlivePeriod
+			if maxIdleTimeout < 3*QuicgoH3KeepAlivePeriod {
+				maxIdleTimeout = 3 * QuicgoH3KeepAlivePeriod
+			}
+			if maxIdleTimeout > ConnIdleTimeout {
+				maxIdleTimeout = ConnIdleTimeout
+			}
+		}
 		return &http3.Transport{
 			QUICConfig: &quic.Config{
 				MaxIncomingStreams: -1, // don't allow the server to create bidirectional streams
 				KeepAlivePeriod:    keepAlivePeriod,
-				MaxIdleTimeout:     ConnIdleTimeout,
+				MaxIdleTimeout:     maxIdleTimeout,
 			},
 			Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 				return dialQUIC(ctx, cfg)

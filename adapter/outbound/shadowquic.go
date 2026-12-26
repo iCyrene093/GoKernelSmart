@@ -145,8 +145,13 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
 		MaxDatagramFrameSize:           int64(option.MaxDatagramFrameSize),
 		EnableDatagrams:                true,
 	}
-	if option.KeepAliveInterval > 0 {
+	// Both ends drop the connection after 30s without a packet by default, which
+	// ends every idle but still used stream. A negative value disables it.
+	switch {
+	case option.KeepAliveInterval > 0:
 		quicConfig.KeepAlivePeriod = time.Duration(option.KeepAliveInterval) * time.Millisecond
+	case option.KeepAliveInterval == 0:
+		quicConfig.KeepAlivePeriod = 10 * time.Second
 	}
 	// quic-go panics on a window out of range, so also replace negative values
 	if option.ReceiveWindowConn <= 0 {
