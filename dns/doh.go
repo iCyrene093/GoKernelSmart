@@ -43,6 +43,8 @@ const (
 
 	maxElapsedTime = time.Second * 30
 
+	hedgeDelay = time.Second
+
 	// silentConnTimeout is how long a shared connection may stay without any
 	// answer before a query that reached its deadline gives up on it.
 	silentConnTimeout = time.Second * 2
@@ -489,6 +491,16 @@ func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripp
 	// only be used when negotiated on the TLS level.
 	transport.ForceAttemptHTTP2 = true
 
+	// All queries wait for the same dial, so it must not depend on a single
+	// connection attempt.
+	dialTLSConfig := tlsConfig.Clone()
+	if dialTLSConfig.ServerName == "" {
+		dialTLSConfig.ServerName = doh.url.Hostname()
+	}
+	transport.DialTLSContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return doh.dialTLSHedged(ctx, network, dialTLSConfig)
+	}
+
 	// Enable HTTP/2 pings on idle connections.
 	transport.HTTP2 = &http.HTTP2Config{
 		SendPingTimeout: transportDefaultSendPingTimeout,
@@ -712,6 +724,52 @@ func (doh *dnsOverHTTPS) probeTLS(ctx context.Context, tlsConfig *tls.Config, ch
 
 	elapsed := time.Now().Sub(startTime)
 	log.Debugln("elapsed on establishing a TLS connection: %s", elapsed)
+}
+
+// dialTLSHedged starts another attempt each time hedgeDelay passes without a
+// result, and returns the first connection that completes its handshake.
+// A stuck attempt then delays the queries by hedgeDelay at most, while a slow
+// one still has the whole dialTimeout to finish.
+func (doh *dnsOverHTTPS) dialTLSHedged(ctx context.Context, network string, config *tls.Config) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
+	type result struct {
+		conn *tls.Conn
+		err  error
+	}
+	results := make(chan result) // unbuffered: a late connection is closed by its own attempt
+	attempt := func() {
+		conn, err := doh.tlsDial(ctx, network, config)
+		select {
+		case results <- result{conn, err}:
+		case <-ctx.Done():
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}
+
+	ticker := time.NewTicker(hedgeDelay)
+	defer ticker.Stop()
+	pending := 1
+	go attempt()
+	for {
+		select {
+		case r := <-results:
+			if r.err == nil {
+				return r.conn, nil
+			}
+			if pending--; pending == 0 {
+				return nil, r.err
+			}
+		case <-ticker.C:
+			pending++
+			go attempt()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // supportsH3 returns true if HTTP/3 is supported by this upstream.
