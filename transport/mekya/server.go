@@ -15,6 +15,10 @@ import (
 	"github.com/metacubex/http"
 )
 
+// sessionTimeout is how long a session lives without a request. A client polls all the
+// time, usually with several requests in flight, and mkcp gives up after 30s.
+const sessionTimeout = time.Minute
+
 type Listener struct {
 	outer      net.Listener
 	packetConn *wrappedPacketConn
@@ -66,6 +70,18 @@ func Listen(ctx context.Context, ln net.Listener, cfg Config) (*Listener, error)
 		case <-l.done:
 		}
 	}()
+	go func() {
+		ticker := time.NewTicker(sessionTimeout / 4)
+		defer ticker.Stop()
+		for {
+			select {
+			case now := <-ticker.C:
+				handler.closeIdleSessions(now)
+			case <-l.done:
+				return
+			}
+		}
+	}()
 	return l, nil
 }
 
@@ -114,6 +130,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	session.beginRequest()
+	defer session.endRequest()
 	if err := session.ingest(body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -134,7 +152,9 @@ func (s *server) getSession(_ context.Context, sessionID []byte, remoteAddr *net
 		sessionID:                      append([]byte(nil), sessionID...),
 		remoteAddr:                     remoteAddr,
 		server:                         s,
-		writerChan:                     make(chan []byte, s.cfg.PacketWritingBuffer),
+		queueReady:                     make(chan struct{}, 1),
+		queueLimit:                     s.cfg.PacketWritingBuffer,
+		lastRequest:                    time.Now(),
 		readerChan:                     make(chan []byte, 256),
 		maxWriteSize:                   s.cfg.MaxWriteSize,
 		maxWriteDuration:               time.Duration(s.cfg.MaxWriteDurationMs) * time.Millisecond,
@@ -151,6 +171,16 @@ func (s *server) getSession(_ context.Context, sessionID []byte, remoteAddr *net
 		return nil, err
 	}
 	return session, nil
+}
+
+func (s *server) closeIdleSessions(now time.Time) {
+	s.sessions.Range(func(_, value any) bool {
+		if session := value.(*serverSession); session.idleSince(now) >= sessionTimeout {
+			_ = session.Close()
+			s.removeSession(session.sessionID)
+		}
+		return true
+	})
 }
 
 func (s *server) removeSession(sessionID []byte) {
@@ -170,13 +200,76 @@ type serverSession struct {
 	sessionID                      []byte
 	remoteAddr                     *net.TCPAddr
 	server                         *server
-	writerChan                     chan []byte
+	queueMu                        sync.Mutex
+	queue                          [][]byte      // for the client, not allocated up front: the limit is large
+	queueReady                     chan struct{} // holds a token while queue isn't empty
+	queueLimit                     int
 	readerChan                     chan []byte
 	maxWriteSize                   int
 	maxWriteDuration               time.Duration
 	maxSimultaneousWriteConnection int
 	writingMu                      sync.Mutex
 	writingConns                   []*writingConnection
+	requestMu                      sync.Mutex
+	requests                       int // in flight
+	lastRequest                    time.Time
+}
+
+func (s *serverSession) beginRequest() {
+	s.requestMu.Lock()
+	s.requests++
+	s.requestMu.Unlock()
+}
+
+func (s *serverSession) endRequest() {
+	s.requestMu.Lock()
+	s.requests--
+	s.lastRequest = time.Now()
+	s.requestMu.Unlock()
+}
+
+func (s *serverSession) idleSince(now time.Time) time.Duration {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	if s.requests > 0 {
+		return 0
+	}
+	return now.Sub(s.lastRequest)
+}
+
+// enqueue drops the packet when the queue is full, as a network would.
+func (s *serverSession) enqueue(packet []byte) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if len(s.queue) < s.queueLimit || len(s.queue) == 0 {
+		s.queue = append(s.queue, packet)
+		s.signalQueueLocked()
+	}
+}
+
+// dequeue is for after a receive from queueReady.
+func (s *serverSession) dequeue() []byte {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if len(s.queue) == 0 {
+		return nil
+	}
+	packet := s.queue[0]
+	s.queue[0] = nil
+	s.queue = s.queue[1:]
+	if len(s.queue) > 0 {
+		s.signalQueueLocked()
+	} else {
+		s.queue = nil
+	}
+	return packet
+}
+
+func (s *serverSession) signalQueueLocked() {
+	select {
+	case s.queueReady <- struct{}{}:
+	default:
+	}
 }
 
 func (s *serverSession) ingest(body []byte) error {
@@ -252,7 +345,11 @@ func (s *serverSession) writeResponse(ctx context.Context, w http.ResponseWriter
 			return
 		case <-s.ctx.Done():
 			return
-		case packet := <-s.writerChan:
+		case <-s.queueReady:
+			packet := s.dequeue()
+			if packet == nil {
+				continue
+			}
 			if err := writePacketBundle(w, packet); err != nil {
 				return
 			}
@@ -279,19 +376,17 @@ func (s *serverSession) Read(p []byte) (int, error) {
 }
 
 func (s *serverSession) Write(p []byte) (int, error) {
-	packet := append([]byte(nil), p...)
-	select {
-	case <-s.ctx.Done():
-		return 0, s.ctx.Err()
-	case s.writerChan <- packet:
-		return len(p), nil
-	default:
-		return len(p), nil
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
 	}
+	s.enqueue(append([]byte(nil), p...))
+	return len(p), nil
 }
 
+// Close leaves the session known to the server until it is idle, so that the last polls
+// of the client don't start a new one.
 func (s *serverSession) Close() error {
-	s.server.removeSession(s.sessionID)
+	s.server.packetConn.removeSession(s)
 	s.cancel()
 	return nil
 }

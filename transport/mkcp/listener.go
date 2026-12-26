@@ -112,6 +112,9 @@ func (l *Listener) onReceive(payload []byte, addr net.Addr) {
 		}
 		writer := &packetConnWriter{pc: l.pc, addr: addr, remove: func() {
 			l.remove(id)
+			if pc, ok := l.pc.(interface{ Release(addr net.Addr) }); ok {
+				pc.Release(addr)
+			}
 		}}
 		conn = newConn(l.pc.LocalAddr(), addr, conv, l.securityWriter(writer), writer, l.cfg)
 		l.sessions[id] = conn

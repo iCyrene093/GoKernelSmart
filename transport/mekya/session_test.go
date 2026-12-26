@@ -1,0 +1,73 @@
+package mekya
+
+import (
+	"context"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func countSessions(l *Listener) int {
+	l.packetConn.mu.Lock()
+	defer l.packetConn.mu.Unlock()
+	return len(l.packetConn.sessions)
+}
+
+func newTestPair(t *testing.T) (*Listener, *Client) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	cfg := testConfig()
+	l, err := Listen(context.Background(), ln, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	cfg.URL = "https://" + ln.Addr().String() + "/"
+	c, err := NewClient(context.Background(), func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+	}, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	return l, c
+}
+
+func TestCloseDeliversAndEndsSession(t *testing.T) {
+	l, c := newTestPair(t)
+	conn, err := c.Dial(context.Background())
+	require.NoError(t, err)
+	data := make([]byte, 100_000)
+	_, err = conn.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+
+	accepted, err := l.Accept()
+	require.NoError(t, err)
+	_ = accepted.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, _ := io.Copy(io.Discard, accepted)
+	require.EqualValues(t, len(data), n, "written before Close")
+	_ = accepted.Close()
+	require.Eventually(t, func() bool { return countSessions(l) == 0 }, 15*time.Second, 50*time.Millisecond)
+}
+
+func TestIdleSessionIsClosed(t *testing.T) {
+	l, c := newTestPair(t)
+	s := l.server.Handler.(*server)
+	conn, err := c.Dial(context.Background())
+	require.NoError(t, err)
+	_, err = conn.Write([]byte("x"))
+	require.NoError(t, err)
+	_, err = l.Accept()
+	require.NoError(t, err)
+	s.closeIdleSessions(time.Now().Add(sessionTimeout / 2))
+	require.Equal(t, 1, countSessions(l), "used recently")
+	_ = conn.(*clientConn).raw.Close()  // the client is gone
+	require.Eventually(t, func() bool { // after the requests in flight
+		s.closeIdleSessions(time.Now().Add(sessionTimeout))
+		return countSessions(l) == 0
+	}, 5*time.Second, 50*time.Millisecond)
+	s.sessions.Range(func(_, _ any) bool {
+		t.Error("session left")
+		return true
+	})
+}

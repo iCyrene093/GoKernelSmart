@@ -65,7 +65,9 @@ type Conn struct {
 	writeNotify chan struct{}
 	flushNotify chan struct{}
 	done        chan struct{}
+	flushed     chan struct{} // see Flushed
 	once        sync.Once
+	flushOnce   sync.Once
 }
 
 type ackItem struct {
@@ -127,6 +129,7 @@ func newConn(localAddr, remoteAddr net.Addr, conv uint16, writer packetWriter, c
 		writeNotify:   make(chan struct{}),
 		flushNotify:   make(chan struct{}, 1),
 		done:          make(chan struct{}),
+		flushed:       make(chan struct{}),
 	}
 	if c.mss < 576 {
 		c.mss = 576
@@ -244,6 +247,10 @@ func (c *Conn) Close() error {
 	}
 	return nil
 }
+
+// Flushed is closed once nothing written is left to be delivered after Close: the peer
+// has it all, or it is lost.
+func (c *Conn) Flushed() <-chan struct{} { return c.flushed }
 
 func (c *Conn) terminate() {
 	c.once.Do(func() {
@@ -721,6 +728,10 @@ func (c *Conn) setStateLocked(state connState) {
 	}
 	c.state = state
 	c.stateBegin = c.elapsed()
+	switch state {
+	case statePeerTerminating, stateTerminating, stateTerminated:
+		c.flushOnce.Do(func() { close(c.flushed) })
+	}
 	switch state {
 	case stateReadyToClose:
 		c.signalReadLocked()

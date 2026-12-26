@@ -52,6 +52,21 @@ func (c *wrappedPacketConn) addSession(session *serverSession) error {
 	return nil
 }
 
+func (c *wrappedPacketConn) removeSession(session *serverSession) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if key := string(session.sessionID); c.sessions[key] == session {
+		delete(c.sessions, key)
+	}
+}
+
+// Release ends the session of a connection that mkcp is done with.
+func (c *wrappedPacketConn) Release(addr net.Addr) {
+	if session, ok := addr.(*serverSession); ok {
+		_ = session.Close()
+	}
+}
+
 func (c *wrappedPacketConn) readSession(session *serverSession) {
 	buf := make([]byte, 2000)
 	for {

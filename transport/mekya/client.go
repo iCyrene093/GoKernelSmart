@@ -345,17 +345,32 @@ func (c *Client) newSession() (*requestClientSession, error) {
 	return session, nil
 }
 
+// closeLinger is for the polls that tell the server that a connection ended.
+const closeLinger = time.Second
+
 type clientConn struct {
-	net.Conn
-	once sync.Once
-	raw  *requestClientSession
+	*mkcp.Conn
+	raw *requestClientSession
 }
 
+// Close ends the session only after what was written has been delivered.
 func (c *clientConn) Close() error {
-	c.once.Do(func() {
-		_ = c.raw.Close()
-	})
-	return c.Conn.Close()
+	err := c.Conn.Close()
+	go func() {
+		select {
+		case <-c.Flushed():
+		case <-c.raw.ctx.Done():
+			return
+		}
+		timer := time.NewTimer(closeLinger)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			_ = c.raw.Close()
+		case <-c.raw.ctx.Done():
+		}
+	}()
+	return err
 }
 
 func (c *clientConn) LocalAddr() net.Addr {

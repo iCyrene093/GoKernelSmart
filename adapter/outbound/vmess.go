@@ -42,7 +42,7 @@ type Vmess struct {
 
 	// for gun mux
 	gunClient   *sharedClient[*gun.Client]
-	mekyaClient *mekya.Client
+	mekyaClient *sharedClient[*mekya.Client]
 
 	echConfig       *ech.Config
 	shadowTLSConfig *shadowtls.Config
@@ -385,7 +385,9 @@ func (v *Vmess) dialContext(ctx context.Context) (c net.Conn, err error) {
 	case "grpc": // gun transport
 		return v.gunClient.Dial((*gun.Client).Dial)
 	case "mekya":
-		return v.mekyaClient.Dial(ctx)
+		return v.mekyaClient.Dial(func(client *mekya.Client) (net.Conn, error) {
+			return client.Dial(ctx)
+		})
 	case "mkcp", "kcp":
 		var raw net.Conn
 		raw, err = v.dialer.DialContext(ctx, "udp", v.addr)
@@ -583,18 +585,20 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 		if cfg.URL == "" {
 			cfg.URL = "https://" + v.addr
 		}
-		v.mekyaClient, err = mekya.NewClient(context.Background(), func(ctx context.Context) (net.Conn, error) {
-			rawConn, err := v.dialer.DialContext(ctx, "tcp", v.addr)
-			if err != nil {
-				return nil, err
-			}
-			conn, err := v.streamTLSConn(ctx, rawConn, false)
-			if err != nil {
-				_ = rawConn.Close()
-				return nil, err
-			}
-			return conn, nil
-		}, cfg)
+		v.mekyaClient, err = newSharedClient(func(watch *pathWatch) (*mekya.Client, error) {
+			return mekya.NewClient(context.Background(), func(ctx context.Context) (net.Conn, error) {
+				rawConn, err := v.dialer.DialContext(dialer.WithPeerTimeout(ctx, muxPeerTimeout), "tcp", v.addr)
+				if err != nil {
+					return nil, err
+				}
+				conn, err := v.streamTLSConn(ctx, watch.watchConn(rawConn), false)
+				if err != nil {
+					_ = rawConn.Close()
+					return nil, err
+				}
+				return conn, nil
+			}, cfg)
+		}, (*mekya.Client).Close)
 		if err != nil {
 			return nil, err
 		}
