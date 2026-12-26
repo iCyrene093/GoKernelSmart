@@ -1,0 +1,187 @@
+package outbound
+
+import (
+	"errors"
+	"net"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	N "github.com/metacubex/mihomo/common/net"
+
+	"github.com/metacubex/sing/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPathWatch(t *testing.T) {
+	now := time.Now()
+	later := now.Add(stallTimeout)
+
+	w := &pathWatch{}
+	assert.False(t, w.stalled(now))
+	assert.False(t, w.stalled(later), "never connected")
+
+	w.progress.Add(1)
+	assert.False(t, w.stalled(now))
+	assert.False(t, w.stalled(later.Add(-1)))
+	assert.True(t, w.stalled(later))
+
+	w.progress.Add(1)
+	assert.False(t, w.stalled(later.Add(time.Hour)), "first stream after a pause")
+	assert.False(t, w.stalled(later.Add(time.Hour+time.Second)))
+
+	received := uint64(3)
+	w = &pathWatch{}
+	w.watchPackets(func() uint64 { return received })
+	assert.False(t, w.stalled(now))
+	received++
+	assert.False(t, w.stalled(later))
+	assert.True(t, w.stalled(later.Add(stallTimeout)))
+}
+
+func TestPathWatchConn(t *testing.T) {
+	w := &pathWatch{}
+	left, right := net.Pipe()
+	defer right.Close()
+	conn := w.watchConn(left)
+	defer conn.Close()
+	assert.EqualValues(t, 1, w.progress.Load())
+	go right.Write([]byte("x"))
+	_, err := conn.Read(make([]byte, 1))
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, w.progress.Load())
+}
+
+type testClient struct {
+	watch  *pathWatch
+	closed int
+}
+
+func (c *testClient) dial() (net.Conn, error) {
+	c.watch.progress.CompareAndSwap(0, 1)
+	conn, _ := net.Pipe()
+	return conn, nil
+}
+
+func newTestSharedClient(t *testing.T) (*sharedClient[*testClient], *[]*testClient) {
+	clients := &[]*testClient{}
+	s, err := newSharedClient(func(watch *pathWatch) (*testClient, error) {
+		c := &testClient{watch: watch}
+		*clients = append(*clients, c)
+		return c, nil
+	}, func(c *testClient) error {
+		c.closed++
+		return nil
+	})
+	require.NoError(t, err)
+	return s, clients
+}
+
+// stall makes the last stream look like it was opened long ago.
+func stall(s *sharedClient[*testClient]) {
+	s.current.watch.since = s.current.watch.since.Add(-stallTimeout)
+}
+
+func TestSharedClientReplacesStalled(t *testing.T) {
+	s, clients := newTestSharedClient(t)
+	dial := func() net.Conn {
+		conn, err := s.Dial((*testClient).dial)
+		require.NoError(t, err)
+		return conn
+	}
+	a, b := dial(), dial()
+	require.Len(t, *clients, 1)
+	stall(s)
+	c := dial()
+	require.Len(t, *clients, 2)
+	old, current := (*clients)[0], (*clients)[1]
+
+	require.NoError(t, a.Close())
+	require.NoError(t, a.Close())
+	assert.Zero(t, old.closed, "a stream is left")
+	require.NoError(t, b.Close())
+	assert.Equal(t, 1, old.closed)
+
+	require.NoError(t, c.Close())
+	assert.Zero(t, current.closed, "the current client stays")
+	_ = dial().Close()
+	stall(s)
+	_ = dial().Close()
+	assert.Equal(t, 1, current.closed, "without streams it is closed at once")
+}
+
+func TestSharedClientLimit(t *testing.T) {
+	s, clients := newTestSharedClient(t)
+	for i := 0; i < 2*maxRetiredClients; i++ {
+		for j := 0; j < 2; j++ {
+			_, err := s.Dial((*testClient).dial)
+			require.NoError(t, err)
+		}
+		stall(s)
+	}
+	assert.Len(t, *clients, maxRetiredClients+1)
+	require.NoError(t, s.Close())
+	require.NoError(t, s.Close())
+	for _, c := range *clients {
+		assert.Equal(t, 1, c.closed)
+	}
+	_, err := s.Dial((*testClient).dial)
+	assert.ErrorIs(t, err, net.ErrClosed)
+}
+
+func TestSharedClientFailedDial(t *testing.T) {
+	s, _ := newTestSharedClient(t)
+	failed := errors.New("failed")
+	_, err := s.Dial(func(*testClient) (net.Conn, error) { return nil, failed })
+	assert.ErrorIs(t, err, failed)
+	_, err = s.ListenPacket(func(*testClient) (net.PacketConn, error) { return nil, failed })
+	assert.ErrorIs(t, err, failed)
+	assert.Zero(t, s.current.refs)
+}
+
+func TestSharedClientConcurrent(t *testing.T) {
+	s, clients := newTestSharedClient(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				conn, err := s.Dial((*testClient).dial)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if j%20 == 0 {
+					s.mu.Lock()
+					w := &s.current.watch
+					s.mu.Unlock()
+					w.mu.Lock()
+					w.since = w.since.Add(-stallTimeout)
+					w.mu.Unlock()
+				}
+				_ = conn.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	require.NoError(t, s.Close())
+	for _, c := range *clients {
+		assert.Equal(t, 1, c.closed)
+	}
+}
+
+func TestWatchedConnUpstream(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	conn, err := net.Dial("tcp", l.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	watched := (&pathWatch{}).watchConn(conn)
+	_, ok := common.Cast[syscall.Conn](watched) // for the brutal of sing-mux
+	assert.True(t, ok)
+	assert.Same(t, watched, N.UnwrapReader(watched), "reads must be counted")
+}

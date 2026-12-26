@@ -1,0 +1,281 @@
+package outbound
+
+import (
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	N "github.com/metacubex/mihomo/common/net"
+
+	"github.com/metacubex/quic-go"
+)
+
+const (
+	// stallTimeout is how long nothing may arrive on the connections of a client,
+	// while new streams are opened on them, before it is taken as stalled.
+	stallTimeout = 5 * time.Second
+	// maxRetiredClients bounds the connections that slow destinations, which look
+	// the same as a dead path over TCP, can cause.
+	maxRetiredClients = 4
+)
+
+// sharedClient hands out a client that carries many streams on few connections.
+//
+// When the path of such a connection dies silently (the network changed, a NAT
+// forgot it, the server restarted), it takes the transport half a minute or more
+// to notice, and all new streams fail until then although a new connection would
+// work. So once a client stalled, new streams go to a new one. The old one is only
+// retired: its streams go on if the path recovers, and it is closed after the last.
+type sharedClient[T any] struct {
+	make  func(watch *pathWatch) (T, error)
+	close func(T) error
+
+	mu      sync.Mutex
+	current *clientLease[T]
+	retired map[*clientLease[T]]struct{}
+	closed  bool
+}
+
+type clientLease[T any] struct {
+	client T
+	watch  pathWatch
+	refs   int // guarded by sharedClient.mu
+}
+
+// newSharedClient makes the first client at once, to report a wrong config. make
+// must have the connections of the client counted by watch.
+func newSharedClient[T any](make func(watch *pathWatch) (T, error), close func(T) error) (*sharedClient[T], error) {
+	s := &sharedClient[T]{make: make, close: close, retired: map[*clientLease[T]]struct{}{}}
+	lease, err := s.newLease()
+	if err != nil {
+		return nil, err
+	}
+	s.current = lease
+	return s, nil
+}
+
+func (s *sharedClient[T]) newLease() (*clientLease[T], error) {
+	lease := &clientLease[T]{}
+	client, err := s.make(&lease.watch)
+	if err != nil {
+		return nil, err
+	}
+	lease.client = client
+	return lease, nil
+}
+
+func (s *sharedClient[T]) acquire() (*clientLease[T], error) {
+	var unused *clientLease[T]
+	defer func() {
+		if unused != nil {
+			_ = s.close(unused.client)
+		}
+	}()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, net.ErrClosed
+	}
+	if s.current.watch.stalled(time.Now()) && len(s.retired) < maxRetiredClients {
+		lease, err := s.newLease()
+		if err != nil {
+			return nil, err
+		}
+		if s.current.refs > 0 {
+			s.retired[s.current] = struct{}{}
+		} else {
+			unused = s.current
+		}
+		s.current = lease
+	}
+	s.current.refs++
+	return s.current, nil
+}
+
+func (s *sharedClient[T]) release(lease *clientLease[T]) {
+	s.mu.Lock()
+	lease.refs--
+	_, retired := s.retired[lease]
+	last := retired && lease.refs == 0
+	if last {
+		delete(s.retired, lease)
+	}
+	s.mu.Unlock()
+	if last {
+		_ = s.close(lease.client)
+	}
+}
+
+func (s *sharedClient[T]) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	retired := s.retired
+	s.retired = nil
+	s.mu.Unlock()
+	for lease := range retired {
+		_ = s.close(lease.client)
+	}
+	return s.close(s.current.client)
+}
+
+// Dial opens a stream with dial. The client is in use until the stream is closed.
+func (s *sharedClient[T]) Dial(dial func(client T) (net.Conn, error)) (net.Conn, error) {
+	lease, err := s.acquire()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := dial(lease.client)
+	if err != nil {
+		s.release(lease)
+		return nil, err
+	}
+	return &leasedConn{ExtendedConn: N.NewExtendedConn(conn), release: func() { s.release(lease) }}, nil
+}
+
+// ListenPacket is Dial for packets.
+func (s *sharedClient[T]) ListenPacket(listen func(client T) (net.PacketConn, error)) (net.PacketConn, error) {
+	lease, err := s.acquire()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := listen(lease.client)
+	if err != nil {
+		s.release(lease)
+		return nil, err
+	}
+	return &leasedPacketConn{EnhancePacketConn: N.NewEnhancePacketConn(conn), release: func() { s.release(lease) }}, nil
+}
+
+type leasedConn struct {
+	N.ExtendedConn
+	once    sync.Once
+	release func()
+}
+
+func (c *leasedConn) Close() error {
+	defer c.once.Do(c.release)
+	return c.ExtendedConn.Close()
+}
+
+func (c *leasedConn) Upstream() any           { return c.ExtendedConn }
+func (c *leasedConn) ReaderReplaceable() bool { return true }
+func (c *leasedConn) WriterReplaceable() bool { return true }
+
+type leasedPacketConn struct {
+	N.EnhancePacketConn
+	once    sync.Once
+	release func()
+}
+
+func (c *leasedPacketConn) Close() error {
+	defer c.once.Do(c.release)
+	return c.EnhancePacketConn.Close()
+}
+
+func (c *leasedPacketConn) Upstream() any           { return c.EnhancePacketConn }
+func (c *leasedPacketConn) ReaderReplaceable() bool { return true }
+func (c *leasedPacketConn) WriterReplaceable() bool { return true }
+
+// pathWatch tells whether anything still arrives on the connections of a client.
+type pathWatch struct {
+	progress atomic.Uint64 // connections made and reads that returned data
+
+	mu           sync.Mutex
+	seen         uint64        // the progress at since
+	since        time.Time     // of the first stream that saw no progress
+	received     func() uint64 // packets, by the latest QUIC connection
+	lastReceived uint64
+}
+
+// stalled is called for each new stream. As streams are only opened to send
+// something, two of them without any progress in between mean that the first one got
+// no reaction. Without a connection there is nothing to replace.
+func (w *pathWatch) stalled(now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.received != nil {
+		if received := w.received(); received != w.lastReceived {
+			w.lastReceived = received
+			w.progress.Add(1)
+		}
+	}
+	progress := w.progress.Load()
+	if progress == 0 {
+		return false
+	}
+	if progress != w.seen {
+		w.seen, w.since = progress, now
+		return false
+	}
+	return now.Sub(w.since) >= stallTimeout
+}
+
+func (w *pathWatch) watchQUIC(conn *quic.Conn) {
+	w.watchPackets(func() uint64 { return conn.ConnectionStats().PacketsReceived })
+}
+
+func (w *pathWatch) watchPackets(received func() uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.received, w.lastReceived = received, 0
+	w.progress.Add(1)
+}
+
+func (w *pathWatch) watchConn(conn net.Conn) net.Conn {
+	w.progress.Add(1)
+	return &watchedConn{Conn: conn, watch: w}
+}
+
+func (w *pathWatch) watchPacketConn(conn net.PacketConn) net.PacketConn {
+	w.progress.Add(1)
+	return &watchedPacketConn{PacketConn: conn, watch: w}
+}
+
+// watchedConn has no ReaderReplaceable: reads past it would not be counted.
+type watchedConn struct {
+	net.Conn
+	watch *pathWatch
+}
+
+func (c *watchedConn) Upstream() any { return c.Conn }
+
+func (c *watchedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.watch.progress.Add(1)
+	}
+	return n, err
+}
+
+type watchedPacketConn struct {
+	net.PacketConn
+	watch *pathWatch
+}
+
+func (c *watchedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(b)
+	if err == nil {
+		c.watch.progress.Add(1)
+	}
+	return n, addr, err
+}
+
+func (c *watchedPacketConn) SetReadBuffer(bytes int) error {
+	if conn, ok := c.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+		return conn.SetReadBuffer(bytes)
+	}
+	return nil
+}
+
+func (c *watchedPacketConn) SetWriteBuffer(bytes int) error {
+	if conn, ok := c.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+		return conn.SetWriteBuffer(bytes)
+	}
+	return nil
+}

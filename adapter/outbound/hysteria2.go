@@ -34,7 +34,7 @@ type Hysteria2 struct {
 	*Base
 
 	option *Hysteria2Option
-	client *hysteria2.Client
+	client *sharedClient[*hysteria2.Client]
 }
 
 type Hysteria2Option struct {
@@ -91,7 +91,9 @@ type Hysteria2RealmOption struct {
 }
 
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+	c, err := h.client.Dial(func(client *hysteria2.Client) (net.Conn, error) {
+		return client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -102,20 +104,26 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if err = h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := h.client.ListenPacket(ctx)
+	pc, err := h.client.ListenPacket(func(client *hysteria2.Client) (net.PacketConn, error) {
+		pc, err := client.ListenPacket(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if pc == nil {
+			return nil, errors.New("packetConn is nil")
+		}
+		return N.NewThreadSafePacketConn(pc), nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if pc == nil {
-		return nil, errors.New("packetConn is nil")
-	}
-	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
+	return NewPacketConn(pc, h), nil
 }
 
 // Close implements C.ProxyAdapter
 func (h *Hysteria2) Close() error {
 	if h.client != nil {
-		return h.client.CloseWithError(errors.New("proxy removed"))
+		return h.client.Close()
 	}
 	return nil
 }
@@ -226,13 +234,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		UdpMTU:             option.UdpMTU,
 		ServerAddress:      M.ParseSocksaddr(addr),
 		PacketListener:     outbound.dialer,
-		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
-			err := echConfig.ClientHandle(ctx, tlsCfg)
-			if err != nil {
-				return nil, nil, err
-			}
-			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
-		}),
+
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
 		},
@@ -328,7 +330,26 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		}
 	}
 
-	client, err := hysteria2.NewClient(clientOptions)
+	client, err := newSharedClient(func(watch *pathWatch) (*hysteria2.Client, error) {
+		options := clientOptions
+		options.TLSConfig = clientOptions.TLSConfig.Clone()
+		options.QUICConfig = clientOptions.QUICConfig.Clone() // NewClient changes it
+		options.QuicDialer = qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
+			err := echConfig.ClientHandle(ctx, tlsCfg)
+			if err != nil {
+				return nil, nil, err
+			}
+			pc, conn, err := common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			if err != nil {
+				return nil, nil, err
+			}
+			watch.watchQUIC(conn)
+			return pc, conn, nil
+		})
+		return hysteria2.NewClient(options)
+	}, func(client *hysteria2.Client) error {
+		return client.CloseWithError(errors.New("proxy removed"))
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -49,6 +49,13 @@ func NewClient(config Config) *Client {
 
 func (c *Client) Close() error {
 	c.cancel()
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	for i := range c.muxes {
+		if session := c.muxes[i].session; session != nil {
+			_ = session.Close()
+		}
+	}
 	return nil
 }
 
@@ -92,6 +99,10 @@ func (c *Client) createConn(ctx context.Context, dial DialFn) (*smux.Session, er
 	}
 
 	var netConn net.Conn = kcpconn
+	if config.OnProgress != nil {
+		config.OnProgress()
+		netConn = &watchedSession{UDPSession: kcpconn, onRead: config.OnProgress}
+	}
 	if !config.NoComp {
 		netConn = NewCompStream(netConn)
 	}
@@ -100,6 +111,11 @@ func (c *Client) createConn(ctx context.Context, dial DialFn) (*smux.Session, er
 }
 
 func (c *Client) OpenStream(ctx context.Context, dial DialFn) (*smux.Stream, error) {
+	c.connMu.Lock()
+	if c.ctx.Err() != nil {
+		c.connMu.Unlock()
+		return nil, net.ErrClosed
+	}
 	c.once.Do(func() {
 		// start scavenger if autoexpire is set
 		c.chScavenger = make(chan timedSession, 128)
@@ -111,8 +127,6 @@ func (c *Client) OpenStream(ctx context.Context, dial DialFn) (*smux.Stream, err
 		c.muxes = make([]timedSession, c.config.Conn)
 		c.rr = uint16(0)
 	})
-
-	c.connMu.Lock()
 	idx := c.rr % c.numconn
 
 	// do auto expiration && reconnection
@@ -126,7 +140,10 @@ func (c *Client) OpenStream(ctx context.Context, dial DialFn) (*smux.Stream, err
 		}
 		c.muxes[idx].expiryDate = time.Now().Add(time.Duration(c.config.AutoExpire) * time.Second)
 		if c.config.AutoExpire > 0 { // only when autoexpire set
-			c.chScavenger <- c.muxes[idx]
+			select {
+			case c.chScavenger <- c.muxes[idx]:
+			case <-c.ctx.Done():
+			}
 		}
 
 	}
@@ -135,6 +152,21 @@ func (c *Client) OpenStream(ctx context.Context, dial DialFn) (*smux.Stream, err
 	c.connMu.Unlock()
 
 	return session.OpenStream()
+}
+
+// watchedSession calls onRead for each read that returned data. It keeps the
+// WriteBuffers of the session, which smux looks for.
+type watchedSession struct {
+	*kcp.UDPSession
+	onRead func()
+}
+
+func (s *watchedSession) Read(b []byte) (int, error) {
+	n, err := s.UDPSession.Read(b)
+	if n > 0 {
+		s.onRead()
+	}
+	return n, err
 }
 
 // timedSession is a wrapper for smux.Session with expiry date

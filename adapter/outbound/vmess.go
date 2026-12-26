@@ -41,7 +41,7 @@ type Vmess struct {
 	option *VmessOption
 
 	// for gun mux
-	gunClient   *gun.Client
+	gunClient   *sharedClient[*gun.Client]
 	mekyaClient *mekya.Client
 
 	echConfig       *ech.Config
@@ -383,7 +383,7 @@ func (v *Vmess) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 func (v *Vmess) dialContext(ctx context.Context) (c net.Conn, err error) {
 	switch v.option.Network {
 	case "grpc": // gun transport
-		return v.gunClient.Dial()
+		return v.gunClient.Dial((*gun.Client).Dial)
 	case "mekya":
 		return v.mekyaClient.Dial(ctx)
 	case "mkcp", "kcp":
@@ -641,14 +641,25 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 			}
 		}
 
-		v.gunClient = gun.NewClient(
-			func() *gun.Transport {
-				return gun.NewTransport(dialFn, tlsConfig, gunConfig)
-			},
-			option.GrpcOpts.MaxConnections,
-			option.GrpcOpts.MinStreams,
-			option.GrpcOpts.MaxStreams,
-		)
+		v.gunClient, err = newSharedClient(func(watch *pathWatch) (*gun.Client, error) {
+			return gun.NewClient(
+				func() *gun.Transport {
+					return gun.NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+						c, err := dialFn(ctx, network, addr)
+						if err != nil {
+							return nil, err
+						}
+						return watch.watchConn(c), nil
+					}, tlsConfig, gunConfig)
+				},
+				option.GrpcOpts.MaxConnections,
+				option.GrpcOpts.MinStreams,
+				option.GrpcOpts.MaxStreams,
+			), nil
+		}, (*gun.Client).Close)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return v, nil

@@ -45,9 +45,9 @@ type Vless struct {
 	encryption *encryption.ClientInstance
 
 	// for gun mux
-	gunClient *gun.Client
+	gunClient *sharedClient[*gun.Client]
 	// for xhttp
-	xhttpClient *xhttp.Client
+	xhttpClient *sharedClient[*xhttp.Client]
 
 	echConfig       *ech.Config
 	shadowTLSConfig *shadowtls.Config
@@ -343,9 +343,11 @@ func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 	switch v.option.Network {
 	case "grpc": // gun transport
-		return v.gunClient.Dial()
+		return v.gunClient.Dial((*gun.Client).Dial)
 	case "xhttp":
-		return v.xhttpClient.Dial(ctx)
+		return v.xhttpClient.Dial(func(client *xhttp.Client) (net.Conn, error) {
+			return client.Dial(ctx)
+		})
 	default:
 	}
 	return v.dialer.DialContext(ctx, "tcp", v.addr)
@@ -606,14 +608,25 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 		}
 
-		v.gunClient = gun.NewClient(
-			func() *gun.Transport {
-				return gun.NewTransport(dialFn, tlsConfig, gunConfig)
-			},
-			option.GrpcOpts.MaxConnections,
-			option.GrpcOpts.MinStreams,
-			option.GrpcOpts.MaxStreams,
-		)
+		v.gunClient, err = newSharedClient(func(watch *pathWatch) (*gun.Client, error) {
+			return gun.NewClient(
+				func() *gun.Transport {
+					return gun.NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+						c, err := dialFn(ctx, network, addr)
+						if err != nil {
+							return nil, err
+						}
+						return watch.watchConn(c), nil
+					}, tlsConfig, gunConfig)
+				},
+				option.GrpcOpts.MaxConnections,
+				option.GrpcOpts.MinStreams,
+				option.GrpcOpts.MaxStreams,
+			), nil
+		}, (*gun.Client).Close)
+		if err != nil {
+			return nil, err
+		}
 	case "xhttp":
 		requestHost := v.option.XHTTPOpts.Host
 		if requestHost == "" {
@@ -672,10 +685,14 @@ func NewVless(option VlessOption) (*Vless, error) {
 			ReuseConfig:          reuseCfg,
 		}
 
-		makeTransport := func() http.RoundTripper {
+		makeTransport := func(watch *pathWatch) http.RoundTripper {
 			return xhttp.NewTransport(
 				func(ctx context.Context) (net.Conn, error) {
-					return v.dialer.DialContext(ctx, "tcp", v.addr)
+					c, err := v.dialer.DialContext(ctx, "tcp", v.addr)
+					if err != nil {
+						return nil, err
+					}
+					return watch.watchConn(c), nil
 				},
 				func(ctx context.Context, raw net.Conn, isH2 bool) (net.Conn, error) {
 					return v.streamTLSConn(ctx, raw, isH2)
@@ -716,6 +733,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 					if err != nil {
 						return nil, err
 					}
+					watch.watchQUIC(quicConn)
 					return quicConn, nil
 				},
 				v.option.ALPN,
@@ -723,7 +741,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 				h2ReceiveWindow,
 			)
 		}
-		var makeDownloadTransport func() http.RoundTripper
+		var makeDownloadTransport func(watch *pathWatch) http.RoundTripper
 
 		if ds := v.option.XHTTPOpts.DownloadSettings; ds != nil {
 			if cfg.Mode == "stream-one" {
@@ -838,10 +856,14 @@ func NewVless(option VlessOption) (*Vless, error) {
 
 			cfg.DownloadConfig = &downloadCfg
 
-			makeDownloadTransport = func() http.RoundTripper {
+			makeDownloadTransport = func(watch *pathWatch) http.RoundTripper {
 				return xhttp.NewTransport(
 					func(ctx context.Context) (net.Conn, error) {
-						return v.dialer.DialContext(ctx, "tcp", downloadAddr)
+						c, err := v.dialer.DialContext(ctx, "tcp", downloadAddr)
+						if err != nil {
+							return nil, err
+						}
+						return watch.watchConn(c), nil
 					},
 					func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) {
 						if downloadTLS {
@@ -912,6 +934,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 						if err != nil {
 							return nil, err
 						}
+						watch.watchQUIC(quicConn)
 						return quicConn, nil
 					},
 					downloadALPN,
@@ -921,7 +944,13 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 		}
 
-		v.xhttpClient, err = xhttp.NewClient(cfg, makeTransport, makeDownloadTransport, v.realityConfig != nil)
+		v.xhttpClient, err = newSharedClient(func(watch *pathWatch) (*xhttp.Client, error) {
+			var makeDownload xhttp.TransportMaker
+			if makeDownloadTransport != nil {
+				makeDownload = func() http.RoundTripper { return makeDownloadTransport(watch) }
+			}
+			return xhttp.NewClient(cfg, func() http.RoundTripper { return makeTransport(watch) }, makeDownload, v.realityConfig != nil)
+		}, (*xhttp.Client).Close)
 		if err != nil {
 			return nil, err
 		}

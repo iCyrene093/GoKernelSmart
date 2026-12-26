@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"sync"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -23,8 +22,7 @@ import (
 type Mieru struct {
 	*Base
 	option *MieruOption
-	client mieruclient.Client
-	mu     sync.Mutex
+	client *sharedClient[mieruclient.Client]
 }
 
 type MieruOption struct {
@@ -44,6 +42,7 @@ type MieruOption struct {
 
 type mieruPacketDialer struct {
 	C.Dialer
+	watch *pathWatch
 }
 
 var _ mierucommon.PacketDialer = (*mieruPacketDialer)(nil)
@@ -53,7 +52,11 @@ func (pd mieruPacketDialer) ListenPacket(ctx context.Context, network, laddr, ra
 	if err != nil {
 		return nil, fmt.Errorf("invalid address %s: %w", raddr, err)
 	}
-	return pd.Dialer.ListenPacket(ctx, network, laddr, rAddrPort)
+	pc, err := pd.Dialer.ListenPacket(ctx, network, laddr, rAddrPort)
+	if err != nil {
+		return nil, err
+	}
+	return pd.watch.watchPacketConn(pc), nil
 }
 
 type mieruDNSResolver struct {
@@ -73,11 +76,8 @@ func (dr mieruDNSResolver) LookupIP(ctx context.Context, network, host string) (
 
 // DialContext implements C.ProxyAdapter
 func (m *Mieru) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	if err := m.ensureClientIsRunning(); err != nil {
-		return nil, err
-	}
 	addr := metadataToMieruNetAddrSpec(metadata)
-	c, err := m.client.DialContext(ctx, addr)
+	c, err := m.dial(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("dial to %s failed: %w", addr, err)
 	}
@@ -89,10 +89,7 @@ func (m *Mieru) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	if err = m.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	if err := m.ensureClientIsRunning(); err != nil {
-		return nil, err
-	}
-	c, err := m.client.DialContext(ctx, metadata.UDPAddr())
+	c, err := m.dial(ctx, metadata.UDPAddr())
 	if err != nil {
 		return nil, fmt.Errorf("dial to %s failed: %w", metadata.UDPAddr(), err)
 	}
@@ -111,30 +108,30 @@ func (m *Mieru) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
-func (m *Mieru) ensureClientIsRunning() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Mieru) dial(ctx context.Context, addr net.Addr) (net.Conn, error) {
+	return m.client.Dial(func(client mieruclient.Client) (net.Conn, error) {
+		c, err := client.DialContext(ctx, addr)
+		if err != nil && c != nil { // the handshake failed
+			_ = c.Close()
+		}
+		return c, err
+	})
+}
 
-	if m.client.IsRunning() {
-		return nil
+// newClient returns a running client. It connects when first used.
+func (m *Mieru) newClient(config *mieruclient.ClientConfig, watch *pathWatch) (mieruclient.Client, error) {
+	withDialers := *config
+	withDialers.Dialer = peerTimeoutDialer{m.dialer, watch}
+	withDialers.PacketDialer = mieruPacketDialer{Dialer: m.dialer, watch: watch}
+	withDialers.Resolver = mieruDNSResolver{prefer: m.prefer}
+	client := mieruclient.NewClient()
+	if err := client.Store(&withDialers); err != nil {
+		return nil, fmt.Errorf("failed to store mieru client config: %w", err)
 	}
-
-	// Create a dialer and add it to the client config, before starting the client.
-	config, err := m.client.Load()
-	if err != nil {
-		return err
+	if err := client.Start(); err != nil {
+		return nil, fmt.Errorf("failed to start mieru client: %w", err)
 	}
-	config.Dialer = peerTimeoutDialer{m.dialer}
-	config.PacketDialer = mieruPacketDialer{Dialer: m.dialer}
-	config.Resolver = mieruDNSResolver{prefer: m.prefer}
-	if err := m.client.Store(config); err != nil {
-		return err
-	}
-
-	if err := m.client.Start(); err != nil {
-		return fmt.Errorf("failed to start mieru client: %w", err)
-	}
-	return nil
+	return client, nil
 }
 
 func NewMieru(option MieruOption) (*Mieru, error) {
@@ -142,11 +139,6 @@ func NewMieru(option MieruOption) (*Mieru, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build mieru client config: %w", err)
 	}
-	c := mieruclient.NewClient()
-	if err := c.Store(config); err != nil {
-		return nil, fmt.Errorf("failed to store mieru client config: %w", err)
-	}
-	// Client is started lazily on the first use.
 
 	var addr string
 	if option.Port != 0 {
@@ -169,20 +161,20 @@ func NewMieru(option MieruOption) (*Mieru, error) {
 			Prefer:       option.IPVersion,
 		}),
 		option: &option,
-		client: c,
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
+	outbound.client, err = newSharedClient(func(watch *pathWatch) (mieruclient.Client, error) {
+		return outbound.newClient(config, watch)
+	}, mieruclient.Client.Stop)
+	if err != nil {
+		return nil, err
+	}
 	return outbound, nil
 }
 
 // Close implements C.ProxyAdapter
 func (m *Mieru) Close() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.client != nil && m.client.IsRunning() {
-		return m.client.Stop()
-	}
-	return nil
+	return m.client.Close()
 }
 
 func metadataToMieruNetAddrSpec(metadata *C.Metadata) mierumodel.NetAddrSpec {

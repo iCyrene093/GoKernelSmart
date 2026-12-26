@@ -44,14 +44,16 @@ type Hysteria struct {
 	*Base
 
 	option *HysteriaOption
-	client *core.Client
+	client *sharedClient[*core.Client]
 
 	tlsConfig *tls.Config
 	echConfig *ech.Config
 }
 
 func (h *Hysteria) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	tcpConn, err := h.client.DialTCP(ctx, metadata.String(), metadata.DstPort, h.genHdc(ctx))
+	tcpConn, err := h.client.Dial(func(client *core.Client) (net.Conn, error) {
+		return client.DialTCP(ctx, metadata.String(), metadata.DstPort, h.genHdc(ctx))
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -63,11 +65,17 @@ func (h *Hysteria) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 	if err := h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	udpConn, err := h.client.DialUDP(ctx, h.genHdc(ctx))
+	pc, err := h.client.ListenPacket(func(client *core.Client) (net.PacketConn, error) {
+		udpConn, err := client.DialUDP(ctx, h.genHdc(ctx))
+		if err != nil {
+			return nil, err
+		}
+		return &hyPacketConn{udpConn}, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return NewPacketConn(&hyPacketConn{udpConn}, h), nil
+	return NewPacketConn(pc, h), nil
 }
 
 func (h *Hysteria) genHdc(ctx context.Context) hyUtils.PacketDialer {
@@ -144,7 +152,6 @@ func (c *HysteriaOption) Speed() (uint64, uint64, error) {
 }
 
 func NewHysteria(option HysteriaOption) (*Hysteria, error) {
-	clientTransport := &transport.ClientTransport{}
 	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
 	ports := option.Ports
 
@@ -234,11 +241,13 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 	if option.DownSpeed != 0 {
 		down = uint64(option.DownSpeed * mbpsToBps)
 	}
-	client, err := core.NewClient(
-		addr, ports, option.Protocol, auth, tlsClientConfig, quicConfig, clientTransport, up, down, func(refBPS uint64) congestion.CongestionControl {
-			return hyCongestion.NewBrutalSender(congestion.ByteCount(refBPS))
-		}, obfuscator, hopInterval, option.FastOpen,
-	)
+	client, err := newSharedClient(func(watch *pathWatch) (*core.Client, error) {
+		return core.NewClient(
+			addr, ports, option.Protocol, auth, tlsClientConfig, quicConfig, &transport.ClientTransport{OnDial: watch.watchQUIC}, up, down, func(refBPS uint64) congestion.CongestionControl {
+				return hyCongestion.NewBrutalSender(congestion.ByteCount(refBPS))
+			}, obfuscator, hopInterval, option.FastOpen,
+		)
+	}, (*core.Client).Close)
 	if err != nil {
 		return nil, fmt.Errorf("hysteria %s create error: %w", addr, err)
 	}

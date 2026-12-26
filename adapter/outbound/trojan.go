@@ -32,7 +32,7 @@ type Trojan struct {
 	hexPassword [trojan.KeyLength]byte
 
 	// for gun mux
-	gunClient *gun.Client
+	gunClient *sharedClient[*gun.Client]
 
 	echConfig       *ech.Config
 	shadowTLSConfig *shadowtls.Config
@@ -211,7 +211,7 @@ func (t *Trojan) writeHeaderContext(ctx context.Context, c net.Conn, metadata *C
 func (t *Trojan) dialContext(ctx context.Context) (c net.Conn, err error) {
 	switch t.option.Network {
 	case "grpc": // gun transport
-		return t.gunClient.Dial()
+		return t.gunClient.Dial((*gun.Client).Dial)
 	default:
 	}
 	return t.dialer.DialContext(ctx, "tcp", t.addr)
@@ -390,14 +390,25 @@ func NewTrojan(option TrojanOption) (*Trojan, error) {
 			PingInterval: option.GrpcOpts.PingInterval,
 		}
 
-		t.gunClient = gun.NewClient(
-			func() *gun.Transport {
-				return gun.NewTransport(dialFn, tlsConfig, gunConfig)
-			},
-			option.GrpcOpts.MaxConnections,
-			option.GrpcOpts.MinStreams,
-			option.GrpcOpts.MaxStreams,
-		)
+		t.gunClient, err = newSharedClient(func(watch *pathWatch) (*gun.Client, error) {
+			return gun.NewClient(
+				func() *gun.Transport {
+					return gun.NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+						c, err := dialFn(ctx, network, addr)
+						if err != nil {
+							return nil, err
+						}
+						return watch.watchConn(c), nil
+					}, tlsConfig, gunConfig)
+				},
+				option.GrpcOpts.MaxConnections,
+				option.GrpcOpts.MinStreams,
+				option.GrpcOpts.MaxStreams,
+			), nil
+		}, (*gun.Client).Close)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return t, nil

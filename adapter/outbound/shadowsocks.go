@@ -37,7 +37,7 @@ type ShadowSocks struct {
 	shadowTLSOption *shadowtls.ShadowTLSOption
 	restlsConfig    *restls.Config
 	jlsConfig       *jls.ClientConfig
-	kcptunClient    *kcptun.Client
+	kcptunClient    *sharedClient[*kcptun.Client]
 }
 
 type ShadowSocksOption struct {
@@ -213,7 +213,13 @@ func (ss *ShadowSocks) StreamConnContext(ctx context.Context, c net.Conn, metada
 
 func (ss *ShadowSocks) dialContext(ctx context.Context) (c net.Conn, err error) {
 	if ss.kcptunClient != nil {
-		return ss.kcptunClient.OpenStream(ctx, ss.listenPacketContext)
+		return ss.kcptunClient.Dial(func(client *kcptun.Client) (net.Conn, error) {
+			stream, err := client.OpenStream(ctx, ss.listenPacketContext)
+			if err != nil { // not a nil *smux.Stream
+				return nil, err
+			}
+			return stream, nil
+		})
 	}
 	return ss.dialer.DialContext(ctx, "tcp", ss.addr)
 }
@@ -314,7 +320,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 	var shadowTLSOpt *shadowtls.ShadowTLSOption
 	var restlsConfig *restls.Config
 	var jlsConfig *jls.ClientConfig
-	var kcptunClient *kcptun.Client
+	var kcptunClient *sharedClient[*kcptun.Client]
 	obfsMode := ""
 
 	decoder := structure.NewDecoder(structure.Option{TagName: "obfs", WeaklyTypedInput: true})
@@ -459,33 +465,40 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 			return nil, fmt.Errorf("ss %s initialize kcptun-plugin error: %w", addr, err)
 		}
 
-		kcptunClient = kcptun.NewClient(kcptun.Config{
-			Key:          kcptunOpt.Key,
-			Crypt:        kcptunOpt.Crypt,
-			Mode:         kcptunOpt.Mode,
-			Conn:         kcptunOpt.Conn,
-			AutoExpire:   kcptunOpt.AutoExpire,
-			ScavengeTTL:  kcptunOpt.ScavengeTTL,
-			MTU:          kcptunOpt.MTU,
-			RateLimit:    kcptunOpt.RateLimit,
-			SndWnd:       kcptunOpt.SndWnd,
-			RcvWnd:       kcptunOpt.RcvWnd,
-			DataShard:    kcptunOpt.DataShard,
-			ParityShard:  kcptunOpt.ParityShard,
-			DSCP:         kcptunOpt.DSCP,
-			NoComp:       kcptunOpt.NoComp,
-			AckNodelay:   kcptunOpt.AckNodelay,
-			NoDelay:      kcptunOpt.NoDelay,
-			Interval:     kcptunOpt.Interval,
-			Resend:       kcptunOpt.Resend,
-			NoCongestion: kcptunOpt.NoCongestion,
-			SockBuf:      kcptunOpt.SockBuf,
-			SmuxVer:      kcptunOpt.SmuxVer,
-			SmuxBuf:      kcptunOpt.SmuxBuf,
-			FrameSize:    kcptunOpt.FrameSize,
-			StreamBuf:    kcptunOpt.StreamBuf,
-			KeepAlive:    kcptunOpt.KeepAlive,
-		})
+		kcptunClient, err = newSharedClient(func(watch *pathWatch) (*kcptun.Client, error) {
+			return kcptun.NewClient(kcptun.Config{
+				OnProgress:   func() { watch.progress.Add(1) },
+				Key:          kcptunOpt.Key,
+				Crypt:        kcptunOpt.Crypt,
+				Mode:         kcptunOpt.Mode,
+				Conn:         kcptunOpt.Conn,
+				AutoExpire:   kcptunOpt.AutoExpire,
+				ScavengeTTL:  kcptunOpt.ScavengeTTL,
+				MTU:          kcptunOpt.MTU,
+				RateLimit:    kcptunOpt.RateLimit,
+				SndWnd:       kcptunOpt.SndWnd,
+				RcvWnd:       kcptunOpt.RcvWnd,
+				DataShard:    kcptunOpt.DataShard,
+				ParityShard:  kcptunOpt.ParityShard,
+				DSCP:         kcptunOpt.DSCP,
+				NoComp:       kcptunOpt.NoComp,
+				AckNodelay:   kcptunOpt.AckNodelay,
+				NoDelay:      kcptunOpt.NoDelay,
+				Interval:     kcptunOpt.Interval,
+				Resend:       kcptunOpt.Resend,
+				NoCongestion: kcptunOpt.NoCongestion,
+				SockBuf:      kcptunOpt.SockBuf,
+				SmuxVer:      kcptunOpt.SmuxVer,
+				SmuxBuf:      kcptunOpt.SmuxBuf,
+				FrameSize:    kcptunOpt.FrameSize,
+				StreamBuf:    kcptunOpt.StreamBuf,
+				KeepAlive:    kcptunOpt.KeepAlive,
+			}), nil
+		}, (*kcptun.Client).Close)
+		if err != nil {
+			return nil, err
+		}
+
 		option.UDPOverTCP = true // must open uot
 	}
 	switch option.UDPOverTCPVersion {

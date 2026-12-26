@@ -22,8 +22,13 @@ const (
 // streams.
 type peerTimeoutDialer struct {
 	C.Dialer
+	watch *pathWatch
 }
 
 func (d peerTimeoutDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	return d.Dialer.DialContext(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), network, address)
+	c, err := d.Dialer.DialContext(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), network, address)
+	if err != nil {
+		return nil, err
+	}
+	return d.watch.watchConn(c), nil
 }

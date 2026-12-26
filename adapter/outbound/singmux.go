@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"net"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
@@ -16,7 +17,7 @@ import (
 
 type SingMux struct {
 	ProxyAdapter
-	client  *mux.Client
+	client  *sharedClient[*mux.Client]
 	onlyTcp bool
 }
 
@@ -39,7 +40,9 @@ type BrutalOption struct {
 }
 
 func (s *SingMux) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := s.client.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+	c, err := s.client.Dial(func(client *mux.Client) (net.Conn, error) {
+		return client.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -53,14 +56,20 @@ func (s *SingMux) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 	if err = s.ProxyAdapter.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := s.client.ListenPacket(ctx, M.SocksaddrFromNet(metadata.UDPAddr()))
+	pc, err := s.client.ListenPacket(func(client *mux.Client) (net.PacketConn, error) {
+		pc, err := client.ListenPacket(ctx, M.SocksaddrFromNet(metadata.UDPAddr()))
+		if err != nil {
+			return nil, err
+		}
+		if pc == nil {
+			return nil, E.New("packetConn is nil")
+		}
+		return N.NewThreadSafePacketConn(pc), nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if pc == nil {
-		return nil, E.New("packetConn is nil")
-	}
-	return NewPacketConn(N.NewThreadSafePacketConn(pc), s), nil
+	return NewPacketConn(pc, s), nil
 }
 
 func (s *SingMux) SupportUDP() bool {
@@ -95,22 +104,23 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 	// TODO
 	// "TCP Brutal is only supported on Linux-based systems"
 
-	singDialer := proxydialer.NewSingDialer(peerTimeoutDialer{proxydialer.New(proxy, option.Statistic)})
-	client, err := mux.NewClient(mux.Options{
-		Dialer:         singDialer,
-		Logger:         log.SingLogger,
-		Protocol:       option.Protocol,
-		MaxConnections: option.MaxConnections,
-		MinStreams:     option.MinStreams,
-		MaxStreams:     option.MaxStreams,
-		Padding:        option.Padding,
-		TCPTimeout:     C.DefaultTCPTimeout,
-		Brutal: mux.BrutalOptions{
-			Enabled:    option.BrutalOpts.Enabled,
-			SendBPS:    utils.StringToBps(option.BrutalOpts.Up),
-			ReceiveBPS: utils.StringToBps(option.BrutalOpts.Down),
-		},
-	})
+	client, err := newSharedClient(func(watch *pathWatch) (*mux.Client, error) {
+		return mux.NewClient(mux.Options{
+			Dialer:         proxydialer.NewSingDialer(peerTimeoutDialer{proxydialer.New(proxy, option.Statistic), watch}),
+			Logger:         log.SingLogger,
+			Protocol:       option.Protocol,
+			MaxConnections: option.MaxConnections,
+			MinStreams:     option.MinStreams,
+			MaxStreams:     option.MaxStreams,
+			Padding:        option.Padding,
+			TCPTimeout:     C.DefaultTCPTimeout,
+			Brutal: mux.BrutalOptions{
+				Enabled:    option.BrutalOpts.Enabled,
+				SendBPS:    utils.StringToBps(option.BrutalOpts.Up),
+				ReceiveBPS: utils.StringToBps(option.BrutalOpts.Down),
+			},
+		})
+	}, (*mux.Client).Close)
 	if err != nil {
 		return nil, err
 	}

@@ -45,6 +45,8 @@ type Config struct {
 	FrameSize    int    `json:"framesize"`
 	StreamBuf    int    `json:"streambuf"`
 	KeepAlive    int    `json:"keepalive"`
+
+	OnProgress func() `json:"-"` // optional, for the client: a connection was made or received data
 }
 
 func (config *Config) FillDefaults() {

@@ -15,7 +15,9 @@ import (
 	"github.com/metacubex/tls"
 )
 
-type ClientTransport struct{}
+type ClientTransport struct {
+	OnDial func(conn *quic.Conn) // optional
+}
 
 func (ct *ClientTransport) quicPacketConn(proto string, rAddr net.Addr, serverPorts string, obfs obfsPkg.Obfuscator, hopInterval time.Duration, dialer utils.PacketDialer) (net.PacketConn, error) {
 	server := rAddr.String()
@@ -75,6 +77,9 @@ func (ct *ClientTransport) QUICDial(proto string, server string, serverPorts str
 	if err != nil {
 		_ = pktConn.Close()
 		return nil, err
+	}
+	if ct.OnDial != nil {
+		ct.OnDial(qs)
 	}
 	return qs, nil
 }

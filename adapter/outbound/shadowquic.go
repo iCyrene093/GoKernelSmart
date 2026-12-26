@@ -20,7 +20,7 @@ import (
 type ShadowQuic struct {
 	*Base
 	option *ShadowQuicOption
-	client *shadowquic.Client
+	client *sharedClient[*shadowquic.Client]
 
 	quicConfig *quic.Config
 	tlsConfig  *tls.Config
@@ -52,7 +52,9 @@ type ShadowQuicOption struct {
 }
 
 func (s *ShadowQuic) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	conn, err := s.client.DialContext(ctx, metadata)
+	conn, err := s.client.Dial(func(client *shadowquic.Client) (net.Conn, error) {
+		return client.DialContext(ctx, metadata)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +65,9 @@ func (s *ShadowQuic) ListenPacketContext(ctx context.Context, metadata *C.Metada
 	if err := s.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := s.client.ListenPacket(ctx, metadata)
+	pc, err := s.client.ListenPacket(func(client *shadowquic.Client) (net.PacketConn, error) {
+		return client.ListenPacket(ctx, metadata)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -179,21 +183,28 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
 		tlsConfig:  tlsConfig,
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
-	outbound.client = shadowquic.NewClient(&shadowquic.ClientOption{
-		UDPOverStream:        option.UDPOverStream,
-		CongestionController: option.CongestionController,
-		SendBPS:              utils.StringToBps(option.Up),
-		ReceiveBPS:           utils.StringToBps(option.Down),
-		CWND:                 option.CWND,
-		BBRProfile:           option.BBRProfile,
-		Dial: func(ctx context.Context) (*quic.Conn, error) {
-			_, quicConn, err := shadowquic.DialQuic(ctx, outbound.addr, outbound.DialOptions(), outbound.dialer, outbound.tlsConfig, outbound.quicConfig, shadowquic.DialQuicOption{Early: option.ZeroRTT})
-			if err != nil {
-				return nil, err
-			}
-			return quicConn, nil
-		},
-	})
+	var err error
+	outbound.client, err = newSharedClient(func(watch *pathWatch) (*shadowquic.Client, error) {
+		return shadowquic.NewClient(&shadowquic.ClientOption{
+			UDPOverStream:        option.UDPOverStream,
+			CongestionController: option.CongestionController,
+			SendBPS:              utils.StringToBps(option.Up),
+			ReceiveBPS:           utils.StringToBps(option.Down),
+			CWND:                 option.CWND,
+			BBRProfile:           option.BBRProfile,
+			Dial: func(ctx context.Context) (*quic.Conn, error) {
+				_, quicConn, err := shadowquic.DialQuic(ctx, outbound.addr, outbound.DialOptions(), outbound.dialer, outbound.tlsConfig, outbound.quicConfig, shadowquic.DialQuicOption{Early: option.ZeroRTT})
+				if err != nil {
+					return nil, err
+				}
+				watch.watchPackets(func() uint64 { return quicConn.ConnectionStats().PacketsReceived })
+				return quicConn, nil
+			},
+		}), nil
+	}, (*shadowquic.Client).Close)
+	if err != nil {
+		return nil, err
+	}
 
 	return outbound, nil
 }

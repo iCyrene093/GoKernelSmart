@@ -30,17 +30,17 @@ type Sudoku struct {
 	option   *SudokuOption
 	baseConf sudoku.ProtocolConfig
 
-	muxDialer *sudoku.MultiplexDialer
+	muxDialer *sharedClient[*sudoku.MultiplexDialer]
 
 	httpMaskMu     sync.Mutex
 	httpMaskClient *httpmask.TunnelClient
 	httpMaskKey    string
 
 	// sudoku v2, with server-key
-	client  *tsudoku.Client
-	httpht  *httpht.Dialer
-	tcpQUIC bool // TCP over native UDP
-	udpQUIC bool // UDP over native UDP
+	client     *sharedClient[*sudokuV2Client] // for the sessions over TCP
+	quicClient *sharedClient[*sudokuV2Client] // for native UDP
+	tcpQUIC    bool                           // TCP over native UDP
+	udpQUIC    bool                           // UDP over native UDP
 }
 
 type SudokuOption struct {
@@ -283,10 +283,18 @@ func NewSudoku(option SudokuOption) (*Sudoku, error) {
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 	if baseConf.SessionMuxEnabled() {
-		outbound.muxDialer, err = sudoku.NewMultiplexDialer(func(ctx context.Context) (net.Conn, error) {
-			cfg := outbound.baseConf
-			return outbound.dialAndHandshake(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), &cfg)
-		})
+		outbound.muxDialer, err = newSharedClient(func(watch *pathWatch) (*sudoku.MultiplexDialer, error) {
+			return sudoku.NewMultiplexDialer(func(ctx context.Context) (net.Conn, error) {
+				cfg := outbound.baseConf
+				c, err := outbound.dialAndHandshake(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), &cfg)
+				if err != nil {
+					return nil, err
+				}
+				// Not the TCP connections: with a tunnel over HTTP, those of the
+				// uploads may be fine while the one of the download is dead.
+				return watch.watchConn(c), nil
+			})
+		}, (*sudoku.MultiplexDialer).Close)
 		if err != nil {
 			return nil, err
 		}
@@ -298,8 +306,8 @@ func (s *Sudoku) Close() error {
 	if s.client != nil {
 		_ = s.client.Close()
 	}
-	if s.httpht != nil {
-		_ = s.httpht.Close()
+	if s.quicClient != nil {
+		_ = s.quicClient.Close()
 	}
 	if s.muxDialer != nil {
 		_ = s.muxDialer.Close()
@@ -390,7 +398,9 @@ func (s *Sudoku) dialMultiplex(ctx context.Context, targetAddress string) (net.C
 	if s == nil || s.muxDialer == nil {
 		return nil, fmt.Errorf("multiplex dialer is unavailable")
 	}
-	return s.muxDialer.Dial(ctx, targetAddress)
+	return s.muxDialer.Dial(func(client *sudoku.MultiplexDialer) (net.Conn, error) {
+		return client.Dial(ctx, targetAddress)
+	})
 }
 
 func (s *Sudoku) resetHTTPMaskClient() {
@@ -452,9 +462,9 @@ func (s *Sudoku) dialV2(ctx context.Context, metadata *C.Metadata) (_ C.Conn, er
 	}
 	var c net.Conn
 	if s.tcpQUIC {
-		c, err = s.client.DialQUICTCP(ctx, addr)
+		c, err = s.quicClient.Dial(func(client *sudokuV2Client) (net.Conn, error) { return client.DialQUICTCP(ctx, addr) })
 	} else {
-		c, err = s.client.DialTCP(ctx, addr)
+		c, err = s.client.Dial(func(client *sudokuV2Client) (net.Conn, error) { return client.DialTCP(ctx, addr) })
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %w", s.addr, err)
@@ -463,16 +473,41 @@ func (s *Sudoku) dialV2(ctx context.Context, metadata *C.Metadata) (_ C.Conn, er
 }
 
 func (s *Sudoku) listenPacketV2(ctx context.Context) (_ C.PacketConn, err error) {
-	var d tsudoku.Datagrams
+	var pc net.PacketConn
 	if s.udpQUIC {
-		d, err = s.client.ListenQUICUDP(ctx)
+		pc, err = s.quicClient.ListenPacket(func(client *sudokuV2Client) (net.PacketConn, error) {
+			d, err := client.ListenQUICUDP(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return tsudoku.NewPacketConn(d), nil
+		})
 	} else {
-		d, err = s.client.ListenUDP(ctx)
+		pc, err = s.client.ListenPacket(func(client *sudokuV2Client) (net.PacketConn, error) {
+			d, err := client.ListenUDP(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return tsudoku.NewPacketConn(d), nil
+		})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %w", s.addr, err)
 	}
-	return NewPacketConn(tsudoku.NewPacketConn(d), s), nil
+	return NewPacketConn(pc, s), nil
+}
+
+type sudokuV2Client struct {
+	*tsudoku.Client
+	http *httpht.Dialer // carries the sessions, if not nil
+}
+
+func (c *sudokuV2Client) Close() error {
+	err := c.Client.Close()
+	if c.http != nil {
+		_ = c.http.Close()
+	}
+	return err
 }
 
 // listenPacket returns a socket for UDP to the server, and its address.
@@ -531,14 +566,13 @@ func newSudokuV2(option SudokuOption) (*Sudoku, error) {
 			Prefer:       option.IPVersion,
 		}),
 		option: &option,
-		client: tsudoku.NewClient(hs, conns),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
 	dial := func(ctx context.Context) (net.Conn, error) {
 		return outbound.dialer.DialContext(ctx, "tcp", outbound.addr)
 	}
-	outbound.client.ListenPacket = outbound.listenPacket
+	newHTTP := func() *httpht.Dialer { return nil }
 	if hm := option.HTTPMaskOptions; hm != nil && !hm.Disable {
 		// UDP goes over the session too, as UDP over TCP; with udp-mode
 		// force, the session goes over HTTP/3. Connections go to the
@@ -563,20 +597,47 @@ func newSudokuV2(option SudokuOption) (*Sudoku, error) {
 		if err != nil {
 			return nil, err
 		}
-		if udpMode == "force" {
-			outbound.httpht = httpht.NewH3Dialer(u.String(), option.ServerKey, tc, func(ctx context.Context, _ string) (net.PacketConn, net.Addr, error) {
-				return outbound.listenPacket(ctx)
-			})
-		} else {
-			outbound.httpht = httpht.NewDialer(u.String(), option.ServerKey, tc, func(ctx context.Context, _, _ string) (net.Conn, error) {
+		newHTTP = func() *httpht.Dialer {
+			if udpMode == "force" {
+				return httpht.NewH3Dialer(u.String(), option.ServerKey, tc, func(ctx context.Context, _ string) (net.PacketConn, net.Addr, error) {
+					return outbound.listenPacket(ctx)
+				})
+			}
+			return httpht.NewDialer(u.String(), option.ServerKey, tc, func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return dial(ctx)
 			})
 		}
-		outbound.client.Dial = func(context.Context) (net.Conn, error) { return outbound.httpht.Dial() }
 	} else {
-		outbound.client.Dial = dial
 		outbound.tcpQUIC = udpMode == "force"
 		outbound.udpQUIC = udpMode != "off"
+	}
+	newClient := func(watch *pathWatch) (*sudokuV2Client, error) {
+		client := &sudokuV2Client{Client: tsudoku.NewClient(hs, conns), http: newHTTP()}
+		client.ListenPacket = func(ctx context.Context) (net.PacketConn, net.Addr, error) {
+			pc, addr, err := outbound.listenPacket(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			return watch.watchPacketConn(pc), addr, nil
+		}
+		client.Dial = func(ctx context.Context) (net.Conn, error) {
+			dial := dial
+			if client.http != nil {
+				dial = func(context.Context) (net.Conn, error) { return client.http.Dial() }
+			}
+			c, err := dial(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return watch.watchConn(c), nil
+		}
+		return client, nil
+	}
+	if outbound.client, err = newSharedClient(newClient, (*sudokuV2Client).Close); err != nil {
+		return nil, err
+	}
+	if outbound.quicClient, err = newSharedClient(newClient, (*sudokuV2Client).Close); err != nil {
+		return nil, err
 	}
 	return outbound, nil
 }

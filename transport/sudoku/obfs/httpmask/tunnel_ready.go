@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"sync"
+
+	"github.com/metacubex/sing/common"
 )
 
 type tunnelReadiness struct {
@@ -89,7 +91,7 @@ func wrapReadyTunnelConn(conn net.Conn, waitReady func(context.Context) error) n
 }
 
 func WaitTunnelReady(ctx context.Context, conn net.Conn) error {
-	if ready, ok := conn.(tunnelReadyConn); ok {
+	if ready, ok := common.Cast[tunnelReadyConn](conn); ok {
 		return ready.waitHTTPMaskReady(ctx)
 	}
 	return nil
