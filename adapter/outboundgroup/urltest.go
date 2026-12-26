@@ -75,6 +75,8 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 				u.onDialFailed(proxy.Type(), err, u.healthCheck)
 			}
 		})
+	} else if err == nil {
+		u.onDialAnswered()
 	}
 
 	return c, err

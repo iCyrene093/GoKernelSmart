@@ -31,6 +31,7 @@ type GroupBase struct {
 	failedTimes       int
 	failedTime        time.Time
 	failedTesting     atomic.Bool
+	failedStreak      atomic.Int32 // failures since the last success
 	testTimeout       int
 	maxFailedTimes    int
 	emptyFallback     C.Proxy
@@ -304,7 +305,12 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 			return
 		}
 
-		var trigger bool
+		// Bursts only say something about a busy group. Without other traffic the
+		// attempts, each up to a dial timeout long, are too far apart for that.
+		trigger := !errors.Is(err, context.Canceled) && int(gb.failedStreak.Add(1)) >= gb.maxFailedTimes
+		if trigger {
+			log.Warnln("because %s failed %d times in a row, activate health check", gb.Name(), gb.maxFailedTimes)
+		}
 		gb.failedTestMux.Lock()
 		gb.failedTimes++
 		if gb.failedTimes == 1 {
@@ -312,9 +318,8 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 			gb.failedTime = time.Now()
 		} else {
 			if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
-				gb.failedTimes = 0
-				gb.failedTestMux.Unlock()
-				return
+				gb.failedTimes = 1 // the first one of a new window
+				gb.failedTime = time.Now()
 			}
 
 			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
@@ -351,12 +356,22 @@ func (gb *GroupBase) healthCheck() {
 	wg.Wait()
 
 	gb.failedTesting.Store(false)
+	gb.failedStreak.Store(0)
 	gb.failedTestMux.Lock()
 	gb.failedTimes = 0
 	gb.failedTestMux.Unlock()
 }
 
+// onDialAnswered ends a row of failures. Unlike onDialSuccess it leaves the burst
+// alone, a proxy that fails every other time should be tested.
+func (gb *GroupBase) onDialAnswered() {
+	if gb.failedStreak.Load() != 0 {
+		gb.failedStreak.Store(0)
+	}
+}
+
 func (gb *GroupBase) onDialSuccess() {
+	gb.onDialAnswered()
 	if gb.failedTesting.Load() {
 		return
 	}

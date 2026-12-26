@@ -47,6 +47,8 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 				f.onDialFailed(proxy.Type(), err, f.healthCheck)
 			}
 		})
+	} else if err == nil {
+		f.onDialAnswered()
 	}
 
 	return c, err
@@ -58,6 +60,8 @@ func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(f)
+	} else {
+		f.onDialFailed(proxy.Type(), err, f.healthCheck)
 	}
 
 	return pc, err

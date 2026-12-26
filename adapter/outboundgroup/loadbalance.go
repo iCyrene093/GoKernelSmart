@@ -137,6 +137,8 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
 				lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
 			}
 		})
+	} else if err == nil {
+		lb.onDialAnswered()
 	}
 
 	return
@@ -144,14 +146,14 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
 
 // ListenPacketContext implements C.ProxyAdapter
 func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
-	defer func() {
-		if err == nil {
-			pc.AppendToChains(lb)
-		}
-	}()
-
 	proxy := lb.Unwrap(metadata, true)
-	return proxy.ListenPacketContext(ctx, metadata)
+	pc, err = proxy.ListenPacketContext(ctx, metadata)
+	if err == nil {
+		pc.AppendToChains(lb)
+	} else {
+		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+	}
+	return
 }
 
 // SupportUDP implements C.ProxyAdapter
