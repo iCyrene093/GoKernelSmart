@@ -16,12 +16,13 @@ var (
 )
 
 func init() {
-	log.SetOutput(os.Stdout)
+	log.SetOutput(newOutput(os.Stdout, outputTimeout))
 	log.SetLevel(log.DebugLevel)
 	log.SetFormatter(&log.TextFormatter{
 		FullTimestamp:             true,
 		TimestampFormat:           "2006-01-02T15:04:05.000000000Z07:00",
 		EnvironmentOverrideColors: true,
+		ForceColors:               coloredStdout(),
 	})
 }
 

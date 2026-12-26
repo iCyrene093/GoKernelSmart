@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/metacubex/mihomo/common/cmd"
@@ -50,6 +52,8 @@ var (
 	secret                        string
 	postUp                        string
 	postDown                      string
+
+	defaultResolverCalled sync.Once
 )
 
 func getIntEnv(key string) int {
@@ -79,10 +83,10 @@ func init() {
 }
 
 func main() {
-	// Defensive programming: panic when code mistakenly calls net.DefaultResolver
+	// Defensive programming: refuse when code mistakenly calls net.DefaultResolver.
+	// Only this one lookup fails, ending the process would cut every connection.
 	net.DefaultResolver.PreferGo = true
 	net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-		//panic("should never be called")
 		buf := make([]byte, 1024)
 		for {
 			n := runtime.Stack(buf, true)
@@ -92,9 +96,10 @@ func main() {
 			}
 			buf = make([]byte, 2*len(buf))
 		}
-		fmt.Fprintf(os.Stderr, "panic: should never be called\n\n%s", buf) // always print all goroutine stack
-		os.Exit(2)
-		return nil, nil
+		defaultResolverCalled.Do(func() {
+			fmt.Fprintf(os.Stderr, "net.DefaultResolver should never be called\n\n%s", buf) // print all goroutine stack
+		})
+		return nil, errors.New("net.DefaultResolver should never be called")
 	}
 
 	_, _ = maxprocs.Set(maxprocs.Logger(func(string, ...any) {}))
