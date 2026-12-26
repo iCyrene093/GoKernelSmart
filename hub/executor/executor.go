@@ -228,6 +228,7 @@ func GetGeneral() *config.General {
 
 func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) {
 	if force {
+		listener.PortRetry.Stop()
 		listener.SetAllowLan(general.AllowLan)
 		inbound.SetSkipAuthPrefixes(general.SkipAuthPrefixes)
 		inbound.SetAllowedIPs(general.LanAllowedIPs)
@@ -242,11 +243,16 @@ func updateListeners(general *config.General, listeners map[string]C.InboundList
 		})
 	}
 
-	listener.PatchInboundListeners(listeners, tunnel.Tunnel, true)
+	listener.InboundRetry.Run(func() {
+		listener.PatchInboundListeners(listeners, tunnel.Tunnel, true)
+	})
 	if !force {
 		return
 	}
+	listener.PortRetry.Run(func() { reCreatePortListeners(general) })
+}
 
+func reCreatePortListeners(general *config.General) {
 	listener.ReCreateHTTP(general.Port, tunnel.Tunnel)
 	listener.ReCreateSocks(general.SocksPort, tunnel.Tunnel)
 	listener.ReCreateRedir(general.RedirPort, tunnel.Tunnel)
@@ -419,7 +425,7 @@ func updateSniffer(snifferConfig *sniffer.Config) {
 }
 
 func updateTunnels(tunnels []LC.Tunnel) {
-	listener.PatchTunnel(tunnels, tunnel.Tunnel)
+	listener.TunnelRetry.Run(func() { listener.PatchTunnel(tunnels, tunnel.Tunnel) })
 }
 
 func updateUpdater(cfg *config.Config) {

@@ -371,6 +371,11 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 		dialer.DefaultInterface.Store(*general.InterfaceName)
 	}
 
+	if general.Port != nil || general.SocksPort != nil || general.RedirPort != nil || general.TProxyPort != nil || general.MixedPort != nil ||
+		general.ShadowSocksConfig != nil || general.VmessConfig != nil || general.TuicServer != nil {
+		listener.PortRetry.Stop() // or it would bring back the ports of the config
+	}
+
 	ports := listener.GetPorts()
 
 	listener.CloseMovedPorts(listener.Ports{
