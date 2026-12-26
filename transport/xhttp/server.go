@@ -314,7 +314,13 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if err != nil {
 						break
 					}
-					time.Sleep(time.Duration(h.scStreamUpServerSecs.Rand()) * time.Second)
+					timer := time.NewTimer(time.Duration(h.scStreamUpServerSecs.Rand()) * time.Second)
+					select {
+					case <-timer.C:
+					case <-httpSC.Wait():
+						timer.Stop()
+						return
+					}
 				}
 			}()
 		}

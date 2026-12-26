@@ -312,8 +312,25 @@ func NewClient(cfg *Config, makeTransport TransportMaker, makeDownloadTransport 
 			}
 			client.makeDownloadTransport = client.downloadManager.GetTransport
 		}
+	} else {
+		client.makeTransport = singleUse(makeTransport)
+		if makeDownloadTransport != nil {
+			client.makeDownloadTransport = singleUse(makeDownloadTransport)
+		}
 	}
 	return client, nil
+}
+
+// singleUse is for transports that are closed along with the one Conn they are for.
+// The timer for idle connections would keep all their memory for ConnIdleTimeout more.
+func singleUse(makeTransport TransportMaker) TransportMaker {
+	return func() http.RoundTripper {
+		transport := makeTransport()
+		if t, ok := transport.(*http.Transport); ok {
+			t.IdleConnTimeout = 0
+		}
+		return transport
+	}
 }
 
 func (c *Client) Close() error {
