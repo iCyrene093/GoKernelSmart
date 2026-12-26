@@ -160,17 +160,53 @@ func (u *CoreUpdater) Update(currentExePath string, channel string, force bool) 
 		return fmt.Errorf("unpacking: %w", err)
 	}
 
+	return u.install(updateExePath, currentExePath, backupExePath, backupDir)
+}
+
+// install replaces the current executable. Whatever goes wrong, a usable one has
+// to stay in place, or the next start fails.
+func (u *CoreUpdater) install(updateExePath, currentExePath, backupExePath, backupDir string) error {
+	info, err := os.Stat(updateExePath)
+	if err != nil {
+		return fmt.Errorf("check update: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("check update: %s isn't an executable", updateExePath)
+	}
+	if target, err := filepath.EvalSymlinks(currentExePath); err == nil {
+		currentExePath = target
+	}
+
 	err = u.backup(currentExePath, backupExePath, backupDir)
 	if err != nil {
 		return fmt.Errorf("backuping: %w", err)
 	}
 
+	u.codesign(updateExePath)
+	if err = os.Rename(updateExePath, currentExePath); err == nil {
+		log.Infoln("updater: moved %s to %s", updateExePath, currentExePath)
+		return nil
+	}
+	log.Debugln("updater: can't move %s: %v, copy it", updateExePath, err)
+
 	err = u.copyFile(updateExePath, currentExePath)
 	if err != nil {
+		if restoreErr := u.copyFile(backupExePath, currentExePath); restoreErr != nil {
+			return fmt.Errorf("replacing: %w, and restoring %s: %v", err, backupExePath, restoreErr)
+		}
 		return fmt.Errorf("replacing: %w", err)
 	}
 
 	return nil
+}
+
+func (u *CoreUpdater) codesign(path string) {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	if err := exec.Command("/usr/bin/codesign", "--sign", "-", path).Run(); err != nil {
+		log.Warnln("codesign failed: %v", err)
+	}
 }
 
 func (u *CoreUpdater) getLatestVersion(versionURL string) (version string, err error) {
@@ -465,12 +501,7 @@ func (u *CoreUpdater) copyFile(src, dst string) (err error) {
 		return fmt.Errorf("io.Copy(): %w", err)
 	}
 
-	if runtime.GOOS == "darwin" {
-		err = exec.Command("/usr/bin/codesign", "--sign", "-", dst).Run()
-		if err != nil {
-			log.Warnln("codesign failed: %v", err)
-		}
-	}
+	u.codesign(dst)
 
 	log.Infoln("updater: copy: %s to %s", src, dst)
 	return nil

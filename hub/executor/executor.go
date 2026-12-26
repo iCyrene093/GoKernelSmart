@@ -43,7 +43,17 @@ import (
 	"github.com/metacubex/mihomo/tunnel"
 )
 
-var mux sync.Mutex
+var (
+	mux sync.Mutex
+
+	// closed when the providers of the last applied config are loaded
+	providersLoaded chan struct{}
+)
+
+// loadProvidersTimeout is how long connections are refused while providers are
+// loaded. One that isn't cached is downloaded, and with a few dead links that
+// takes minutes. A failed download doesn't keep the tunnel from running either.
+const loadProvidersTimeout = 30 * time.Second
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -85,6 +95,12 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 func ApplyConfig(cfg *config.Config, force bool) {
 	mux.Lock()
 	defer mux.Unlock()
+
+	reload := providersLoaded != nil
+	if reload {
+		<-providersLoaded // connections are still handled while waiting here
+	}
+
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
@@ -108,20 +124,41 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	updateListeners(cfg.General, cfg.Listeners, force)
 	updateTun(cfg.General) // tun should not care "force"
-	updateIPTables(cfg)
+	updateIPTables(cfg, reload)
 	updateTunnels(cfg.Tunnels)
 
 	tunnel.OnInnerLoading()
 
 	initInnerTcp()
-	loadProvider(cfg.Providers)
-	updateProfile(cfg)
-	loadProvider(cfg.RuleProviders)
-	runtime.GC()
+	updateProfile(cfg) // the selected proxies must not depend on the providers being loaded in time
+	providersLoaded = runLimited(func() {
+		loadProvider(cfg.Providers)
+		updateProfile(cfg)
+		loadProvider(cfg.RuleProviders)
+		runtime.GC()
+	}, loadProvidersTimeout)
 	tunnel.OnRunning()
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+}
+
+// runLimited runs f and waits for it, but not longer than timeout. The returned
+// channel is closed when f is done.
+func runLimited(f func(), timeout time.Duration) chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		log.Warnln("Providers aren't loaded after %s, start without the missing ones", timeout)
+	}
+	return done
 }
 
 func initInnerTcp() {
@@ -484,7 +521,7 @@ func patchSelectGroup(proxies map[string]C.Proxy) {
 	}
 }
 
-func updateIPTables(cfg *config.Config) {
+func updateIPTables(cfg *config.Config, reload bool) {
 	tproxy.CleanupTProxyIPTables()
 
 	iptables := cfg.IPTables
@@ -496,6 +533,10 @@ func updateIPTables(cfg *config.Config) {
 	defer func() {
 		if err != nil {
 			log.Errorln("[IPTABLES] setting iptables failed: %s", err.Error())
+			if reload {
+				tproxy.CleanupTProxyIPTables() // don't end the running process with all its connections
+				return
+			}
 			os.Exit(2)
 		}
 	}()
