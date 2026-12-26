@@ -493,12 +493,16 @@ func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripp
 
 	// All queries wait for the same dial, so it must not depend on a single
 	// connection attempt.
-	dialTLSConfig := tlsConfig.Clone()
-	if dialTLSConfig.ServerName == "" {
-		dialTLSConfig.ServerName = doh.url.Hostname()
-	}
-	transport.DialTLSContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return doh.dialTLSHedged(ctx, network, dialTLSConfig)
+	transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		config := tlsConfig.Clone()
+		if config.ServerName == "" { // addr is another host than ours after a redirect
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			config.ServerName = host
+		}
+		return doh.dialTLSHedged(ctx, network, addr, config)
 	}
 
 	// Enable HTTP/2 pings on idle connections.
@@ -711,7 +715,7 @@ func (doh *dnsOverHTTPS) probeQUIC(ctx context.Context, addr string, tlsConfig *
 func (doh *dnsOverHTTPS) probeTLS(ctx context.Context, tlsConfig *tls.Config, ch chan error) {
 	startTime := time.Now()
 
-	conn, err := doh.tlsDial(ctx, "tcp", tlsConfig)
+	conn, err := doh.tlsDial(ctx, "tcp", doh.url.Host, tlsConfig)
 	if err != nil {
 		ch <- fmt.Errorf("opening TLS connection: %w", err)
 		return
@@ -730,7 +734,7 @@ func (doh *dnsOverHTTPS) probeTLS(ctx context.Context, tlsConfig *tls.Config, ch
 // result, and returns the first connection that completes its handshake.
 // A stuck attempt then delays the queries by hedgeDelay at most, while a slow
 // one still has the whole dialTimeout to finish.
-func (doh *dnsOverHTTPS) dialTLSHedged(ctx context.Context, network string, config *tls.Config) (net.Conn, error) {
+func (doh *dnsOverHTTPS) dialTLSHedged(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
@@ -740,7 +744,7 @@ func (doh *dnsOverHTTPS) dialTLSHedged(ctx context.Context, network string, conf
 	}
 	results := make(chan result) // unbuffered: a late connection is closed by its own attempt
 	attempt := func() {
-		conn, err := doh.tlsDial(ctx, network, config)
+		conn, err := doh.tlsDial(ctx, network, addr, config)
 		select {
 		case results <- result{conn, err}:
 		case <-ctx.Done():
@@ -813,10 +817,8 @@ func isHTTP3(client *dohClient) (ok bool) {
 
 // tlsDial is basically the same as tls.DialWithDialer, but we will call our own
 // dialContext function to get connection.
-func (doh *dnsOverHTTPS) tlsDial(ctx context.Context, network string, config *tls.Config) (*tls.Conn, error) {
-	// We're using bootstrapped address instead of what's passed
-	// to the function.
-	rawConn, err := doh.dialer.DialContext(ctx, network, doh.url.Host)
+func (doh *dnsOverHTTPS) tlsDial(ctx context.Context, network, addr string, config *tls.Config) (*tls.Conn, error) {
+	rawConn, err := doh.dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}

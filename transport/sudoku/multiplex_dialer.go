@@ -12,6 +12,10 @@ import (
 	"github.com/metacubex/mihomo/common/contextutils"
 )
 
+// multiplexCreateTimeout limits one attempt to create the session. All callers wait
+// for the same attempt, and the one of Maintain has no deadline of its own.
+var multiplexCreateTimeout = 10 * time.Second
+
 type MultiplexBaseDialer func(context.Context) (net.Conn, error)
 
 // MultiplexDialer starts maintaining a warmed Sudoku mux session after the
@@ -184,7 +188,7 @@ func (d *MultiplexDialer) getOrCreateClient(ctx context.Context) (*MultiplexClie
 		break
 	}
 
-	createCtx, stop := context.WithCancel(ctx)
+	createCtx, stop := context.WithTimeout(ctx, multiplexCreateTimeout)
 	d.mu.Lock()
 	if d.closed {
 		d.finishCreateLocked()

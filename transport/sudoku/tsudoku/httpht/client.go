@@ -33,6 +33,9 @@ type Dialer struct {
 	hc  *http.Client
 }
 
+// dialTimeout is for connecting, the TLS handshake has its own.
+var dialTimeout = 10 * time.Second
+
 // NewDialer takes the URL prefix and the server public key; its
 // connections share one HTTP client, and over HTTP/2 one TCP connection.
 // An https URL means TLS, with the URL's host as SNI and Host. If dial is
@@ -47,7 +50,13 @@ func NewDialer(url, serverKey string, tc *tls.Config, dial func(ctx context.Cont
 	// has died until TCP itself gives up on it, many minutes later.
 	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: h2Ping}
 	if dial != nil {
-		t.DialContext = dial
+		// The transport detaches a dial from its request, and over HTTP/2 all
+		// requests wait for the same one, so it must end on its own.
+		t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+			defer cancel()
+			return dial(ctx, network, addr)
+		}
 	}
 	return newDialer(url, serverKey, t)
 }

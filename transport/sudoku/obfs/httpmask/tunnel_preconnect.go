@@ -313,6 +313,9 @@ func (d *preconnectDialer) dialContext(ctx context.Context, network, addr string
 			return conn, err
 		}
 	}
+	// http.Transport doesn't cancel a dial along with its request
+	ctx, cancel := context.WithTimeout(ctx, tunnelTLSHandshakeLimit)
+	defer cancel()
 	return d.dialFresh(ctx, network, addr)
 }
 

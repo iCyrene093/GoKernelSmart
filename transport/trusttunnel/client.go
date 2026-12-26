@@ -86,6 +86,11 @@ func NewClient(ctx context.Context, options ClientOptions) (client *Client, err 
 	return client, nil
 }
 
+// dialTimeout covers connecting and the TLS handshake. The transport detaches a dial
+// from the stream that needs it, so without a limit every attempt would leave a
+// connection behind for good when the server accepts and then stays silent.
+var dialTimeout = 10 * time.Second
+
 func (c *Client) h2RoundTripper(tlsConfig *vmess.TLSConfig) {
 	// use h2c mode to disallow the net/http fallback to http1.1
 	//
@@ -96,6 +101,8 @@ func (c *Client) h2RoundTripper(tlsConfig *vmess.TLSConfig) {
 	protocols.SetUnencryptedHTTP2(true)
 	c.roundTripper = &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+			defer cancel()
 			// Streams share the connection, and nothing else notices when it died.
 			conn, err := c.dialer.DialContext(dialer.WithPeerTimeout(ctx, DefaultSessionTimeout), network, c.server)
 			if err != nil {

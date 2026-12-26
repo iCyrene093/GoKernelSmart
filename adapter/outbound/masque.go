@@ -107,6 +107,8 @@ func (option MasqueOption) Prefixes() ([]netip.Prefix, error) {
 	return localPrefixes, nil
 }
 
+const masqueH2DialTimeout = 10 * time.Second
+
 func NewMasque(option MasqueOption) (*Masque, error) {
 	if option.HandshakeTimeout < 0 {
 		return nil, errors.New("masque handshake timeout must be non-negative")
@@ -189,6 +191,10 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 		protocols.SetUnencryptedHTTP2(true)
 		outbound.h2Transport = &http.Transport{
 			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				// The transport detaches the dial from the request, so it must end on
+				// its own or a silent server leaves a connection behind each time.
+				ctx, cancel := context.WithTimeout(ctx, masqueH2DialTimeout)
+				defer cancel()
 				c, err := outbound.dialer.DialContext(ctx, "tcp", outbound.addr)
 				if err != nil {
 					return nil, err
