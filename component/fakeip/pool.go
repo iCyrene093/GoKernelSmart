@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/metacubex/mihomo/component/profile/cachefile"
+	"github.com/metacubex/mihomo/log"
 
 	"go4.org/netipx"
 )
@@ -115,7 +116,19 @@ func (p *Pool) get(host string) netip.Addr {
 	}
 
 	p.store.PutByIP(p.offset, host)
+	p.saveOffset()
 	return p.offset
+}
+
+// saveOffset keeps the allocation state together with the entries. Without it a pool
+// created by a reload, or after a crash, can only drop all of them.
+func (p *Pool) saveOffset() {
+	if s, ok := p.store.(*cachefileStore); ok {
+		s.PutByHost(offsetKey, p.offset)
+		if p.cycle {
+			s.PutByHost(cycleKey, p.offset)
+		}
+	}
 }
 
 func (p *Pool) FlushFakeIP() error {
@@ -131,10 +144,13 @@ func (p *Pool) FlushFakeIP() error {
 }
 
 func (p *Pool) StoreState() {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
 	if s, ok := p.store.(*cachefileStore); ok {
-		s.PutByHost(offsetKey, p.offset)
-		if p.cycle {
-			s.PutByHost(cycleKey, p.offset)
+		p.saveOffset()
+		if err := s.cache.Flush(); err != nil {
+			log.Warnln("[FakeIP] save state failed: %s", err)
 		}
 	}
 }
