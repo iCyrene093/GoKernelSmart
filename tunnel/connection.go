@@ -21,11 +21,46 @@ type packetSender struct {
 	ch     chan C.PacketAdapter
 
 	firstReplyBy time.Time // only accessed by Process
+	unanswered   unansweredPackets
 
 	// destination NAT mapping
 	originToTarget map[string]netip.Addr
 	targetToOrigin map[netip.Addr]netip.Addr
 	mappingMutex   sync.RWMutex
+}
+
+const (
+	// unansweredTimeout is how long an active session may send without any reply
+	// before it gets a new outbound connection. Its path can die for good (the network
+	// changed, a NAT or the proxy server forgot it) and applications like games and
+	// calls go on sending from the same port, which would keep it alive forever.
+	unansweredTimeout = 30 * time.Second
+	// unansweredTimeoutOneWay is for sessions that never got a reply.
+	unansweredTimeoutOneWay = 2 * time.Minute
+	// unansweredMaxPause ends the count. Keepalives, that nobody answers, are sent every
+	// 15 seconds or less often, and the peer may rely on the port they come from.
+	unansweredMaxPause = 10 * time.Second
+)
+
+// unansweredPackets tells how long packets are sent without a reply.
+type unansweredPackets struct {
+	received int64
+	since    time.Time
+	last     time.Time
+}
+
+// sent returns true when the session should get a new outbound connection. received is
+// the number of bytes that the session got so far.
+func (u *unansweredPackets) sent(now time.Time, received int64) bool {
+	if u.received != received || now.Sub(u.last) > unansweredMaxPause {
+		u.received, u.since = received, now
+	}
+	u.last = now
+	timeout := unansweredTimeout
+	if received == 0 {
+		timeout = unansweredTimeoutOneWay
+	}
+	return now.Sub(u.since) >= timeout
 }
 
 // newPacketSender return a chan based C.PacketSender
@@ -170,9 +205,14 @@ func (s *packetSender) handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, ad
 	// mapping alive indefinitely. Resume normal idle expiry after a reply.
 	now := time.Now()
 	idle := now.Add(udpTimeout)
-	if addr.Port == 53 || addr.Port == 443 {
-		if tracker, ok := pc.(statistic.Tracker); ok {
-			info := tracker.Info()
+	if tracker, ok := pc.(statistic.Tracker); ok {
+		info := tracker.Info()
+		if s.unanswered.sent(now, info.DownloadTotal.Load()) {
+			log.Debugln("[UDP] no reply from %s, reconnecting", addr)
+			_ = pc.SetReadDeadline(now) // ends the session, the next packet starts a new one
+			return nil
+		}
+		if addr.Port == 53 || addr.Port == 443 {
 			if info.Metadata.WildcardTarget != "" && int(info.Metadata.DstPort) == addr.Port && info.DownloadTotal.Load() == 0 {
 				if s.firstReplyBy.IsZero() {
 					s.firstReplyBy = now.Add(2 * C.DefaultUDPTimeout)
