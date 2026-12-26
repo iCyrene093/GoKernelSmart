@@ -10,6 +10,8 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/geodata/router"
@@ -125,6 +127,52 @@ var (
 	geoLoadSem               = make(chan struct{}, geodataLoadConcurrency)
 )
 
+// loadFailures remembers for a while what couldn't be loaded. The rules ask for a
+// missing entry again for every connection, and each time the whole file would be
+// scanned, by a few connections at once while all others wait for them.
+type loadFailures struct {
+	mux    sync.Mutex
+	failed map[string]loadFailure
+}
+
+type loadFailure struct {
+	err   error
+	until time.Time
+}
+
+const loadFailureTTL = 30 * time.Second
+
+func (f *loadFailures) get(name string) error {
+	f.mux.Lock()
+	defer f.mux.Unlock()
+	failure, ok := f.failed[name]
+	if !ok {
+		return nil
+	}
+	if time.Now().After(failure.until) {
+		delete(f.failed, name)
+		return nil
+	}
+	return failure.err
+}
+
+func (f *loadFailures) set(name string, err error) {
+	f.mux.Lock()
+	defer f.mux.Unlock()
+	if f.failed == nil {
+		f.failed = map[string]loadFailure{}
+	}
+	f.failed[name] = loadFailure{err: err, until: time.Now().Add(loadFailureTTL)}
+}
+
+func (f *loadFailures) reset() {
+	f.mux.Lock()
+	defer f.mux.Unlock()
+	f.failed = nil
+}
+
+var geoSiteFailures, geoIPFailures loadFailures
+
 func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 	if countryCode == "" {
 		return nil, fmt.Errorf("country code could not be empty")
@@ -152,6 +200,9 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 	matcherName := listName
 	if !attrs.IsEmpty() {
 		matcherName += "@" + attrs.String()
+	}
+	if err := geoSiteFailures.get(matcherName); err != nil {
+		return nil, err
 	}
 	matcher, err, shared := loadGeoSiteMatcherSF.Do(matcherName, func() (router.DomainMatcher, error) {
 		log.Infoln("Load GeoSite rule: %s", matcherName)
@@ -213,6 +264,7 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 	if err != nil {
 		if !shared {
 			loadGeoSiteMatcherSF.Forget(matcherName) // don't store the error result
+			geoSiteFailures.set(matcherName, err)
 		}
 		return nil, err
 	}
@@ -237,6 +289,9 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	}
 	country = strings.ToLower(country)
 
+	if err := geoIPFailures.get(country); err != nil {
+		return nil, err
+	}
 	matcher, err, shared := loadGeoIPMatcherSF.Do(country, func() (router.IPMatcher, error) {
 		log.Infoln("Load GeoIP rule: %s", country)
 		geoLoadSem <- struct{}{}
@@ -261,6 +316,7 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	if err != nil {
 		if !shared {
 			loadGeoIPMatcherSF.Forget(country) // don't store the error result
+			geoIPFailures.set(country, err)
 			log.Warnln("Load GeoIP rule: %s", country)
 		}
 		return nil, err
@@ -274,8 +330,10 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 func ClearGeoSiteCache() {
 	loadGeoSiteMatcherListSF.Reset()
 	loadGeoSiteMatcherSF.Reset()
+	geoSiteFailures.reset()
 }
 
 func ClearGeoIPCache() {
 	loadGeoIPMatcherSF.Reset()
+	geoIPFailures.reset()
 }

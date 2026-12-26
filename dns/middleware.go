@@ -38,7 +38,7 @@ func withHosts(mapping *lru.LruCache[netip.Addr, string]) middleware {
 			}
 			record, ok := resolver.DefaultHosts.Search(host, q.Qtype != D.TypeA && q.Qtype != D.TypeAAAA)
 			if !ok {
-				if record != nil && record.IsDomain {
+				if record != nil && record.IsDomain && !strings.EqualFold(record.Domain, host) {
 					// replace request domain
 					newR := r.Copy()
 					newR.Question[0].Name = record.Domain + "."

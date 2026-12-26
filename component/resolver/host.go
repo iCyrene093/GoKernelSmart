@@ -32,17 +32,10 @@ func NewHosts(hosts *trie.DomainTrie[HostValue]) Hosts {
 func (h *Hosts) Search(domain string, isDomain bool) (*HostValue, bool) {
 	if value := h.DomainTrie.Search(domain); value != nil {
 		hostValue := value.Data()
-		for {
-			if isDomain && hostValue.IsDomain {
-				return &hostValue, true
-			} else {
-				if node := h.DomainTrie.Search(hostValue.Domain); node != nil {
-					hostValue = node.Data()
-				} else {
-					break
-				}
-			}
+		if isDomain && hostValue.IsDomain {
+			return &hostValue, true
 		}
+		hostValue = h.follow(hostValue)
 		if isDomain == hostValue.IsDomain {
 			return &hostValue, true
 		}
@@ -57,6 +50,27 @@ func (h *Hosts) Search(domain string, isDomain bool) (*HostValue, bool) {
 		}
 	}
 	return nil, false
+}
+
+// maxHostsHops bounds how many domain mappings are followed. A mapping can lead
+// back to itself, "*.example.com: cdn.example.com" is enough for that, and must
+// not keep the lookup busy forever.
+const maxHostsHops = 32
+
+// follow the domain mappings until one has no further entry or loops.
+func (h *Hosts) follow(hostValue HostValue) HostValue {
+	for i := 0; i < maxHostsHops && hostValue.IsDomain; i++ {
+		node := h.DomainTrie.Search(hostValue.Domain)
+		if node == nil {
+			break
+		}
+		next := node.Data()
+		if next.IsDomain && next.Domain == hostValue.Domain {
+			break // maps to itself, resolve it like any other name
+		}
+		hostValue = next
+	}
+	return hostValue
 }
 
 type HostValue struct {

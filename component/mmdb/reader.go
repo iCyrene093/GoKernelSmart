@@ -35,6 +35,9 @@ type IPInfo struct {
 }
 
 func (r IPReader) LookupCode(ipAddress net.IP) []string {
+	if r.Reader == nil { // the database couldn't be loaded
+		return []string{}
+	}
 	switch r.databaseType {
 	case typeMaxmind:
 		var country geoip2Country

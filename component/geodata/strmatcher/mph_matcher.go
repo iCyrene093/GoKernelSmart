@@ -66,6 +66,13 @@ func NewMphMatcherGroup() *MphMatcherGroup {
 func (g *MphMatcherGroup) AddPattern(pattern string, t Type) (uint32, error) {
 	switch t {
 	case Substr:
+		if !g.ac.acceptable(pattern) {
+			g.otherMatchers = append(g.otherMatchers, matcherEntry{
+				m:  substrMatcher(pattern),
+				id: g.count,
+			})
+			break
+		}
 		if g.ac == nil {
 			g.ac = NewACAutomaton()
 		}

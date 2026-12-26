@@ -94,6 +94,7 @@ func downloadToPath(url string, path string) (err error) {
 
 func InitGeoSite() error {
 	geoSiteEnable.Store(true)
+	geoSiteFailures.reset() // a config is parsed, the file may be another one
 	initGeoSiteMutex.Lock()
 	defer initGeoSiteMutex.Unlock()
 	if _, err := os.Stat(C.Path.GeoSite()); os.IsNotExist(err) {
@@ -121,6 +122,7 @@ func InitGeoSite() error {
 
 func InitGeoIP() error {
 	geoIpEnable.Store(true)
+	geoIPFailures.reset()
 	initGeoIPMutex.Lock()
 	defer initGeoIPMutex.Unlock()
 	if GeodataMode() {

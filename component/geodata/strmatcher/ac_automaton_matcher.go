@@ -121,6 +121,16 @@ var char2Index = [...]int{
 	'9':  52,
 }
 
+// acceptable tells whether every character of pattern has an index.
+func (*ACAutomaton) acceptable(pattern string) bool {
+	for i := 0; i < len(pattern); i++ {
+		if int(pattern[i]) >= len(char2Index) {
+			return false
+		}
+	}
+	return true
+}
+
 func NewACAutomaton() *ACAutomaton {
 	ac := new(ACAutomaton)
 	ac.trie = append(ac.trie, newNode())
@@ -225,6 +235,11 @@ func (ac *ACAutomaton) Match(s string) bool {
 	// 2. the match string is through a fail edge. NOT FULL MATCH
 	// 2.1 Through a fail edge, but there exists a valid node. SUBSTR
 	for i := len(s) - 1; i >= 0; i-- {
+		if int(s[i]) >= len(char2Index) { // no pattern holds it
+			node = 0
+			fullMatch = false
+			continue
+		}
 		idx := char2Index[s[i]]
 		fullMatch = fullMatch && ac.trie[node][idx].edgeType
 		node = ac.trie[node][idx].nextNode

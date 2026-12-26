@@ -3,6 +3,7 @@ package mmdb
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mihomoOnce "github.com/metacubex/mihomo/common/once"
@@ -27,7 +28,13 @@ var (
 	ipMu      sync.RWMutex // held by lookups, a closed reader is unmapped memory
 	asnMu     sync.RWMutex
 	asnRetry  time.Time
+
+	// when to look for a database again that couldn't be opened, in unix
+	// nanoseconds, or 0
+	ipRetry atomic.Int64
 )
+
+const ipRetryInterval = 30 * time.Second
 
 func LoadFromBytes(buffer []byte) {
 	ipOnce.Do(func() {
@@ -64,8 +71,13 @@ func IPInstance() IPReader {
 		log.Infoln("Load MMDB file: %s", mmdbPath)
 		mmdb, err := maxminddb.Open(mmdbPath)
 		if err != nil {
-			log.Fatalln("Can't load MMDB: %s", err.Error())
+			// The rules ask for it for every connection. Without the database they
+			// don't match, which is no reason to end the process and all connections.
+			log.Errorln("Can't load MMDB: %s", err.Error())
+			ipRetry.Store(time.Now().Add(ipRetryInterval).UnixNano())
+			return
 		}
+		ipRetry.Store(0)
 		ipReader = newIPReader(mmdb)
 	})
 
@@ -75,6 +87,13 @@ func IPInstance() IPReader {
 // LookupCode excludes ReplaceIP from reader selection through the lookup, an
 // update must not unmap the reader in between.
 func LookupCode(ip net.IP) []string {
+	if retry := ipRetry.Load(); retry != 0 && time.Now().UnixNano() >= retry {
+		ipMu.Lock()
+		if ipRetry.CompareAndSwap(retry, 0) {
+			ReloadIP() // the file may be there now
+		}
+		ipMu.Unlock()
+	}
 	ipMu.RLock()
 	defer ipMu.RUnlock()
 	return IPInstance().LookupCode(ip)
@@ -100,6 +119,7 @@ func ReplaceIP(data []byte, write func() error) error {
 		}
 	}
 	ipOnce.Do(func() { ipReader = newIPReader(reader) })
+	ipRetry.Store(0)
 	return writeErr
 }
 

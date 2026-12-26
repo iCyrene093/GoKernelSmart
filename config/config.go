@@ -1189,7 +1189,9 @@ func parseHosts(cfg *RawConfig) (*trie.DomainTrie[resolver.HostValue], error) {
 			}
 			if value.IsDomain {
 				node := tree.Search(value.Domain)
-				for node != nil && node.Data().IsDomain {
+				// A wildcard entry can cover the name it maps to, which never ends.
+				// The lookup stops there by itself, so only don't hang here.
+				for hops := 0; hops < len(cfg.Hosts) && node != nil && node.Data().IsDomain; hops++ {
 					if node.Data().Domain == domain {
 						return nil, fmt.Errorf("%s, there is a cycle in domain name mapping", domain)
 					}
