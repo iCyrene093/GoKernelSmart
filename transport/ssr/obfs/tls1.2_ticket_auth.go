@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"net"
 	"strings"
+	"sync"
 
 	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/ntp"
@@ -33,6 +34,9 @@ func newTLS12Ticket(b *Base) Obfs {
 
 type tls12TicketConn struct {
 	net.Conn
+	// The handshake is finished by reading. A concurrent write must neither add to
+	// sendBuf after it has been flushed nor overtake what it holds.
+	writeMux sync.Mutex
 	*tls12Ticket
 	handshakeStatus int
 	decoded         bytes.Buffer
@@ -87,6 +91,8 @@ func (c *tls12TicketConn) Read(b []byte) (int, error) {
 }
 
 func (c *tls12TicketConn) Write(b []byte) (int, error) {
+	c.writeMux.Lock()
+	defer c.writeMux.Unlock()
 	length := len(b)
 	if c.handshakeStatus == 8 {
 		buf := pool.GetBuffer()

@@ -22,7 +22,8 @@ type Stream struct {
 
 	dieOnce sync.Once
 	dieHook func()
-	dieErr  error
+	dieErr  error // written before dead is closed, read after it
+	dead    chan struct{}
 
 	reportOnce sync.Once
 }
@@ -34,14 +35,27 @@ func newStream(id uint32, sess *Session) *Stream {
 	s.sess = sess
 	s.pipeR, s.pipeW = pipe.Pipe()
 	s.writeDeadline = pipe.MakePipeDeadline()
+	s.dead = make(chan struct{})
 	return s
+}
+
+// deathCause returns why the stream was closed, nil while it is open.
+func (s *Stream) deathCause() error {
+	select {
+	case <-s.dead:
+		return s.dieErr
+	default:
+		return nil
+	}
 }
 
 // Read implements net.Conn
 func (s *Stream) Read(b []byte) (n int, err error) {
 	n, err = s.pipeR.Read(b)
-	if n == 0 && s.dieErr != nil {
-		err = s.dieErr
+	if n == 0 {
+		if dieErr := s.deathCause(); dieErr != nil {
+			err = dieErr
+		}
 	}
 	return
 }
@@ -53,8 +67,8 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 		return 0, os.ErrDeadlineExceeded
 	default:
 	}
-	if s.dieErr != nil {
-		return 0, s.dieErr
+	if dieErr := s.deathCause(); dieErr != nil {
+		return 0, dieErr
 	}
 	n, err = s.sess.writeDataFrame(s.id, b)
 	return
@@ -70,6 +84,7 @@ func (s *Stream) closeLocally() {
 	var once bool
 	s.dieOnce.Do(func() {
 		s.dieErr = net.ErrClosed
+		close(s.dead)
 		s.pipeR.Close()
 		once = true
 	})
@@ -85,6 +100,7 @@ func (s *Stream) closeWithError(err error) error {
 	var once bool
 	s.dieOnce.Do(func() {
 		s.dieErr = err
+		close(s.dead)
 		s.pipeR.Close()
 		once = true
 	})

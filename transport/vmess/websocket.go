@@ -104,8 +104,13 @@ func (wsc *websocketConn) Read(b []byte) (n int, err error) {
 
 // Write implements io.Writer.
 func (wsc *websocketConn) Write(b []byte) (n int, err error) {
-	err = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpBinary, b)
-	if err != nil {
+	// The frame must reach the connection in a single write. Reading answers a ping
+	// on the same connection, and its pong would otherwise end up between the header
+	// and the payload, which breaks the stream for the peer.
+	buffer := buf.NewSize(wsc.FrontHeadroom() + len(b))
+	buffer.Resize(wsc.FrontHeadroom(), 0)
+	_, _ = buffer.Write(b)
+	if err = wsc.WriteBuffer(buffer); err != nil {
 		return
 	}
 	n = len(b)

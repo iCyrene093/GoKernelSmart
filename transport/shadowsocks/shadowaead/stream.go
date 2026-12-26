@@ -73,14 +73,16 @@ func (w *Writer) ReadFrom(r io.Reader) (n int64, err error) {
 	for {
 		nr, er := r.Read(buf[off : off+payloadSizeMask])
 		n += int64(nr)
-		buf[0], buf[1] = byte(nr>>8), byte(nr)
-		w.Seal(buf[:0], nonce, buf[:2], nil)
-		increment(nonce)
-		w.Seal(buf[:off], nonce, buf[off:off+nr], nil)
-		increment(nonce)
-		if _, ew := w.Writer.Write(buf[:off+nr+tag]); ew != nil {
-			err = ew
-			return
+		if nr > 0 { // an empty chunk ends the stream for the peer
+			buf[0], buf[1] = byte(nr>>8), byte(nr)
+			w.Seal(buf[:0], nonce, buf[:2], nil)
+			increment(nonce)
+			w.Seal(buf[:off], nonce, buf[off:off+nr], nil)
+			increment(nonce)
+			if _, ew := w.Writer.Write(buf[:off+nr+tag]); ew != nil {
+				err = ew
+				return
+			}
 		}
 		if er != nil {
 			if er != io.EOF { // ignore EOF as per io.ReaderFrom contract

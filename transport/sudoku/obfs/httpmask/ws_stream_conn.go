@@ -66,7 +66,17 @@ func (c *wsStreamConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *wsStreamConn) Write(b []byte) (int, error) {
-	if err := wsutil.WriteMessage(c.Conn, c.state, ws.OpBinary, b); err != nil {
+	// One write per frame: reading answers a ping on the same connection, and its
+	// pong must not end up between the header and the payload.
+	frame := ws.NewBinaryFrame(b)
+	if c.state.ClientSide() {
+		frame = ws.MaskFrame(frame) // masks a copy
+	}
+	data, err := ws.CompileFrame(frame)
+	if err != nil {
+		return 0, err
+	}
+	if _, err = c.Conn.Write(data); err != nil {
 		return 0, err
 	}
 	return len(b), nil

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"net"
+	"sync"
 
 	"github.com/metacubex/mihomo/common/pool"
 
@@ -25,6 +26,7 @@ func newRandomHead(b *Base) Obfs {
 
 type randomHeadConn struct {
 	net.Conn
+	writeMux sync.Mutex // the first read flushes buf, see tls12TicketConn
 	*randomHead
 	hasSentHeader bool
 	rawTransSent  bool
@@ -49,6 +51,8 @@ func (c *randomHeadConn) Read(b []byte) (int, error) {
 }
 
 func (c *randomHeadConn) Write(b []byte) (int, error) {
+	c.writeMux.Lock()
+	defer c.writeMux.Unlock()
 	if c.rawTransSent {
 		return c.Conn.Write(b)
 	}
