@@ -43,6 +43,8 @@ func New(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener
 		return nil, err
 	}
 
+	l = inbound.NewRetryListener(l)
+
 	rl := &Listener{
 		listener: l,
 		addr:     addr,

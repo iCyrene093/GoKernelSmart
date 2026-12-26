@@ -74,13 +74,17 @@ func (l ListenConfig) Listen(ctx context.Context, network, address string) (net.
 	if err != nil {
 		return nil, err
 	}
-	return &retryListener{Listener: listener}, nil
+	return NewRetryListener(listener), nil
 }
 
 // retryListener waits out temporary errors, such as running out of file
 // descriptors. Many of the users of a listener stop for good on any error.
 type retryListener struct {
 	net.Listener
+}
+
+func NewRetryListener(listener net.Listener) net.Listener {
+	return &retryListener{Listener: listener}
 }
 
 func (l *retryListener) Accept() (net.Conn, error) {
