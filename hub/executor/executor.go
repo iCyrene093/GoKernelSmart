@@ -103,6 +103,8 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	log.SetLevel(cfg.General.LogLevel)
 
+	closeSmart() // may take a while to save its data, the old groups still work meanwhile
+
 	tunnel.OnSuspend()
 
 	ca.ResetCertificate()
@@ -112,7 +114,6 @@ func ApplyConfig(cfg *config.Config, force bool) {
 		}
 	}
 
-	closeSmart()
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
 	updateProxies(cfg.Proxies, cfg.Providers)
