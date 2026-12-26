@@ -150,6 +150,7 @@ func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Meta
 	pc, err = proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(lb)
+		pc = lb.watchUDPSilence(pc, proxy, lb.testUrl, lb.expectedStatus, lb.healthCheck)
 	} else {
 		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
 	}

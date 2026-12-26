@@ -88,6 +88,7 @@ func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(u)
+		pc = u.watchUDPSilence(pc, proxy, u.testUrl, u.expectedStatus, u.healthCheck)
 	} else {
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
 	}

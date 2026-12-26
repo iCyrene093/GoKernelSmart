@@ -35,6 +35,7 @@ type GroupBase struct {
 	testTimeout       int
 	maxFailedTimes    int
 	emptyFallback     C.Proxy
+	udpSilenceTests   udpSilenceTests
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex

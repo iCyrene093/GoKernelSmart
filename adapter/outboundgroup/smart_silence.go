@@ -68,19 +68,32 @@ func (s *Smart) checkSilentNode(proxy C.Proxy, since time.Time) bool {
 		return node.dead && !proxy.AliveForTestUrl(s.testUrl)
 	}
 	// An earlier check may only have failed because of the test URL.
-	if !proxy.AliveForTestUrl(s.testUrl) || !s.containsMember(proxy) {
+	if !s.containsMember(proxy) {
+		return false
+	}
+	if !proxy.AliveForTestUrl(s.testUrl) {
+		// It is only in use because all of them failed, like without a network at boot.
+		s.checkSilentGroup()
 		return false
 	}
 	node.dead = !s.testNode(proxy)
 	node.checkedAt = time.Now()
 	if node.dead {
 		log.Warnln("[Smart] Group: [%s] - Node: [%s] accepts connections but does not answer, avoided until it passes the health check", s.Name(), proxy.Name())
+		// The others may be down too, and UDP would take a while for each of them.
+		s.checkSilentGroup()
 		if !node.rechecking && s.ctx != nil {
 			node.rechecking = true
 			go s.recheckSilentNode(proxy, node)
 		}
 	}
 	return node.dead
+}
+
+func (s *Smart) checkSilentGroup() {
+	if s.udpSilenceTests.allow("", time.Now()) {
+		go s.healthCheck()
+	}
 }
 
 func (s *Smart) testNode(proxy C.Proxy) bool {
@@ -329,7 +342,7 @@ func (c *silencePacketConn) watchWrite() {
 }
 
 func (c *silencePacketConn) unanswered() {
-	if c.answered.Load() != 0 || c.sent.Load() < 2 {
+	if c.answered.Load() != 0 || c.sent.Load() == 0 {
 		return
 	}
 	if c.s.checkSilentNode(c.proxy, time.Unix(0, c.start.Load())) {
