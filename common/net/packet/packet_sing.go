@@ -22,16 +22,34 @@ type enhanceSingPacketConn struct {
 	packetReadWaiter N.PacketReadWaiter
 }
 
+// CatchMalformed is to be deferred around a read from a SingPacketConn. Some decoders of
+// the libraries behind it panic on a malformed frame, which must end this connection
+// only, not the whole process.
+func CatchMalformed(err *error) {
+	if r := recover(); r != nil {
+		*err = fmt.Errorf("malformed packet: %v", r)
+	}
+}
+
+func (c *enhanceSingPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+	defer CatchMalformed(&err)
+	return c.SingPacketConn.ReadFrom(p)
+}
+
+func (c *enhanceSingPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
+	defer CatchMalformed(&err)
+	return c.SingPacketConn.ReadPacket(buffer)
+}
+
 func (c *enhanceSingPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
 	var buff *buf.Buffer
 	var dest M.Socksaddr
-	// Some decoders of the libraries behind this panic on a malformed frame. That
-	// must end this connection only, not the whole process.
 	defer func() {
-		if r := recover(); r != nil {
-			data, put, addr, err = nil, nil, nil, fmt.Errorf("malformed packet: %v", r)
+		if err != nil {
+			data, put = nil, nil
 		}
 	}()
+	defer CatchMalformed(&err)
 	rwOptions := N.ReadWaitOptions{}
 	if c.packetReadWaiter != nil {
 		c.packetReadWaiter.InitializeReadWaiter(rwOptions)

@@ -521,7 +521,7 @@ func ReadAddress(reader BufferedReader) (c Address, err error) {
 		if err != nil {
 			return
 		}
-		c.ADDR = make([]byte, addrLen+1)
+		c.ADDR = make([]byte, int(addrLen)+1) // addrLen+1 overflows
 		c.ADDR[0] = addrLen
 		_, err = io.ReadFull(reader, c.ADDR[1:])
 		if err != nil {

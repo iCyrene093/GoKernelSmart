@@ -18,6 +18,9 @@ var MaxFragSize = 1200 - PacketOverHead - 3
 
 func fragWriteNative(quicConn *quic.Conn, packet Packet, buf *bytes.Buffer, fragSize int) (err error) {
 	fullPayload := packet.DATA
+	if fragSize <= 0 || len(fullPayload) > fragSize*255 { // the limit of the peer leaves no room for the data
+		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(fragSize)}
+	}
 	off := 0
 	fragID := uint8(0)
 	fragCount := uint8((len(fullPayload) + fragSize - 1) / fragSize) // round up

@@ -104,7 +104,10 @@ func (c *NetPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 
 func (c *NetPacketConn) pipeReadFrom(size int) {
 	buffer := make([]byte, size)
-	n, addr, err := c.PacketConn.ReadFrom(buffer)
+	n, addr, err := func() (n int, addr net.Addr, err error) {
+		defer packet.CatchMalformed(&err)
+		return c.PacketConn.ReadFrom(buffer)
+	}()
 	c.resultCh <- &readResult{data: buffer[:n], addr: addr, err: err}
 }
 

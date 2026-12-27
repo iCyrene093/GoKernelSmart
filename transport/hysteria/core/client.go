@@ -462,6 +462,9 @@ func (c *quicPktConn) WriteTo(p []byte, addr string) error {
 			// need to frag
 			msg.MsgID = uint16(randv2.IntN(0xFFFF)) + 1 // msgID must be > 0 when fragCount > 1
 			fragMsgs := fragUDPMessage(msg, int(errSize.MaxDatagramPayloadSize))
+			if len(fragMsgs) == 0 {
+				return err
+			}
 			for _, fragMsg := range fragMsgs {
 				err = c.Session.SendDatagram(fragMsg.Pack())
 				if err != nil {

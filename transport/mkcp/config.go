@@ -29,6 +29,9 @@ func (c Config) tti() uint32 {
 	if c.TTI == 0 {
 		return 50
 	}
+	if c.TTI > 1000 { // it divides 1000
+		return 1000
+	}
 	return c.TTI
 }
 

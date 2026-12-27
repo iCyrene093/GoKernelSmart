@@ -131,6 +131,10 @@ func newRoundTripper(dial DialFunc, h2PoolSize int) http.RoundTripper {
 	return rt
 }
 
+// maxH2PoolSize keeps a wrong size, which may come from a subscription, from using
+// up the memory.
+const maxH2PoolSize = 256
+
 func newH2RoundTripper(h2PoolSize int, dialTLSContext func(context.Context, string, string) (net.Conn, error)) http.RoundTripper {
 	newTransport := func() http.RoundTripper {
 		protocols := new(http.Protocols)
@@ -147,6 +151,9 @@ func newH2RoundTripper(h2PoolSize int, dialTLSContext func(context.Context, stri
 			// without pings, sessions keep using a connection whose path has died
 			HTTP2: &http.HTTP2Config{SendPingTimeout: h2Ping},
 		}
+	}
+	if h2PoolSize > maxH2PoolSize {
+		h2PoolSize = maxH2PoolSize
 	}
 	if h2PoolSize >= 2 {
 		pool := &roundTripperPool{roundTrippers: make([]http.RoundTripper, h2PoolSize)}

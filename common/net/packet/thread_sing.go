@@ -20,5 +20,6 @@ func (c *threadSafeSingPacketConn) WritePacket(buffer *buf.Buffer, destination M
 }
 
 func (c *threadSafeSingPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
+	defer CatchMalformed(&err)
 	return c.singPacketConn.ReadPacket(buffer)
 }

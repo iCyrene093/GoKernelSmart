@@ -6,6 +6,9 @@ func fragUDPMessage(m udpMessage, maxSize int) []udpMessage {
 	}
 	fullPayload := m.Data
 	maxPayloadSize := maxSize - m.HeaderSize()
+	if maxPayloadSize <= 0 || len(fullPayload) > maxPayloadSize*255 {
+		return nil // the limit of the peer leaves no room for the data
+	}
 	off := 0
 	fragID := uint8(0)
 	fragCount := uint8((len(fullPayload) + maxPayloadSize - 1) / maxPayloadSize) // round up

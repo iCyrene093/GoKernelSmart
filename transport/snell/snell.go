@@ -229,7 +229,7 @@ func writePacket(w io.Writer, socks5Addr, payload []byte) (int, error) {
 		if len(socks5Addr) < 1+1+int(hostLen)+2 {
 			return 0, errors.New("snell UDP address invalid")
 		}
-		buf.Write(socks5Addr[1 : 1+1+hostLen+2])
+		buf.Write(socks5Addr[1 : 1+1+int(hostLen)+2])
 	case socks5.AtypIPv4:
 		if len(socks5Addr) < 1+net.IPv4len+2 {
 			return 0, errors.New("snell UDP address invalid")

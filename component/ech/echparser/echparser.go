@@ -62,7 +62,7 @@ func ParseECHConfig(enc []byte) (skip bool, ec ECHConfig, err error) {
 	if len(ec.raw) < int(ec.Length)+4 {
 		return false, ECHConfig{}, &EchConfigErr{"length"}
 	}
-	ec.raw = ec.raw[:ec.Length+4]
+	ec.raw = ec.raw[:int(ec.Length)+4]
 	if ec.Version != extensionEncryptedClientHello {
 		s.Skip(int(ec.Length))
 		return true, ECHConfig{}, nil
@@ -133,7 +133,7 @@ func ParseECHConfigList(data []byte) ([]ECHConfig, error) {
 		if len(s) < 4 {
 			return nil, errors.New("tls: malformed ECHConfig")
 		}
-		configLen := uint16(s[2])<<8 | uint16(s[3])
+		configLen := int(s[2])<<8 | int(s[3])
 		skip, ec, err := ParseECHConfig(s)
 		if err != nil {
 			return nil, err

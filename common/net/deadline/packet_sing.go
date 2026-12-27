@@ -68,7 +68,10 @@ func (r *readResult) copyPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 
 func (c *singPacketConn) pipeReadPacket(pLen int) {
 	buffer := buf.NewSize(pLen)
-	destination, err := c.singPacketConn.ReadPacket(buffer)
+	destination, err := func() (destination M.Socksaddr, err error) {
+		defer packet.CatchMalformed(&err)
+		return c.singPacketConn.ReadPacket(buffer)
+	}()
 	c.netPacketConn.resultCh <- &readResult{data: buffer.Bytes(), put: buffer.Release, addr: destination, err: err}
 }
 
@@ -128,7 +131,10 @@ func (c *singPacketReadWaiter) WaitReadPacket() (buffer *buf.Buffer, destination
 }
 
 func (c *singPacketReadWaiter) pipeWaitReadPacket() {
-	buffer, destination, err := c.packetReadWaiter.WaitReadPacket()
+	buffer, destination, err := func() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
+		defer packet.CatchMalformed(&err)
+		return c.packetReadWaiter.WaitReadPacket()
+	}()
 	result := &readResult{waitBuffer: buffer, addr: destination, err: err}
 	if buffer != nil {
 		result.data = buffer.Bytes()

@@ -22,7 +22,11 @@ import (
 	"github.com/yosida95/uritemplate/v3"
 )
 
-const h2DatagramCapsuleType uint64 = 0
+const (
+	h2DatagramCapsuleType uint64 = 0
+	// maxH2CapsuleSize is more than any IP packet needs.
+	maxH2CapsuleSize = 1 << 17
+)
 
 const (
 	ipv4HeaderLen = 20
@@ -290,6 +294,9 @@ func (s *h2DatagramStream) ReceiveDatagram(_ context.Context) ([]byte, error) {
 		payloadLen, err := quicvarint.Read(reader)
 		if err != nil {
 			return nil, err
+		}
+		if payloadLen > maxH2CapsuleSize { // the length is up to the peer, allocating it may panic
+			return nil, fmt.Errorf("connect-ip: capsule of %d bytes is too large", payloadLen)
 		}
 		payload := make([]byte, payloadLen)
 		_, err = io.ReadFull(reader, payload)
