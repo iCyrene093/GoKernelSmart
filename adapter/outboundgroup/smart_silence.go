@@ -9,6 +9,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/callback"
+	"github.com/metacubex/mihomo/common/clock"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -73,7 +74,7 @@ func (s *Smart) checkSilentNode(proxy C.Proxy, since time.Time) bool {
 	}
 	if !proxy.AliveForTestUrl(s.testUrl) {
 		// It is only in use because all of them failed, like without a network at boot.
-		s.checkSilentGroup()
+		s.checkAllSilent()
 		return false
 	}
 	node.dead = !s.testNode(proxy)
@@ -81,7 +82,7 @@ func (s *Smart) checkSilentNode(proxy C.Proxy, since time.Time) bool {
 	if node.dead {
 		log.Warnln("[Smart] Group: [%s] - Node: [%s] accepts connections but does not answer, avoided until it passes the health check", s.Name(), proxy.Name())
 		// The others may be down too, and UDP would take a while for each of them.
-		s.checkSilentGroup()
+		s.checkAllSilent()
 		if !node.rechecking && s.ctx != nil {
 			node.rechecking = true
 			go s.recheckSilentNode(proxy, node)
@@ -90,9 +91,9 @@ func (s *Smart) checkSilentNode(proxy C.Proxy, since time.Time) bool {
 	return node.dead
 }
 
-func (s *Smart) checkSilentGroup() {
+func (s *Smart) checkAllSilent() {
 	if s.udpSilenceTests.allow("", time.Now()) {
-		go s.healthCheck()
+		go s.checkSilentGroup(s.testUrl, s.healthCheck)
 	}
 }
 
@@ -183,7 +184,7 @@ func (w *silenceWatch) sent() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.done {
-		w.start = time.Now()
+		w.start = clock.Now()
 		w.timer = time.AfterFunc(silenceGrace, w.expired)
 	}
 }
@@ -202,13 +203,13 @@ func (w *silenceWatch) finish() (since time.Time, waiting bool) {
 
 func (w *silenceWatch) read(err error) {
 	if err == nil {
-		w.node.answered.Store(time.Now().UnixNano())
+		w.node.answered.Store(clock.Now().UnixNano())
 	}
 	w.finish()
 }
 
 func (w *silenceWatch) closed() {
-	if since, waiting := w.finish(); waiting && time.Since(since) >= silenceMinEvidence {
+	if since, waiting := w.finish(); waiting && clock.Now().Sub(since) >= silenceMinEvidence {
 		go w.s.checkSilentNode(w.proxy, since)
 	}
 }
@@ -263,7 +264,7 @@ func (s *Smart) watchPacketSilence(pc C.PacketConn, proxy C.Proxy, metadata *C.M
 }
 
 func (c *silencePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	now := time.Now()
+	now := clock.Now()
 	c.arm()
 	c.writing.Store(now.UnixNano())
 	n, err := c.PacketConn.WriteTo(b, addr)
@@ -325,7 +326,7 @@ func (c *silencePacketConn) arm() {
 // packet-up. Their write hangs when the node drops the data, so that no further
 // packet gets counted.
 func (c *silencePacketConn) watchWrite() {
-	now := time.Now()
+	now := clock.Now()
 	if began := c.writing.Load(); began != 0 {
 		pending := time.Duration(now.UnixNano() - began)
 		if pending >= silenceUDPLimit || pending >= silenceUDPNodeDown &&
@@ -355,7 +356,7 @@ func (c *silencePacketConn) unanswered() {
 }
 
 func (c *silencePacketConn) onAnswer() {
-	c.answered.Store(time.Now().UnixNano())
+	c.answered.Store(clock.Now().UnixNano())
 	c.sent.Store(0)
 }
 

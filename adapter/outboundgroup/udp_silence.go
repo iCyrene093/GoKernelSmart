@@ -24,19 +24,27 @@ const (
 	// udpSilenceTestInterval limits the tests of one proxy, as the missing answer
 	// alone is no proof. The destination may be down or the traffic one-way.
 	udpSilenceTestInterval = 30 * time.Second
+	// udpSilenceTestMax is the limit while no proxy of the group passes, like when
+	// the test URL is unreachable. The interval grows up to it.
+	udpSilenceTestMax = 2 * time.Minute
 )
 
 // udpSilenceTests remembers when the proxies of a group were tested because of silence.
 type udpSilenceTests struct {
-	mu   sync.Mutex
-	last map[string]time.Time
+	mu       sync.Mutex
+	last     map[string]time.Time
+	interval time.Duration
 }
 
 func (t *udpSilenceTests) allow(name string, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	interval := t.interval
+	if interval < udpSilenceTestInterval {
+		interval = udpSilenceTestInterval
+	}
 	for name, last := range t.last {
-		if now.Sub(last) >= udpSilenceTestInterval {
+		if now.Sub(last) >= interval {
 			delete(t.last, name)
 		}
 	}
@@ -50,8 +58,37 @@ func (t *udpSilenceTests) allow(name string, now time.Time) bool {
 	return true
 }
 
+// tested tells whether any proxy of the group passed.
+func (t *udpSilenceTests) tested(passed bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch {
+	case passed:
+		t.interval = 0
+	case t.interval == 0:
+		t.interval = 2 * udpSilenceTestInterval
+	case t.interval < udpSilenceTestMax:
+		t.interval *= 2
+	}
+}
+
+func (gb *GroupBase) checkSilentGroup(testUrl string, healthCheck func()) {
+	healthCheck()
+	gb.udpSilenceTests.tested(gb.anyAlive(testUrl))
+}
+
+func (gb *GroupBase) anyAlive(testUrl string) bool {
+	for _, proxy := range gb.GetProxies(false) {
+		if proxy.AliveForTestUrl(testUrl) {
+			return true
+		}
+	}
+	return false
+}
+
 // watchUDPSilence tests proxy when pc gets no answers. If that fails it calls
-// healthCheck and closes pc, so the next packet goes through another proxy.
+// healthCheck and closes pc, so the next packet goes through another proxy. Without
+// one that works pc is left alone, the traffic may be one-way and get through.
 func (gb *GroupBase) watchUDPSilence(pc C.PacketConn, proxy C.Proxy, testUrl, expectedStatus string, healthCheck func()) C.PacketConn {
 	switch proxy.Type() {
 	case C.Direct, C.Compatible, C.Reject, C.RejectDrop, C.Pass, C.Dns:
@@ -61,21 +98,19 @@ func (gb *GroupBase) watchUDPSilence(pc C.PacketConn, proxy C.Proxy, testUrl, ex
 		return pc
 	}
 	return newSilentPacketConn(pc, func() (dead bool) {
-		if !gb.udpSilenceTests.allow(proxy.Name(), time.Now()) {
-			return !proxy.AliveForTestUrl(testUrl)
-		}
-		if proxy.AliveForTestUrl(testUrl) {
-			expected, _ := utils.NewUnsignedRanges[uint16](expectedStatus)
-			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(gb.testTimeout)*time.Millisecond)
-			defer cancel()
-			_, _ = proxy.URLTest(ctx, testUrl, expected)
+		if gb.udpSilenceTests.allow(proxy.Name(), time.Now()) {
 			if proxy.AliveForTestUrl(testUrl) {
-				return false
+				expected, _ := utils.NewUnsignedRanges[uint16](expectedStatus)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(gb.testTimeout)*time.Millisecond)
+				defer cancel()
+				_, _ = proxy.URLTest(ctx, testUrl, expected)
+			}
+			if !proxy.AliveForTestUrl(testUrl) {
+				log.Warnln("because %s in %s doesn't answer UDP and failed a test, activate health check", proxy.Name(), gb.Name())
+				gb.checkSilentGroup(testUrl, healthCheck)
 			}
 		}
-		log.Warnln("because %s in %s doesn't answer UDP and failed a test, activate health check", proxy.Name(), gb.Name())
-		healthCheck()
-		return !proxy.AliveForTestUrl(testUrl)
+		return !proxy.AliveForTestUrl(testUrl) && gb.anyAlive(testUrl)
 	})
 }
 

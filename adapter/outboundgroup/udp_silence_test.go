@@ -68,4 +68,17 @@ func TestSilentPacketConn(t *testing.T) {
 	require.True(t, tests.allow("b", now))
 	require.False(t, tests.allow("a", now.Add(udpSilenceTestInterval-1)))
 	require.True(t, tests.allow("a", now.Add(udpSilenceTestInterval)))
+
+	// nothing in the group passes, the test URL may be unreachable
+	allowedAfter := func(d time.Duration) bool {
+		tests.last = map[string]time.Time{"a": now}
+		return tests.allow("a", now.Add(d))
+	}
+	for _, interval := range []time.Duration{2 * udpSilenceTestInterval, udpSilenceTestMax, udpSilenceTestMax} {
+		tests.tested(false)
+		require.False(t, allowedAfter(interval-1))
+		require.True(t, allowedAfter(interval))
+	}
+	tests.tested(true)
+	require.True(t, allowedAfter(udpSilenceTestInterval))
 }
