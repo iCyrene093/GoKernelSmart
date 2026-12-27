@@ -8,7 +8,13 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 )
+
+// closeFlushTimeout bounds how long a closed connection waits for a peer that is slow to
+// take what was written before.
+const closeFlushTimeout = 30 * time.Second
 
 type messageHook func(*record) (drop bool, err error)
 
@@ -16,6 +22,7 @@ type writeTask struct {
 	rec      *record
 	raw      []byte
 	fallback *bufio.Reader
+	last     bool // close the connection, everything before it is written
 }
 
 type mirrorConn struct {
@@ -48,6 +55,8 @@ type mirrorConn struct {
 	explicitSuites    map[uint16]struct{}
 	c2sExplicitNonce  explicitNonceGenerator
 	s2cExplicitNonce  explicitNonceGenerator
+	c2sEOF            atomic.Bool // the client ended its direction
+	s2cEOF            atomic.Bool
 }
 
 func newMirrorConn(ctx context.Context, clientConn, serverConn net.Conn, cfg Config, onC2S, onS2C, onC2STx, onS2CTx messageHook) *mirrorConn {
@@ -90,6 +99,27 @@ func (m *mirrorConn) start() {
 func (m *mirrorConn) Close() error {
 	m.cancel()
 	return nil
+}
+
+// closeAfter closes the connection once the writer of ch has written what is queued.
+func (m *mirrorConn) closeAfter(ch chan<- writeTask) {
+	go func() {
+		timer := time.NewTimer(closeFlushTimeout)
+		defer timer.Stop()
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-timer.C:
+			m.cancel()
+			return
+		case ch <- writeTask{last: true}:
+		}
+		select {
+		case <-m.ctx.Done():
+		case <-timer.C:
+			m.cancel()
+		}
+	}()
 }
 
 func (m *mirrorConn) handshakeRandom() ([32]byte, [32]byte, error) {
@@ -179,6 +209,7 @@ func (m *mirrorConn) c2sWorker() {
 	for m.ctx.Err() == nil {
 		rec, raw, err := readRecord(clientReader)
 		if err != nil {
+			m.c2sEOF.Store(err == io.EOF)
 			m.fallbackQueuedCopy(m.c2sInsert, clientReader, nil, raw)
 			return
 		}
@@ -257,6 +288,7 @@ func (m *mirrorConn) s2cWorker() {
 	for m.ctx.Err() == nil {
 		rec, raw, err := readRecord(serverReader)
 		if err != nil {
+			m.s2cEOF.Store(err == io.EOF)
 			m.fallbackQueuedCopy(m.s2cInsert, serverReader, nil, raw)
 			return
 		}
@@ -417,6 +449,10 @@ func (m *mirrorConn) recordWriter(writer *bufio.Writer, ch <-chan writeTask, hoo
 		case <-m.ctx.Done():
 			return
 		case task := <-ch:
+			if task.last {
+				m.cancel()
+				return
+			}
 			rec := task.rec
 			if rec != nil {
 				m.fillExplicitNonce(rec, c2s)

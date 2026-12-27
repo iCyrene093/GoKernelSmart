@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/cipher"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/net/deadline"
@@ -30,6 +32,7 @@ type Conn struct {
 	decryptor       *decryptor
 	protocolVersion [2]byte
 	firstWrite      bool
+	queued          atomic.Bool // something was handed to the writer of the mirror
 	firstWriteDelay time.Duration
 	watermarkTx     cipher.Stream
 	watermarkRx     cipher.Stream
@@ -136,7 +139,7 @@ func (c *Conn) handleInboundRecord(rec *record) (bool, error) {
 	}
 	select {
 	case <-c.ctx.Done():
-		return true, c.ctx.Err()
+		return true, nil // the mirror still writes what was queued before Close
 	case c.readCh <- payload:
 		return true, nil
 	}
@@ -158,13 +161,31 @@ func (c *Conn) Read(b []byte) (int, error) {
 		case <-c.ctx.Done():
 			return 0, c.ctx.Err()
 		case <-c.mirror.ctx.Done():
-			return 0, c.mirror.ctx.Err()
+			select {
+			case data := <-c.readCh: // arrived before the end
+				c.readBuffer = bytes.NewBuffer(data)
+				continue
+			default:
+			}
+			return 0, c.endErr()
 		case <-c.readDeadline.Wait():
 			return 0, os.ErrDeadlineExceeded
 		case data := <-c.readCh:
 			c.readBuffer = bytes.NewBuffer(data)
 		}
 	}
+}
+
+// endErr is for a connection that the peer or the carrier ended.
+func (c *Conn) endErr() error {
+	ended := &c.mirror.s2cEOF
+	if c.isServer {
+		ended = &c.mirror.c2sEOF
+	}
+	if ended.Load() {
+		return io.EOF
+	}
+	return c.mirror.ctx.Err()
 }
 
 func (c *Conn) Write(b []byte) (int, error) {
@@ -238,6 +259,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 		if err != nil {
 			return written, err
 		}
+		c.queued.Store(true)
 		written = end
 	}
 	return payloadSize, nil
@@ -292,6 +314,14 @@ func (c *Conn) Close() error {
 	}
 	c.removeEnrollment()
 	c.cancel()
+	if c.queued.Load() {
+		insert := c.mirror.c2sInsert
+		if c.isServer {
+			insert = c.mirror.s2cInsert
+		}
+		c.mirror.closeAfter(insert)
+		return nil
+	}
 	return c.mirror.Close()
 }
 

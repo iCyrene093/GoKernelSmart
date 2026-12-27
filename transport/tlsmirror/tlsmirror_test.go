@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -99,6 +100,75 @@ func TestTLSMirrorRoundTrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			testTLSMirrorRoundTrip(t, tc.cfg, tc.firstWriteDelayAtLeast, tc.configureForwardTLS...)
 		})
+	}
+}
+
+// What was written before Close must arrive, although the peer reads slowly.
+func TestTLSMirrorCloseFlushes(t *testing.T) {
+	cfg := Config{PrimaryKey: testPrimaryKey}
+	forwardAddr := startTestForwardTLS(t)
+	serverLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = serverLn.Close() })
+	content := bytes.Repeat([]byte("0123456789abcdef"), 4<<20/16)
+
+	send := func(conn net.Conn) error {
+		if _, err := conn.Write(content); err != nil {
+			return err
+		}
+		return conn.Close()
+	}
+	receive := func(conn net.Conn) error {
+		time.Sleep(200 * time.Millisecond)
+		received, err := io.ReadAll(conn)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(content, received) {
+			return errors.New("got only " + strconv.Itoa(len(received)))
+		}
+		return nil
+	}
+	for _, fromServer := range []bool{true, false} {
+		serverDone := make(chan error, 1)
+		go func() {
+			serverDone <- func() error {
+				carrier, err := serverLn.Accept()
+				if err != nil {
+					return err
+				}
+				forward, err := net.Dial("tcp", forwardAddr)
+				if err != nil {
+					return err
+				}
+				conn, err := ServeConnReady(context.Background(), carrier, forward, cfg)
+				if err != nil {
+					return err
+				}
+				defer conn.Close()
+				if _, err = io.ReadFull(conn, make([]byte, 5)); err != nil {
+					return err
+				}
+				if fromServer {
+					return send(conn)
+				}
+				return receive(conn)
+			}()
+		}()
+
+		raw, err := net.Dial("tcp", serverLn.Addr().String())
+		require.NoError(t, err)
+		client, err := Dial(context.Background(), raw, ClientConfig{Config: cfg, ServerName: "localhost", SkipCertVerify: true})
+		require.NoError(t, err)
+		_, err = client.Write([]byte("hello"))
+		require.NoError(t, err)
+		if fromServer {
+			require.NoError(t, receive(client))
+		} else {
+			require.NoError(t, send(client))
+		}
+		require.NoError(t, <-serverDone)
+		_ = client.Close()
 	}
 }
 
