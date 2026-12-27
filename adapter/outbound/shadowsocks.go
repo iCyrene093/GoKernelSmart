@@ -281,7 +281,8 @@ func (ss *ShadowSocks) ListenPacketContext(ctx context.Context, metadata *C.Meta
 	if err != nil {
 		return nil, err
 	}
-	pc = ss.method.DialPacketConn(bufio.NewBindPacketConn(pc, addr))
+	socket := newDatagramSocket(pc)
+	pc = newDatagramPacketConn(ss.method.DialPacketConn(bufio.NewBindPacketConn(socket, addr)), socket)
 	return NewPacketConn(pc, ss), nil
 }
 

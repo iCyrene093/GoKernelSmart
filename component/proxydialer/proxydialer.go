@@ -67,5 +67,5 @@ func (p proxyDialer) listenPacket(ctx context.Context, currentMeta *C.Metadata) 
 	if p.statistic {
 		pc = statistic.NewUDPTracker(pc, statistic.DefaultManager, currentMeta, nil, 0, 0, false)
 	}
-	return pc, nil
+	return packetConn{pc}, nil
 }

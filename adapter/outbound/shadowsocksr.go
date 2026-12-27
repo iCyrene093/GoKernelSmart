@@ -94,9 +94,10 @@ func (ssr *ShadowSocksR) ListenPacketContext(ctx context.Context, metadata *C.Me
 		return nil, err
 	}
 
-	epc := ssr.cipher.PacketConn(N.NewEnhancePacketConn(pc))
+	socket := newDatagramSocket(pc)
+	epc := ssr.cipher.PacketConn(N.NewEnhancePacketConn(socket))
 	epc = ssr.protocol.PacketConn(epc)
-	return NewPacketConn(&ssrPacketConn{EnhancePacketConn: epc, rAddr: addr}, ssr), nil
+	return NewPacketConn(newDatagramPacketConn(&ssrPacketConn{EnhancePacketConn: epc, rAddr: addr}, socket), ssr), nil
 }
 
 // ProxyInfo implements C.ProxyAdapter
