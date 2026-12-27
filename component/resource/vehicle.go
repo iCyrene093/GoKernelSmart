@@ -44,7 +44,7 @@ func safeWrite(path string, buf []byte) error {
 		}
 	}
 
-	return os.WriteFile(path, buf, fileMode)
+	return utils.ReplaceFile(path, buf, fileMode)
 }
 
 type FileVehicle struct {

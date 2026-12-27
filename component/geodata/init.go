@@ -86,8 +86,13 @@ func downloadToPath(url string, path string) (err error) {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	_, err = io.Copy(f, resp.Body)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(path) // a part of it would be taken for the whole file
+	}
 
 	return err
 }

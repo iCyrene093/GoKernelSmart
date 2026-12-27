@@ -3,9 +3,9 @@ package updater
 import (
 	"context"
 	"io"
-	"os"
 	"time"
 
+	"github.com/metacubex/mihomo/common/utils"
 	mihomoHttp "github.com/metacubex/mihomo/component/http"
 
 	"github.com/metacubex/http"
@@ -26,5 +26,5 @@ func downloadForBytes(url string) ([]byte, error) {
 }
 
 func saveFile(bytes []byte, path string) error {
-	return os.WriteFile(path, bytes, 0o644)
+	return utils.ReplaceFile(path, bytes, 0o644)
 }
