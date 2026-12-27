@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -113,7 +114,11 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 		switch cfg.Protocol {
 		case "", "https":
 			cfg.Dialer = peerTimeoutDialer{Dialer: base.dialer, watch: watch}
-		default: // http has a connection for each tunnel, and quic moves to a new path itself
+		case "quic": // moves to a new path itself, but not to smaller packets
+			var received atomic.Uint64
+			cfg.Dialer = countingDialer{Dialer: base.dialer, received: &received}
+			watch.watchBytes(received.Load)
+		default: // http has a connection for each tunnel
 			cfg.Dialer = base.dialer
 		}
 		return naiveproxy.NewClient(cfg)
@@ -149,7 +154,7 @@ func (n *Naive) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	}
 
 	target := uot.RequestDestination(n.uotVersion)
-	conn, err := n.client.Dial(func(client *naiveproxy.Client) (net.Conn, error) {
+	conn, err := n.client.DialForPackets(func(client *naiveproxy.Client) (net.Conn, error) {
 		return client.DialContext(ctx, "tcp", target.String())
 	})
 	if err != nil {
@@ -173,3 +178,33 @@ func (n *Naive) ProxyInfo() C.ProxyInfo {
 }
 
 func (n *Naive) Close() error { return n.client.Close() }
+
+// countingDialer counts the bytes that all of its connections receive.
+type countingDialer struct {
+	C.Dialer
+	received *atomic.Uint64
+}
+
+func (d countingDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &countingConn{Conn: conn, received: d.received}, nil
+}
+
+// countingConn has no ReaderReplaceable: reads past it would not be counted.
+type countingConn struct {
+	net.Conn
+	received *atomic.Uint64
+}
+
+func (c *countingConn) Upstream() any { return c.Conn }
+
+func (c *countingConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.received.Add(uint64(n))
+	}
+	return n, err
+}

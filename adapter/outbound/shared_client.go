@@ -134,7 +134,16 @@ func (s *sharedClient[T]) Close() error {
 
 // Dial opens a stream with dial. The client is in use until the stream is closed.
 func (s *sharedClient[T]) Dial(dial func(client T) (net.Conn, error)) (net.Conn, error) {
-	lease, err := s.acquire(false)
+	return s.dial(false, dial)
+}
+
+// DialForPackets is Dial for a stream that carries packets.
+func (s *sharedClient[T]) DialForPackets(dial func(client T) (net.Conn, error)) (net.Conn, error) {
+	return s.dial(true, dial)
+}
+
+func (s *sharedClient[T]) dial(packets bool, dial func(client T) (net.Conn, error)) (net.Conn, error) {
+	lease, err := s.acquire(packets)
 	if err != nil {
 		return nil, err
 	}
