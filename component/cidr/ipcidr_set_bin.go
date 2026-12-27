@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/netip"
 
+	"github.com/metacubex/mihomo/common/utils"
+
 	"go4.org/netipx"
 )
 
@@ -57,20 +59,26 @@ func ReadIpCidrSet(r io.Reader) (ss *IpCidrSet, err error) {
 	if length < 1 {
 		return nil, errors.New("length is invalid")
 	}
-	ss.rr = make([]netipx.IPRange, length)
-	for i := int64(0); i < length; i++ {
+	ss.rr, err = utils.ReadN(length, func(ipRange *netipx.IPRange) error {
 		var a16 [16]byte
-		err = binary.Read(r, binary.BigEndian, &a16)
+		err := binary.Read(r, binary.BigEndian, &a16)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		from := netip.AddrFrom16(a16).Unmap()
 		err = binary.Read(r, binary.BigEndian, &a16)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		to := netip.AddrFrom16(a16).Unmap()
-		ss.rr[i] = netipx.IPRangeFrom(from, to)
+		*ipRange = netipx.IPRangeFrom(from, to)
+		if !ipRange.IsValid() {
+			return errors.New("ip range is invalid")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return ss, nil

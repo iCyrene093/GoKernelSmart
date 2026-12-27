@@ -4,7 +4,47 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
+
+	"github.com/metacubex/mihomo/common/utils"
 )
+
+// valid reports whether the bitmaps and the labels belong together, without which a
+// lookup would read out of their bounds.
+//
+// The labelBitmap has a zero for each label, that is for each node but the first one, and
+// after the labels of a node a one. The unused bits at the end of it are zeros.
+func (ss *DomainSet) valid() bool {
+	nodes := 0
+	for _, w := range ss.labelBitmap {
+		nodes += bits.OnesCount64(w)
+	}
+	if nodes != len(ss.labels)+1 {
+		return false
+	}
+	end := nodes + len(ss.labels) // the bits in use
+	if (end+63)>>6 != len(ss.labelBitmap) || getBit(ss.labelBitmap, end-1) == 0 {
+		return false
+	}
+	// A child comes after its parent, or a lookup could run in circles. The k-th label
+	// leads to the node k+1, so it must be of a node up to k.
+	node, label := 0, 0
+	for i := 0; i < end; i++ {
+		if getBit(ss.labelBitmap, i) != 0 {
+			node++
+		} else {
+			if node > label {
+				return false
+			}
+			label++
+		}
+	}
+	if node != nodes { // some of the ones are behind the end
+		return false
+	}
+	// The last node has no children and is a leaf, so the leaves reach up to it.
+	return len(ss.leaves) == (nodes+63)>>6
+}
 
 func (ss *DomainSet) WriteBin(w io.Writer) (err error) {
 	// version
@@ -72,12 +112,10 @@ func ReadDomainSetBin(r io.Reader) (ds *DomainSet, err error) {
 	if length < 1 {
 		return nil, errors.New("length is invalid")
 	}
-	ds.leaves = make([]uint64, length)
-	for i := int64(0); i < length; i++ {
-		err = binary.Read(r, binary.BigEndian, &ds.leaves[i])
-		if err != nil {
-			return nil, err
-		}
+	readUint64 := func(d *uint64) error { return binary.Read(r, binary.BigEndian, d) }
+	ds.leaves, err = utils.ReadN(length, readUint64)
+	if err != nil {
+		return nil, err
 	}
 
 	// labelBitmap
@@ -88,12 +126,9 @@ func ReadDomainSetBin(r io.Reader) (ds *DomainSet, err error) {
 	if length < 1 {
 		return nil, errors.New("length is invalid")
 	}
-	ds.labelBitmap = make([]uint64, length)
-	for i := int64(0); i < length; i++ {
-		err = binary.Read(r, binary.BigEndian, &ds.labelBitmap[i])
-		if err != nil {
-			return nil, err
-		}
+	ds.labelBitmap, err = utils.ReadN(length, readUint64)
+	if err != nil {
+		return nil, err
 	}
 
 	// labels
@@ -104,12 +139,14 @@ func ReadDomainSetBin(r io.Reader) (ds *DomainSet, err error) {
 	if length < 1 {
 		return nil, errors.New("length is invalid")
 	}
-	ds.labels = make([]byte, length)
-	_, err = io.ReadFull(r, ds.labels)
+	ds.labels, err = utils.ReadBytes(r, length)
 	if err != nil {
 		return nil, err
 	}
 
+	if !ds.valid() {
+		return nil, errors.New("domain set is damaged")
+	}
 	ds.init()
 	return ds, nil
 }

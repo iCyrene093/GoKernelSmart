@@ -9,6 +9,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/metacubex/mihomo/common/utils"
+
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -93,26 +95,33 @@ func decode(f io.ReadSeeker, code string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if codeLength > length {
+			return nil, ErrInvalidGeodataVarintLength
+		}
+		if codeLength > 1<<16 || length > 1<<32 { // a damaged file
+			return nil, ErrInvalidGeodataFile
+		}
 		name := make([]byte, codeLength)
 		if _, err := io.ReadFull(reader, name); err != nil {
 			return nil, readError(err)
 		}
 		prefixLength := 1 + uint64(len(lengthBytes)) + codeLength
 		if strings.EqualFold(string(name), code) {
-			result := make([]byte, length)
-			n := copy(result, []byte{10})
-			n += copy(result[n:], lengthBytes)
-			n += copy(result[n:], name)
-			if _, err := io.ReadFull(reader, result[n:]); err != nil {
-				if err == io.EOF {
-					return nil, ErrFailedToReadExpectedLenBytes
-				}
+			head := append(append([]byte{10}, lengthBytes...), name...)
+			if uint64(len(head)) > length {
+				return nil, ErrInvalidGeodataFile
+			}
+			rest, err := utils.ReadBytes(reader, int64(length)-int64(len(head)))
+			if err != nil {
 				return nil, readError(err)
 			}
-			return result, nil
+			return append(head, rest...), nil
+		}
+		if prefixLength > length {
+			return nil, ErrInvalidGeodataFile
 		}
 		offset := int64(length) - int64(prefixLength)
-		if offset >= 0 && offset <= int64(reader.Buffered()) {
+		if offset <= int64(reader.Buffered()) {
 			_, err = reader.Discard(int(offset))
 		} else {
 			_, err = f.Seek(offset-int64(reader.Buffered()), io.SeekCurrent)

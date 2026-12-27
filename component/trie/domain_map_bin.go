@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+
+	"github.com/metacubex/mihomo/common/utils"
 )
 
 func (mapping *DomainMap[T]) WriteBin(writer io.Writer, writeValue func(io.Writer, T) error) error {
@@ -72,13 +74,14 @@ func ReadDomainMapBin[T any](reader io.Reader, readValue func(io.Reader) (T, err
 	if length < 1 {
 		return nil, errors.New("length is invalid")
 	}
-	mapping := &DomainMap[T]{values: make([]T, length)}
+	mapping := &DomainMap[T]{}
 	mapping.index.DomainSet = set
-	for index := range mapping.values {
-		mapping.values[index], err = readValue(reader)
-		if err != nil {
-			return nil, err
-		}
+	mapping.values, err = utils.ReadN(length, func(value *T) (err error) {
+		*value, err = readValue(reader)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// init

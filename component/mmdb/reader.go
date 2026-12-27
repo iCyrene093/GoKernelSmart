@@ -64,7 +64,9 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
 		case []any: // lookup returned type of slice is []any
 			result := make([]string, 0, len(record))
 			for _, item := range record {
-				result = append(result, item.(string))
+				if code, ok := item.(string); ok {
+					result = append(result, code)
+				}
 			}
 			return result
 		}
