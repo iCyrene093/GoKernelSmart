@@ -5,6 +5,7 @@ package sing_tun
 import (
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/constant"
@@ -33,16 +34,31 @@ func newPackageManager() (tun.PackageManager, error) {
 	return packageManager, nil
 }
 
+// packageManagerRetry limits the attempts, a lookup is made for every connection.
+const packageManagerRetry = 5 * time.Second
+
 var (
+	pmMutex  sync.Mutex
 	globalPM tun.PackageManager
-	pmOnce   sync.Once
 	pmErr    error
+	pmTried  time.Time
 )
 
+// getPackageManager tries again after a failure. The list of packages may not be readable
+// yet when this process is started at boot.
 func getPackageManager() (tun.PackageManager, error) {
-	pmOnce.Do(func() {
-		globalPM, pmErr = newPackageManager()
-	})
+	pmMutex.Lock()
+	defer pmMutex.Unlock()
+	if globalPM != nil {
+		return globalPM, nil
+	}
+	if pmErr == nil || time.Since(pmTried) >= packageManagerRetry {
+		packageManager, err := newPackageManager()
+		pmErr, pmTried = err, time.Now()
+		if err == nil {
+			globalPM = packageManager
+		}
+	}
 	return globalPM, pmErr
 }
 
