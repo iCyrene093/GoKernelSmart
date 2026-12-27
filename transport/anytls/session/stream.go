@@ -130,7 +130,11 @@ func (s *Stream) SetDeadline(t time.Time) error {
 	return s.SetReadDeadline(t)
 }
 
-func (s *Stream) NetConn() net.Conn {
+// StatsConn returns the connection that the TCP statistics of the stream come from.
+//
+// It must not be available as NetConn or Upstream. The relay looks through these for a
+// CloseWrite, and the one of the session ends the session together with the stream.
+func (s *Stream) StatsConn() net.Conn {
 	return s.sess.conn
 }
 
@@ -160,7 +164,7 @@ func (s *Stream) HandshakeFailure(err error) error {
 	s.reportOnce.Do(func() {
 		once = true
 	})
-	if once && err != nil && s.sess.peerVersion >= 2 {
+	if once && err != nil && s.sess.peerVersion.Load() >= 2 {
 		f := newFrame(cmdSYNACK, s.id)
 		f.data = []byte(err.Error())
 		if _, err := s.sess.writeControlFrame(f); err != nil {
@@ -176,7 +180,7 @@ func (s *Stream) HandshakeSuccess() error {
 	s.reportOnce.Do(func() {
 		once = true
 	})
-	if once && s.sess.peerVersion >= 2 {
+	if once && s.sess.peerVersion.Load() >= 2 {
 		if _, err := s.sess.writeControlFrame(newFrame(cmdSYNACK, s.id)); err != nil {
 			return err
 		}

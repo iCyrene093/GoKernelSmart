@@ -44,6 +44,10 @@ outer:
 			}
 			return readTCPStats(rawConn), id
 		}
+		if sc, ok := conn.(interface{ StatsConn() net.Conn }); ok { // of a stream on a shared one
+			conn = sc.StatsConn()
+			continue outer
+		}
 		if u, ok := conn.(interface{ Upstream() any }); ok {
 			if next, ok2 := u.Upstream().(net.Conn); ok2 {
 				conn = next

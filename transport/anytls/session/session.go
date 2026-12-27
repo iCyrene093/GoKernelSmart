@@ -19,6 +19,9 @@ import (
 	"github.com/metacubex/mihomo/transport/anytls/util"
 )
 
+// synAckTimeout is how long a peer may take to confirm a stream.
+const synAckTimeout = 3 * time.Second
+
 type Session struct {
 	conn     net.Conn
 	connLock sync.Mutex
@@ -33,13 +36,16 @@ type Session struct {
 
 	synDone     func()
 	synDoneLock sync.Mutex
+	synTimeout  func() // called when the peer didn't answer a stream in time
+
+	received atomic.Uint64 // frames
 
 	// pool
 	seq       uint64
 	idleSince time.Time
 	padding   *atomic.Pointer[padding.PaddingFactory]
 
-	peerVersion byte
+	peerVersion atomic.Uint32
 
 	// client
 	isClient       bool
@@ -131,22 +137,26 @@ func (s *Session) Close() error {
 	}
 }
 
-// OpenStream is used to create a new stream for CLIENT
-func (s *Session) OpenStream() (*Stream, error) {
+// OpenStream is used to create a new stream for CLIENT. dieHook is called when it ended.
+func (s *Session) OpenStream(dieHook func()) (*Stream, error) {
 	if s.IsClosed() {
 		return nil, io.ErrClosedPipe
 	}
 
 	sid := s.streamId.Add(1)
 	stream := newStream(sid, s)
+	stream.dieHook = dieHook
 
-	if sid >= 2 && s.peerVersion >= 2 {
+	if sid >= 2 && s.peerVersion.Load() >= 2 {
 		s.synDoneLock.Lock()
 		if s.synDone != nil {
 			s.synDone()
 		}
-		s.synDone = util.NewDeadlineWatcher(time.Second*3, func() {
+		s.synDone = util.NewDeadlineWatcher(synAckTimeout, func() {
 			s.Close()
+			if s.synTimeout != nil {
+				s.synTimeout()
+			}
 		})
 		s.synDoneLock.Unlock()
 	}
@@ -185,6 +195,7 @@ func (s *Session) recvLoop() error {
 		}
 		// read header first
 		if _, err := io.ReadFull(s.conn, hdr[:]); err == nil {
+			s.received.Add(1)
 			sid := hdr.StreamID()
 			switch hdr.Cmd() {
 			case cmdPSH:
@@ -284,7 +295,7 @@ func (s *Session) recvLoop() error {
 						}
 						// check client's version
 						if v, err := strconv.Atoi(m["v"]); err == nil && v >= 2 {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(byte(v)))
 							// send cmdServerSettings
 							f := newFrame(cmdServerSettings, 0)
 							f.data = util.StringMap{
@@ -345,7 +356,7 @@ func (s *Session) recvLoop() error {
 						// check server's version
 						m := util.StringMapFromBytes(buffer)
 						if v, err := strconv.Atoi(m["v"]); err == nil {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(byte(v)))
 						}
 					}
 					pool.Put(buffer)
