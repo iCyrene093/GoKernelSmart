@@ -50,7 +50,7 @@ var (
 	providersLoaded chan struct{}
 )
 
-// loadProvidersTimeout is how long connections are refused while providers are
+// loadProvidersTimeout is how long connections have to wait while providers are
 // loaded. One that isn't cached is downloaded, and with a few dead links that
 // takes minutes. A failed download doesn't keep the tunnel from running either.
 const loadProvidersTimeout = 30 * time.Second

@@ -137,15 +137,15 @@ func (t tunnel) RuleUpdateCallback() *utils.Callback[P.RuleProvider] {
 }
 
 func OnSuspend() {
-	status.Store(Suspend)
+	setStatus(Suspend)
 }
 
 func OnInnerLoading() {
-	status.Store(Inner)
+	setStatus(Inner)
 }
 
 func OnRunning() {
-	status.Store(Running)
+	setStatus(Running)
 }
 
 func Status() TunnelStatus {
@@ -429,11 +429,6 @@ func processUDP(queue chan C.PacketAdapter) {
 }
 
 func handleUDPConn(packet C.PacketAdapter) {
-	if !isHandle(packet.Metadata().Type) {
-		packet.Drop()
-		return
-	}
-
 	metadata := packet.Metadata()
 	if !metadata.Valid() {
 		packet.Drop()
@@ -458,6 +453,11 @@ func handleUDPConn(packet C.PacketAdapter) {
 	})
 	if !loaded {
 		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
+			// existing sessions aren't affected by this
+			if !waitHandle(metadata.Type) {
+				return nil, nil, errNotRunning
+			}
+
 			originMetadata := metadata  // save origin metadata
 			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
 
@@ -559,7 +559,7 @@ func writeHandshake(ctx context.Context, conn net.Conn, payload []byte) error {
 }
 
 func handleTCPConn(connCtx C.ConnContext) {
-	if !isHandle(connCtx.Metadata().Type) {
+	if !waitHandle(connCtx.Metadata().Type) {
 		_ = connCtx.Conn().Close()
 		return
 	}
