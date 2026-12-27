@@ -693,17 +693,37 @@ func (w *WireGuard) canRecoverServerAddr() bool {
 // wireGuardHandshakeExpired tells from the state of a device whether one of its
 // peers has no session.
 func wireGuardHandshakeExpired(state string, now time.Time) bool {
+	_, without := wireGuardSessions(state, now)
+	return without > 0
+}
+
+// wireGuardHasSession tells from the state of a device whether one of its peers has a
+// session.
+func wireGuardHasSession(state string, now time.Time) bool {
+	with, _ := wireGuardSessions(state, now)
+	return with > 0
+}
+
+// wireGuardSessions counts the peers with and without a session.
+func wireGuardSessions(state string, now time.Time) (with, without int) {
 	for _, line := range strings.Split(state, "\n") {
 		value, found := strings.CutPrefix(line, "last_handshake_time_sec=")
 		if !found {
 			continue
 		}
 		sec, err := strconv.ParseInt(value, 10, 64)
-		if err == nil && now.Sub(time.Unix(sec, 0)) > wireGuardSessionLifetime {
-			return true
+		if err != nil {
+			continue
+		}
+		age := now.Sub(time.Unix(sec, 0))
+		// The system clock was set back since a handshake in the future.
+		if age > wireGuardSessionLifetime || age < -wireGuardSessionLifetime {
+			without++
+		} else {
+			with++
 		}
 	}
-	return false
+	return with, without
 }
 
 func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, error) {

@@ -22,6 +22,7 @@ func TestWireGuardHandshakeExpired(t *testing.T) {
 	require.False(t, wireGuardHandshakeExpired(state(100), now))
 	require.True(t, wireGuardHandshakeExpired(state(200), now))
 	require.True(t, wireGuardHandshakeExpired(state(1, 200), now))
+	require.True(t, wireGuardHandshakeExpired(state(-3600), now), "the clock was set back")
 	require.True(t, wireGuardHandshakeExpired("last_handshake_time_sec=0\n", now))
 }
 
