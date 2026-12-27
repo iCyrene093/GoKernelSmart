@@ -596,6 +596,8 @@ func (w *Masque) ProxyInfo() C.ProxyInfo {
 }
 
 // usable is about the adapter, it makes a new tunnel by itself when one ends.
+func (w *Masque) identity() string { return w.option.PrivateKey + " " + w.option.PublicKey }
+
 func (w *Masque) usable() bool { return w.runCtx.Err() == nil }
 
 // IsL3Protocol implements C.ProxyAdapter

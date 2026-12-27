@@ -184,7 +184,10 @@ func (c renewingSocketConn) SyscallConn() (syscall.RawConn, error) {
 const wireGuardMinDataSize = 96
 
 // renewingDialer dials the UDP connection of a WireGuard device.
-type renewingDialer struct{ N.Dialer }
+type renewingDialer struct {
+	N.Dialer
+	onRenew func() // must not block
+}
 
 func (d renewingDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	conn, err := d.Dialer.DialContext(ctx, network, destination)
@@ -192,6 +195,9 @@ func (d renewingDialer) DialContext(ctx context.Context, network string, destina
 		return conn, err
 	}
 	c := newRenewingConn(conn, wireGuardMinDataSize, func(ctx context.Context) (net.Conn, error) {
+		if d.onRenew != nil {
+			d.onRenew()
+		}
 		return d.Dialer.DialContext(ctx, network, destination)
 	})
 	c.enable()

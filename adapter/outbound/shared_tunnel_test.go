@@ -105,6 +105,44 @@ func TestSharedWireGuardTakesOverTunnel(t *testing.T) {
 	require.Nil(t, acquireSharedTunnel(t.Name()))
 }
 
+type fakeIdentified struct {
+	*fakeTunnel
+	id string
+}
+
+func (f fakeIdentified) identity() string { return f.id }
+
+func TestSharedTunnelReplacesFormerConfig(t *testing.T) {
+	make := func(name, id, config string) (*fakeTunnel, *sharedTunnelAdapter) {
+		f := &fakeTunnel{Base: NewBase(BaseOption{Name: name})}
+		return f, NewSharedTunnelAdapter(fakeIdentified{f, id}, t.Name()+config).(*sharedTunnelAdapter)
+	}
+	f1, s1 := make("a", "id", "1")
+	other, s2 := make("b", "id", "2")
+	s1.current()
+	s2.current()
+	require.False(t, f1.closed, "another proxy with the same key")
+
+	changed, s3 := make("a", "id", "3")
+	require.False(t, f1.closed, "not used yet")
+	s3.current()
+	require.True(t, f1.closed)
+	require.False(t, other.closed)
+
+	back, s4 := make("a", "id", "1") // to the former configuration
+	require.Same(t, back, s4.current().tunnelAdapter.(fakeIdentified).fakeTunnel)
+	require.True(t, changed.closed)
+
+	moved, s5 := make("a", "other server", "5")
+	s5.current()
+	require.False(t, back.closed)
+	for _, s := range []*sharedTunnelAdapter{s1, s2, s3, s4, s5} {
+		require.NoError(t, s.Close())
+	}
+	require.True(t, back.closed && moved.closed && other.closed)
+	require.Empty(t, sharedTunnels.live)
+}
+
 type fakeTunnel struct {
 	*Base
 	broken, closed bool

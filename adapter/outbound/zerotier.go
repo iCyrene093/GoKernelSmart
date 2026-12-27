@@ -1339,6 +1339,8 @@ func (z *ZeroTier) IsL3Protocol(*C.Metadata) bool {
 }
 
 // usable is about the adapter, its node recovers by itself.
+func (z *ZeroTier) identity() string { return z.option.StateDir }
+
 func (z *ZeroTier) usable() bool { return z.ctx.Err() == nil }
 
 func (z *ZeroTier) Close() error {

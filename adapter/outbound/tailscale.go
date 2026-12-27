@@ -545,6 +545,8 @@ func (t *Tailscale) IsL3Protocol(metadata *C.Metadata) bool {
 }
 
 // usable is about the adapter, its node recovers by itself unless it can't start.
+func (t *Tailscale) identity() string { return t.option.StateDir }
+
 func (t *Tailscale) usable() bool {
 	if t.ctx.Err() != nil {
 		return false

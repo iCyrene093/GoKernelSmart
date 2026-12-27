@@ -517,6 +517,8 @@ func (e *EasyTier) IsL3Protocol(*C.Metadata) bool {
 }
 
 // usable is about the adapter, it restarts its instance by itself.
+func (e *EasyTier) identity() string { return e.option.NetworkName }
+
 func (e *EasyTier) usable() bool { return e.ctx.Err() == nil }
 
 // follow makes the DNS client of this adapter use another one.

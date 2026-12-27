@@ -385,7 +385,7 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
 		}
 	}
 	outbound.runCtx, outbound.runCancel = context.WithCancel(context.Background())
-	outbound.bind = wireguard.NewClientBind(outbound.runCtx, wgSingErrorHandler{outbound.Name()}, renewingDialer{singDialer}, isConnect, outbound.connectAddr.AddrPort(), reserved)
+	outbound.bind = wireguard.NewClientBind(outbound.runCtx, wgSingErrorHandler{outbound.Name()}, renewingDialer{singDialer, outbound.renewServerAddr}, isConnect, outbound.connectAddr.AddrPort(), reserved)
 
 	if outbound.bind == nil {
 		return nil, E.New("failed to create wireguard client bind")
@@ -675,6 +675,20 @@ func (w *WireGuard) recoverServerAddr(ctx context.Context) {
 	}()
 }
 
+// renewServerAddr resolves the server again when it has stopped answering, without
+// waiting for the end of the session. Nothing happens if the address is the same.
+func (w *WireGuard) renewServerAddr() {
+	if !w.initOk.Load() || !w.canRecoverServerAddr() || !w.serverAddrMutex.TryLock() {
+		return
+	}
+	go func() {
+		defer w.serverAddrMutex.Unlock()
+		ctx, cancel := context.WithTimeout(w.runCtx, wireGuardResolveTimeout)
+		defer cancel()
+		w.applyServerAddr(ctx)
+	}()
+}
+
 func (w *WireGuard) canRecoverServerAddr() bool {
 	if len(w.option.Peers) == 0 {
 		return w.connectAddr.IsFqdn()
@@ -904,6 +918,15 @@ func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, er
 }
 
 // usable tells whether a server answered recently.
+// identity has no address: the servers of a peer know the client by its key at all of them.
+func (w *WireGuard) identity() string {
+	id := w.option.PrivateKey + " " + w.option.PublicKey
+	for _, peer := range w.option.Peers {
+		id += " " + peer.PublicKey
+	}
+	return id
+}
+
 func (w *WireGuard) usable() bool {
 	if !w.initOk.Load() || w.runCtx.Err() != nil {
 		return false

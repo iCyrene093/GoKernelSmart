@@ -28,6 +28,10 @@ type tunnelAdapter interface {
 // that aren't the configured ones anymore.
 type rebinder interface{ rebind() }
 
+// identified is a tunnelAdapter whose server mixes up two tunnels with the same identity,
+// so connections of both fail as long as both are in use.
+type identified interface{ identity() string }
+
 // tunnelFollower is a tunnelAdapter that is used by others than its owner. They must
 // use the tunnel that current returns instead.
 type tunnelFollower interface {
@@ -38,10 +42,28 @@ type tunnelFollower interface {
 // same identity would take turns with it at being cut off, or cut it off for good. So
 // an adapter takes over the tunnel of the one it replaces if the configuration is the
 // same.
-var sharedTunnels = struct {
+//
+// If it isn't the same, the first use of the new adapter closes the tunnel of before when
+// both have the same identity: its connections would be cut off anyway, and those of the
+// new tunnel with them.
+var sharedTunnels = tunnelRegistry{
+	byConfig: make(map[string]*sharedTunnel),
+	live:     make(map[*sharedTunnel]struct{}),
+}
+
+type tunnelRegistry struct {
 	sync.Mutex
 	byConfig map[string]*sharedTunnel
-}{byConfig: make(map[string]*sharedTunnel)}
+	live     map[*sharedTunnel]struct{}
+}
+
+// forget must be called with the lock held.
+func (r *tunnelRegistry) forget(t *sharedTunnel) {
+	delete(r.live, t)
+	if r.byConfig[t.config] == t {
+		delete(r.byConfig, t.config)
+	}
+}
 
 type sharedTunnel struct {
 	tunnelAdapter
@@ -49,15 +71,33 @@ type sharedTunnel struct {
 	iface       string
 	routingMark int32
 	timeouts    atomic.Int32 // of dials in a row
-	refs        int          // guarded by sharedTunnels
+	replaced    atomic.Bool  // closed in favor of another one
+	closeOnce   sync.Once
+	closeErr    error
+	refs        int // guarded by sharedTunnels
+}
+
+func (t *sharedTunnel) Close() error {
+	t.closeOnce.Do(func() { t.closeErr = t.tunnelAdapter.Close() })
+	return t.closeErr
+}
+
+// replaces tells whether t is for the same proxy as old, with a changed configuration.
+func (t *sharedTunnel) replaces(old *sharedTunnel) bool {
+	a, ok := t.tunnelAdapter.(identified)
+	if !ok || t == old || t.Type() != old.Type() || t.Name() != old.Name() || t.ProxyInfo().ProviderName != old.ProxyInfo().ProviderName {
+		return false
+	}
+	b, ok := old.tunnelAdapter.(identified)
+	return ok && a.identity() == b.identity()
 }
 
 func (t *sharedTunnel) release() (err error) {
 	sharedTunnels.Lock()
 	t.refs--
 	last := t.refs == 0
-	if last && sharedTunnels.byConfig[t.config] == t {
-		delete(sharedTunnels.byConfig, t.config)
+	if last {
+		sharedTunnels.forget(t)
 	}
 	sharedTunnels.Unlock()
 	if last {
@@ -84,14 +124,27 @@ func newSharedTunnel(config string, adapter tunnelAdapter) *sharedTunnel {
 		routingMark:   dialer.DefaultRoutingMark.Load(),
 		refs:          1,
 	}
+	var replaced []*sharedTunnel
 	sharedTunnels.Lock()
+	for old := range sharedTunnels.live {
+		if tunnel.replaces(old) {
+			replaced = append(replaced, old)
+			old.replaced.Store(true)
+			sharedTunnels.forget(old)
+		}
+	}
 	sharedTunnels.byConfig[config] = tunnel
+	sharedTunnels.live[tunnel] = struct{}{}
 	sharedTunnels.Unlock()
+	for _, old := range replaced {
+		log.Infoln("[%s](%s) close the tunnel of the former configuration", old.Type(), old.Name())
+		_ = old.Close()
+	}
 	return tunnel
 }
 
 func (t *sharedTunnel) canTakeOver() bool {
-	if t.timeouts.Load() >= sharedTunnelMaxTimeouts || !t.usable() {
+	if t.replaced.Load() || t.timeouts.Load() >= sharedTunnelMaxTimeouts || !t.usable() {
 		return false
 	}
 	if _, ok := t.tunnelAdapter.(rebinder); ok {
