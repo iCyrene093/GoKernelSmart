@@ -236,6 +236,9 @@ func (o *OpenVPN) IsL3Protocol(metadata *C.Metadata) bool {
 	return true
 }
 
+// usable is about the adapter, it makes a new tunnel by itself when one ends.
+func (o *OpenVPN) usable() bool { return o.runCtx.Err() == nil }
+
 func (o *OpenVPN) Close() error {
 	if o.runCancel != nil {
 		o.runCancel()

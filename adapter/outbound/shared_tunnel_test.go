@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 
 	wgconn "github.com/metacubex/wireguard-go/conn"
@@ -52,16 +53,16 @@ func TestSharedWireGuardTakesOverTunnel(t *testing.T) {
 		}
 	}()
 
-	newAdapter := func(config string) *sharedWireGuard {
+	newAdapter := func(config string) *sharedTunnelAdapter {
 		w, err := NewWireGuard(WireGuardOption{
 			Name: "wg", Ip: "10.9.0.2", UDP: true, Workers: 1,
 			PrivateKey:          base64.StdEncoding.EncodeToString(clientKey),
 			WireGuardPeerOption: WireGuardPeerOption{Server: "127.0.0.1", Port: port, PublicKey: base64.StdEncoding.EncodeToString(serverPublic)},
 		})
 		require.NoError(t, err)
-		return NewSharedWireGuard(w, config).(*sharedWireGuard)
+		return NewSharedTunnelAdapter(w, config).(*sharedTunnelAdapter)
 	}
-	dial := func(s *sharedWireGuard) C.Conn {
+	dial := func(s *sharedTunnelAdapter) C.Conn {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		c, err := s.DialContext(ctx, &C.Metadata{NetWork: C.TCP, DstIP: netip.MustParseAddr("10.9.0.1"), DstPort: 80})
@@ -93,19 +94,93 @@ func TestSharedWireGuardTakesOverTunnel(t *testing.T) {
 	echo(c2)
 	echo(c1)
 	require.NoError(t, second.Close())
-	require.Error(t, second.current().runCtx.Err())
-	wireGuardTunnels.Lock()
-	require.NotContains(t, wireGuardTunnels.byConfig, t.Name())
-	wireGuardTunnels.Unlock()
+	require.False(t, second.current().usable())
+	require.Nil(t, acquireSharedTunnel(t.Name()))
 
-	// other options, or no session, make another tunnel
-	third, fourth, fifth := newAdapter(t.Name()+"3"), newAdapter(t.Name()+"4"), newAdapter(t.Name()+"4")
+	// without a session there is nothing to take over
+	third, fourth := newAdapter(t.Name()), newAdapter(t.Name())
 	require.NotSame(t, third.current(), fourth.current())
-	require.NotSame(t, fourth.current(), fifth.current())
-	require.NoError(t, fourth.Close())
-	wireGuardTunnels.Lock()
-	require.Same(t, fifth.tunnel, wireGuardTunnels.byConfig[t.Name()+"4"])
-	wireGuardTunnels.Unlock()
 	require.NoError(t, third.Close())
-	require.NoError(t, fifth.Close())
+	require.NoError(t, fourth.Close())
+	require.Nil(t, acquireSharedTunnel(t.Name()))
+}
+
+type fakeTunnel struct {
+	*Base
+	broken, closed bool
+	dialerProxy    string
+	current        func() tunnelAdapter
+}
+
+func (f *fakeTunnel) usable() bool                                  { return !f.broken }
+func (f *fakeTunnel) follow(current func() tunnelAdapter)           { f.current = current }
+func (f *fakeTunnel) ProxyInfo() C.ProxyInfo                        { return C.ProxyInfo{DialerProxy: f.dialerProxy} }
+func (f *fakeTunnel) Close() error                                  { f.closed = true; return nil }
+func (f *fakeTunnel) ResolveUDP(context.Context, *C.Metadata) error { return nil }
+func (f *fakeTunnel) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+	return nil, ctx.Err()
+}
+
+func TestSharedTunnelAdapter(t *testing.T) {
+	newPair := func() (*fakeTunnel, *sharedTunnelAdapter) {
+		f := &fakeTunnel{Base: NewBase(BaseOption{Name: "fake"})}
+		return f, NewSharedTunnelAdapter(f, t.Name()).(*sharedTunnelAdapter)
+	}
+	uses := func(s *sharedTunnelAdapter, f *fakeTunnel) {
+		t.Helper()
+		require.Same(t, tunnelAdapter(f), s.current().tunnelAdapter)
+	}
+
+	// one that isn't used yet keeps the tunnel, too
+	f1, s1 := newPair()
+	uses(s1, f1)
+	f2, s2 := newPair()
+	require.NoError(t, s1.Close())
+	require.False(t, f1.closed)
+	require.Same(t, tunnelAdapter(f1), f2.current())
+	uses(s2, f1)
+	require.NoError(t, s2.Close())
+	require.True(t, f1.closed)
+	require.True(t, f2.closed)
+
+	// one that is never used
+	f1, s1 = newPair()
+	uses(s1, f1)
+	f2, s2 = newPair()
+	require.NoError(t, s2.Close())
+	require.True(t, f2.closed)
+	require.False(t, f1.closed)
+
+	// not usable anymore
+	expired, cancel := context.WithDeadline(context.Background(), time.Now())
+	defer cancel()
+	for i := 0; i < sharedTunnelMaxTimeouts; i++ {
+		_, err := s1.DialContext(expired, nil)
+		require.Error(t, err)
+	}
+	f2, s2 = newPair()
+	uses(s2, f2)
+	uses(s1, f1)
+	f2.broken = true
+	f3, s3 := newPair()
+	uses(s3, f3)
+
+	// made with other settings, and it can't replace its sockets
+	oldMark := dialer.DefaultRoutingMark.Load()
+	defer dialer.DefaultRoutingMark.Store(oldMark)
+	dialer.DefaultRoutingMark.Store(oldMark + 1)
+	f4, s4 := newPair()
+	uses(s4, f4)
+	f4.dialerProxy = "front"
+	f5, s5 := newPair()
+	uses(s5, f5)
+
+	for _, s := range []*sharedTunnelAdapter{s1, s2, s3, s4, s5} {
+		require.NoError(t, s.Close())
+		require.NoError(t, s.Close())
+	}
+	for _, f := range []*fakeTunnel{f1, f2, f3, f4, f5} {
+		require.True(t, f.closed)
+	}
+	require.Nil(t, acquireSharedTunnel(t.Name()))
 }

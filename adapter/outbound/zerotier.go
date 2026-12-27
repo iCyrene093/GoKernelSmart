@@ -1338,6 +1338,9 @@ func (z *ZeroTier) IsL3Protocol(*C.Metadata) bool {
 	return true
 }
 
+// usable is about the adapter, its node recovers by itself.
+func (z *ZeroTier) usable() bool { return z.ctx.Err() == nil }
+
 func (z *ZeroTier) Close() error {
 	// Cancel and close the physical transport before waiting for operationMu so
 	// an in-flight startup dial or wire write cannot prevent its own shutdown.

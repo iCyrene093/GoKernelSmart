@@ -103,15 +103,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		if err != nil {
 			break
 		}
-		var wg *outbound.WireGuard
-		wg, err = outbound.NewWireGuard(*wgOption)
-		if err != nil {
-			break
-		}
-		proxy = wg
-		if opt.DialerForAPI == nil {
-			proxy = outbound.NewSharedWireGuard(wg, fmt.Sprintf("%q %#v", opt.ProviderName, mapping))
-		}
+		proxy, err = outbound.NewWireGuard(*wgOption)
 	case "tuic":
 		tuicOption := &outbound.TuicOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, tuicOption)
@@ -244,6 +236,10 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 
 	if err != nil {
 		return nil, err
+	}
+
+	if opt.DialerForAPI == nil {
+		proxy = outbound.NewSharedTunnelAdapter(proxy, fmt.Sprintf("%q %#v", opt.ProviderName, mapping))
 	}
 
 	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist {

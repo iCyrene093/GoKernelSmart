@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/component/easytier"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -51,6 +52,7 @@ type EasyTier struct {
 	host       *corehost.Host
 	instance   *corehost.Instance
 	unregister func()
+	current    atomic.TypedValue[func() *EasyTier] // for the DNS client
 }
 
 type EasyTierOption struct {
@@ -514,6 +516,19 @@ func (e *EasyTier) IsL3Protocol(*C.Metadata) bool {
 	return true
 }
 
+// usable is about the adapter, it restarts its instance by itself.
+func (e *EasyTier) usable() bool { return e.ctx.Err() == nil }
+
+// follow makes the DNS client of this adapter use another one.
+func (e *EasyTier) follow(current func() tunnelAdapter) {
+	e.current.Store(func() *EasyTier {
+		if other, ok := current().(*EasyTier); ok {
+			return other
+		}
+		return e
+	})
+}
+
 func (e *EasyTier) Close() error {
 	e.cancel()
 	if e.unregister != nil {
@@ -564,11 +579,15 @@ func (t easyTierDNSTransport) ExchangeContext(ctx context.Context, msg *D.Msg) (
 	if len(msg.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
-	if err := t.easytier.ensureStarted(ctx); err != nil {
+	et := t.easytier
+	if current := et.current.Load(); current != nil {
+		et = current()
+	}
+	if err := et.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
 	q := msg.Question[0]
-	nodes, err := t.easytier.overlayNodes(ctx)
+	nodes, err := et.overlayNodes(ctx)
 	if err != nil {
 		return nil, err
 	}

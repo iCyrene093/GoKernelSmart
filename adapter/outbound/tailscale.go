@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/iface/anet"
@@ -55,6 +56,7 @@ type Tailscale struct {
 	backendInitCh chan struct{}
 
 	unregisterDNSResolver func()
+	current               atomic.TypedValue[func() *Tailscale] // for the DNS client
 }
 
 type TailscaleOption struct {
@@ -504,7 +506,11 @@ func (t tailscaleDNSTransport) ExchangeContext(ctx context.Context, msg *D.Msg) 
 	if len(msg.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
-	if err := t.tailscale.ensureStarted(ctx); err != nil {
+	ts := t.tailscale
+	if current := ts.current.Load(); current != nil {
+		ts = current()
+	}
+	if err := ts.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
 	q := msg.Question[0]
@@ -512,7 +518,7 @@ func (t tailscaleDNSTransport) ExchangeContext(ctx context.Context, msg *D.Msg) 
 	if !ok {
 		return nil, fmt.Errorf("unsupported query type: %d", q.Qtype)
 	}
-	lc, err := t.tailscale.server.LocalClient()
+	lc, err := ts.server.LocalClient()
 	if err != nil {
 		return nil, err
 	}
@@ -536,6 +542,42 @@ func (t *Tailscale) ProxyInfo() C.ProxyInfo {
 
 func (t *Tailscale) IsL3Protocol(metadata *C.Metadata) bool {
 	return true
+}
+
+// usable is about the adapter, its node recovers by itself unless it can't start.
+func (t *Tailscale) usable() bool {
+	if t.ctx.Err() != nil {
+		return false
+	}
+	if !t.startMux.TryLock() {
+		return true // starts at the moment, two at the same time must not
+	}
+	defer t.startMux.Unlock()
+	return t.startErr == nil
+}
+
+func (t *Tailscale) rebind() {
+	if !t.startMux.TryLock() {
+		return // starts at the moment, with new sockets
+	}
+	started := t.started && !t.closed
+	t.startMux.Unlock()
+	if !started {
+		return
+	}
+	if conn, ok := t.server.Sys().MagicSock.GetOK(); ok {
+		go conn.Rebind()
+	}
+}
+
+// follow makes the DNS client of this adapter use another one.
+func (t *Tailscale) follow(current func() tunnelAdapter) {
+	t.current.Store(func() *Tailscale {
+		if other, ok := current().(*Tailscale); ok {
+			return other
+		}
+		return t
+	})
 }
 
 func (t *Tailscale) Close() error {

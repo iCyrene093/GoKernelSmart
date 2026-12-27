@@ -903,6 +903,31 @@ func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, er
 	return ipcConf, nil
 }
 
+// usable tells whether a server answered recently.
+func (w *WireGuard) usable() bool {
+	if !w.initOk.Load() || w.runCtx.Err() != nil {
+		return false
+	}
+	state, err := w.device.IpcGet()
+	return err == nil && wireGuardHasSession(state, time.Now())
+}
+
+// rebind keeps the session, a server follows its client to another address.
+func (w *WireGuard) rebind() {
+	if err := w.device.IpcSet("listen_port=0\n"); err != nil {
+		log.Warnln("[WG](%s) failed to replace the socket: %s", w.option.Name, err)
+	}
+	if !w.canRecoverServerAddr() || !w.serverAddrMutex.TryLock() {
+		return
+	}
+	go func() {
+		defer w.serverAddrMutex.Unlock()
+		ctx, cancel := context.WithTimeout(w.runCtx, wireGuardResolveTimeout)
+		defer cancel()
+		w.applyServerAddr(ctx)
+	}()
+}
+
 // Close implements C.ProxyAdapter
 func (w *WireGuard) Close() error {
 	w.runCancel()

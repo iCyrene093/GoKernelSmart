@@ -595,6 +595,9 @@ func (w *Masque) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+// usable is about the adapter, it makes a new tunnel by itself when one ends.
+func (w *Masque) usable() bool { return w.runCtx.Err() == nil }
+
 // IsL3Protocol implements C.ProxyAdapter
 func (w *Masque) IsL3Protocol(metadata *C.Metadata) bool {
 	return true
