@@ -54,6 +54,7 @@ type Snell struct {
 	net.Conn
 	buffer [1]byte
 	reply  bool
+	pooled bool // it was in the pool
 }
 
 func (s *Snell) Read(b []byte) (int, error) {

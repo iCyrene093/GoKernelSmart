@@ -110,6 +110,9 @@ func (p *pool[T]) drain() {
 	}
 }
 
+// Clear evicts the elements of the pool.
+func (p *Pool[T]) Clear() { p.drain() }
+
 // Close evicts the elements of the pool, and all that are put into it later. An owner
 // that is reachable from the factory has to call it: it makes the pool part of a
 // cycle, so that the finalizer never runs.

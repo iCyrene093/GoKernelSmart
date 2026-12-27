@@ -12,8 +12,43 @@ import (
 	"github.com/metacubex/mihomo/transport/shadowsocks/shadowaead"
 )
 
+// staleTimeout is how long the answer on a connection from the pool may take before the
+// others in it are dropped too.
+const staleTimeout = 3 * time.Second
+
 type Pool struct {
 	pool *pool.Pool[*Snell]
+
+	mu      sync.Mutex
+	waiting time.Time // since when no connection from the pool got an answer
+}
+
+// dropStale is called before a connection is taken. When the path of the idle connections
+// died, one request after another would fail to find that out, and new connections work.
+func (p *Pool) dropStale() {
+	p.mu.Lock()
+	stale := !p.waiting.IsZero() && time.Since(p.waiting) >= staleTimeout
+	if stale {
+		p.waiting = time.Time{}
+	}
+	p.mu.Unlock()
+	if stale {
+		p.pool.Clear()
+	}
+}
+
+func (p *Pool) wait() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.waiting.IsZero() {
+		p.waiting = time.Now()
+	}
+}
+
+func (p *Pool) answered() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.waiting = time.Time{}
 }
 
 const (
@@ -27,12 +62,18 @@ func (p *Pool) Get() (net.Conn, error) {
 }
 
 func (p *Pool) GetContext(ctx context.Context) (net.Conn, error) {
+	p.dropStale()
 	elm, err := p.pool.GetContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	return &PoolConn{Snell: elm, pool: p}, nil
+	conn := &PoolConn{Snell: elm, pool: p}
+	if elm.pooled {
+		conn.unanswered.Store(true)
+		p.wait()
+	}
+	return conn, nil
 }
 
 func (p *Pool) Put(conn *Snell) {
@@ -45,6 +86,7 @@ func (p *Pool) Put(conn *Snell) {
 }
 
 func (p *Pool) put(conn *Snell) {
+	conn.pooled = true
 	p.pool.Put(conn)
 }
 
@@ -63,10 +105,14 @@ type PoolConn struct {
 	closeErr           error
 	reusableState      atomic.Int32
 	peerClosed         atomic.Bool
+	unanswered         atomic.Bool // only for one that was in the pool
 }
 
 func (pc *PoolConn) Read(b []byte) (int, error) {
 	n, err := pc.Snell.Read(b)
+	if (n > 0 || err == shadowaead.ErrZeroChunk) && pc.unanswered.CompareAndSwap(true, false) {
+		pc.pool.answered()
+	}
 	if err == shadowaead.ErrZeroChunk {
 		pc.peerClosed.Store(true)
 		return n, io.EOF

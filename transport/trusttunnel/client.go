@@ -438,8 +438,19 @@ func (c *PoolClient) getClient() (*Client, error) {
 
 func (c *PoolClient) retireStalledLocked(now time.Time) {
 	c.retired = slices.DeleteFunc(c.retired, func(t *Client) bool { return t.count.Load() == 0 })
+	var since time.Time // of the latest stream without an answer
+	for _, t := range c.clients {
+		if t.stalled(now) && t.since.After(since) {
+			since = t.since
+		}
+	}
+	if since.IsZero() {
+		return
+	}
 	c.clients = slices.DeleteFunc(c.clients, func(t *Client) bool {
-		if !t.stalled(now) {
+		// The path of those that weren't used after it, or without an answer either, is
+		// most likely dead as well. One after another would take the timeout to find out.
+		if received := t.received(); t.since.After(since) && (received == 0 || received != t.seen) {
 			return false
 		}
 		c.retired = append(c.retired, t)
