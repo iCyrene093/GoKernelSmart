@@ -23,7 +23,7 @@ import (
 
 type Naive struct {
 	*Base
-	client      *naiveproxy.Client
+	client      *sharedClient[*naiveproxy.Client]
 	dialerProxy string
 	uotEnabled  bool
 	uotVersion  uint8
@@ -101,7 +101,6 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 		IdleTimeout:         time.Duration(option.IdleTimeout) * time.Second,
 		TunnelTimeout:       time.Duration(option.TunnelTimeout) * time.Second,
 		RootCAs:             roots,
-		Dialer:              base.dialer,
 		Resolve: func(ctx context.Context, host string) (netip.Addr, error) {
 			return resolveIPWithResolver(ctx, host, prefer, resolver.ProxyServerHostResolver)
 		},
@@ -109,7 +108,16 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 	if echConfig != nil {
 		cfg.ResolveECH = echConfig.GetEncryptedClientHelloConfigList
 	}
-	client, err := naiveproxy.NewClient(cfg)
+	client, err := newSharedClient(func(watch *pathWatch) (*naiveproxy.Client, error) {
+		cfg := cfg
+		switch cfg.Protocol {
+		case "", "https":
+			cfg.Dialer = peerTimeoutDialer{Dialer: base.dialer, watch: watch}
+		default: // http has a connection for each tunnel, and quic moves to a new path itself
+			cfg.Dialer = base.dialer
+		}
+		return naiveproxy.NewClient(cfg)
+	}, (*naiveproxy.Client).Close)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +131,9 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 }
 
 func (n *Naive) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	conn, err := n.client.DialContext(ctx, "tcp", metadata.RemoteAddress())
+	conn, err := n.client.Dial(func(client *naiveproxy.Client) (net.Conn, error) {
+		return client.DialContext(ctx, "tcp", metadata.RemoteAddress())
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +149,9 @@ func (n *Naive) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	}
 
 	target := uot.RequestDestination(n.uotVersion)
-	conn, err := n.client.DialContext(ctx, "tcp", target.String())
+	conn, err := n.client.Dial(func(client *naiveproxy.Client) (net.Conn, error) {
+		return client.DialContext(ctx, "tcp", target.String())
+	})
 	if err != nil {
 		return nil, err
 	}
