@@ -3,6 +3,7 @@ package outbound
 import (
 	"context"
 	"net"
+	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
@@ -104,6 +105,14 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 	// TODO
 	// "TCP Brutal is only supported on Linux-based systems"
 
+	timeout := C.DefaultTCPTimeout
+	if (option.Protocol == "" || option.Protocol == "h2mux") && !option.BrutalOpts.Enabled {
+		// H2mux drops a stream whose response header is not there in time, but some
+		// servers only send it along with the first data of the target. The dial has
+		// its own limit, and a dead connection is found by the watch.
+		timeout = 24 * time.Hour
+	}
+
 	client, err := newSharedClient(func(watch *pathWatch) (*mux.Client, error) {
 		return mux.NewClient(mux.Options{
 			Dialer:         proxydialer.NewSingDialer(peerTimeoutDialer{proxydialer.New(proxy, option.Statistic), watch}),
@@ -113,7 +122,7 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 			MinStreams:     option.MinStreams,
 			MaxStreams:     option.MaxStreams,
 			Padding:        option.Padding,
-			TCPTimeout:     C.DefaultTCPTimeout,
+			TCPTimeout:     timeout,
 			Brutal: mux.BrutalOptions{
 				Enabled:    option.BrutalOpts.Enabled,
 				SendBPS:    utils.StringToBps(option.BrutalOpts.Up),

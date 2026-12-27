@@ -131,6 +131,7 @@ func (h *ListenerHandler) NewConnection(ctx context.Context, conn net.Conn, meta
 	if deadline.NeedAdditionalReadDeadline(conn) {
 		conn = N.NewDeadlineConn(conn) // conn from sing should check NeedAdditionalReadDeadline
 	}
+	conn = wrapH2MuxConn(conn)
 
 	cMetadata := &C.Metadata{
 		NetWork: C.TCP,
