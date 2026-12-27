@@ -190,10 +190,8 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
 		log.Warnln("[Provider] %s not updated for a long time, force refresh", f.Name())
 		f.updateWithLog()
 	}
-	if attempt := f.backoff.Attempt(); attempt > 0 { // f.Update() was failed, decrease the interval from backoff to achieve fast retry
-		if duration := f.backoff.ForAttempt(attempt); duration < initialInterval {
-			initialInterval = duration
-		}
+	if duration := f.retryInterval(); duration < initialInterval {
+		initialInterval = duration
 	}
 
 	timer := time.NewTimer(initialInterval)
@@ -202,17 +200,39 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
 		select {
 		case <-timer.C:
 			f.updateWithLog()
-			interval := f.interval
-			if attempt := f.backoff.Attempt(); attempt > 0 { // f.Update() was failed, decrease the interval from backoff to achieve fast retry
-				if duration := f.backoff.ForAttempt(attempt); duration < interval {
-					interval = duration
-				}
-			}
-			timer.Reset(interval)
+			timer.Reset(f.retryInterval())
 		case <-f.ctx.Done():
 			return
 		}
 	}
+}
+
+// maxFirstRetryInterval limits the wait while there are no contents at all.
+const maxFirstRetryInterval = 5 * time.Minute
+
+// retryInterval returns the time until the next update. It is shorter than the
+// configured interval after f.Update() has failed.
+func (f *Fetcher[V]) retryInterval() time.Duration {
+	interval := f.interval
+	attempt := f.backoff.Attempt()
+	if attempt == 0 {
+		return interval
+	}
+	if duration := f.backoff.ForAttempt(attempt); duration < interval {
+		interval = duration
+	}
+	// The backoff may grow up to a whole interval, which is often a day. Without
+	// any contents the network must not be out of use for that long after it is back.
+	if interval > maxFirstRetryInterval && !f.loaded() {
+		interval = maxFirstRetryInterval
+	}
+	return interval
+}
+
+func (f *Fetcher[V]) loaded() bool {
+	f.loadBufMutex.Lock()
+	defer f.loadBufMutex.Unlock()
+	return f.hash.IsValid()
 }
 
 // retryLoop repeats a failed first download until something could be loaded.
@@ -224,14 +244,11 @@ func (f *Fetcher[V]) retryLoop() {
 		select {
 		case <-timer.C:
 			f.updateWithLog()
-			f.loadBufMutex.Lock()
-			loaded := f.hash.IsValid()
-			f.loadBufMutex.Unlock()
-			if loaded {
+			if f.loaded() {
 				return
 			}
-			if delay *= 2; delay > 5*time.Minute {
-				delay = 5 * time.Minute
+			if delay *= 2; delay > maxFirstRetryInterval {
+				delay = maxFirstRetryInterval
 			}
 			timer.Reset(delay)
 		case <-f.ctx.Done():
