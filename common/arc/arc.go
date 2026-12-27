@@ -4,6 +4,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/clock"
+
 	list "github.com/bahlo/generic-list-go"
 	"github.com/samber/lo"
 )
@@ -81,7 +83,7 @@ func (a *ARC[K, V]) setWithExpire(key K, value V, expires time.Time) {
 	ent, ok := a.cache[key]
 	if !ok {
 		a.len++
-		ent := &entry[K, V]{key: key, value: value, ghost: false, expires: expires.Unix()}
+		ent := &entry[K, V]{key: key, value: value, ghost: false, expires: expires.Add(clock.Offset()).Unix()}
 		a.req(ent)
 		a.cache[key] = ent
 		return
@@ -93,7 +95,7 @@ func (a *ARC[K, V]) setWithExpire(key K, value V, expires time.Time) {
 
 	ent.value = value
 	ent.ghost = false
-	ent.expires = expires.Unix()
+	ent.expires = expires.Add(clock.Offset()).Unix()
 	a.req(ent)
 }
 
@@ -132,7 +134,7 @@ func (a *ARC[K, V]) GetWithExpire(key K) (V, time.Time, bool) {
 		return lo.Empty[V](), time.Time{}, false
 	}
 
-	return ent.value, time.Unix(ent.expires, 0), true
+	return ent.value, time.Unix(ent.expires, 0).Add(-clock.Offset()), true
 }
 
 // Len determines the number of currently cached entries.

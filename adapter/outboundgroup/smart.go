@@ -23,6 +23,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/callback"
+	"github.com/metacubex/mihomo/common/clock"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/common/xsync"
@@ -1893,7 +1894,7 @@ func (s *Smart) suppressConnectionStats(err error) (suppressed, clearRecords boo
 		s.suppressCount.Store(0)
 		return false, false
 	}
-	now := time.Now().Unix()
+	now := clock.Now().Unix()
 	if now-s.suppressLast.Load() > int64(floodWindow.Seconds()) {
 		s.suppressCount.Store(0)
 	}
@@ -2194,7 +2195,7 @@ func (s *Smart) checkBlockedNodes() {
 			continue
 		}
 
-		if state.BlockedUntil > 0 && state.BlockedUntil <= time.Now().Unix() {
+		if state.BlockedUntil > 0 && !state.Blocked(time.Now().Unix()) {
 			s.store.UpdateNodeState(s.Name(), s.configName, nodeName, func(state *smart.NodeState) {
 				state.BlockedUntil = 0
 			})
@@ -2693,7 +2694,7 @@ func (s *Smart) updateNodeRanking() {
 		lastUpdated := rankingWrapper.LastUpdated
 		cacheAge := time.Duration(now-lastUpdated) * time.Second
 
-		if cacheAge < 30*time.Minute {
+		if 0 <= cacheAge && cacheAge < 30*time.Minute { // negative after the clock was set back
 			rankedNodes := make(map[string]bool, len(rankingWrapper.Result))
 			for _, r := range rankingWrapper.Result {
 				rankedNodes[r.Name] = true

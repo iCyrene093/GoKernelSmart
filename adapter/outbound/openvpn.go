@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/metacubex/mihomo/common/clock"
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -487,7 +488,7 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart, silentRestart time
 				return
 			}
 			if silentRestart > 0 {
-				watch.sent(time.Now(), client.SinceReceive())
+				watch.sent(clock.Now(), client.SinceReceive())
 			}
 		}
 	}()
@@ -570,7 +571,7 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart, silentRestart time
 			for {
 				select {
 				case <-ticker.C:
-					if silence := watch.silence(time.Now(), client.SinceReceive()); silence >= silentRestart {
+					if silence := watch.silence(clock.Now(), client.SinceReceive()); silence >= silentRestart {
 						log.Warnln("[OpenVPN](%s) no answer from the server for %s, reconnect", o.name, silence.Round(time.Second))
 						return
 					}

@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/metacubex/mihomo/common/clock"
+
 	M "github.com/metacubex/sing/common/metadata"
 	N "github.com/metacubex/sing/common/network"
 )
@@ -75,7 +77,7 @@ func (c *renewingConn) Read(b []byte) (int, error) {
 
 func (c *renewingConn) Write(b []byte) (int, error) {
 	if c.enabled.Load() && len(b) >= c.minSize {
-		c.sent(time.Now())
+		c.sent(clock.Now())
 	}
 	conn := c.current()
 	n, err := conn.Write(b)
@@ -107,7 +109,7 @@ func (c *renewingConn) renew() {
 	defer cancel()
 	conn, err := c.dial(ctx)
 	if err != nil {
-		c.renewAt.Store(time.Now().Add(renewRetry).UnixNano())
+		c.renewAt.Store(clock.Now().Add(renewRetry).UnixNano())
 		return
 	}
 
@@ -123,7 +125,7 @@ func (c *renewingConn) renew() {
 	if c.interval *= 3; c.interval > renewMaxInterval {
 		c.interval = renewMaxInterval
 	}
-	c.renewAt.Store(time.Now().Add(c.interval).UnixNano())
+	c.renewAt.Store(clock.Now().Add(c.interval).UnixNano())
 	c.mu.Unlock()
 	_ = old.Close()
 }

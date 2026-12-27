@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/common/clock"
 	mihomoOnce "github.com/metacubex/mihomo/common/once"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -74,7 +75,7 @@ func IPInstance() IPReader {
 			// The rules ask for it for every connection. Without the database they
 			// don't match, which is no reason to end the process and all connections.
 			log.Errorln("Can't load MMDB: %s", err.Error())
-			ipRetry.Store(time.Now().Add(ipRetryInterval).UnixNano())
+			ipRetry.Store(clock.Now().Add(ipRetryInterval).UnixNano())
 			return
 		}
 		ipRetry.Store(0)
@@ -87,7 +88,7 @@ func IPInstance() IPReader {
 // LookupCode excludes ReplaceIP from reader selection through the lookup, an
 // update must not unmap the reader in between.
 func LookupCode(ip net.IP) []string {
-	if retry := ipRetry.Load(); retry != 0 && time.Now().UnixNano() >= retry {
+	if retry := ipRetry.Load(); retry != 0 && clock.Now().UnixNano() >= retry {
 		ipMu.Lock()
 		if ipRetry.CompareAndSwap(retry, 0) {
 			ReloadIP() // the file may be there now

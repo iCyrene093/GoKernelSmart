@@ -68,6 +68,15 @@ type StatsRecord struct {
 	CumulRetrans       uint64             `json:"cumul_retrans,omitempty"`
 }
 
+// nodeBlockMax is more than any block of a node lasts. One that ends later was
+// stored before the system clock was set back.
+const nodeBlockMax = 15 * time.Minute
+
+// Blocked reports whether the node is blocked at the given time in unix seconds.
+func (s *NodeState) Blocked(now int64) bool {
+	return s.BlockedUntil > now && s.BlockedUntil <= now+int64(nodeBlockMax/time.Second)
+}
+
 type NodeState struct {
 	Name           string `json:"name"`
 	LastChecked    int64  `json:"last_checked"`

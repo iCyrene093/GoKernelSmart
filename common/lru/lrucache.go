@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/clock"
+
 	list "github.com/bahlo/generic-list-go"
 	"github.com/samber/lo"
 )
@@ -130,7 +132,7 @@ func (c *LruCache[K, V]) GetWithExpire(key K) (V, time.Time, bool) {
 		return lo.Empty[V](), time.Time{}, false
 	}
 
-	return el.value, time.Unix(el.expires, 0), true
+	return el.value, time.Unix(el.expires, 0).Add(-clock.Offset()), true
 }
 
 // Exist returns if key exist in cache but not put item to the head of linked list
@@ -153,9 +155,9 @@ func (c *LruCache[K, V]) Set(key K, value V) {
 func (c *LruCache[K, V]) set(key K, value V) {
 	expires := int64(0)
 	if c.maxAge > 0 {
-		expires = time.Now().Unix() + c.maxAge
+		expires = clock.Now().Unix() + c.maxAge
 	}
-	c.setWithExpire(key, value, time.Unix(expires, 0))
+	c.setWithExpire(key, value, expires)
 }
 
 // SetWithExpire stores any representation of a response for a given key and given expires.
@@ -164,17 +166,18 @@ func (c *LruCache[K, V]) SetWithExpire(key K, value V, expires time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.setWithExpire(key, value, expires)
+	c.setWithExpire(key, value, expires.Add(clock.Offset()).Unix())
 }
 
-func (c *LruCache[K, V]) setWithExpire(key K, value V, expires time.Time) {
+// expires is in seconds of clock.Now
+func (c *LruCache[K, V]) setWithExpire(key K, value V, expires int64) {
 	if le, ok := c.cache[key]; ok {
 		c.lru.MoveToBack(le)
 		e := le.Value
 		e.value = value
-		e.expires = expires.Unix()
+		e.expires = expires
 	} else {
-		e := &entry[K, V]{key: key, value: value, expires: expires.Unix()}
+		e := &entry[K, V]{key: key, value: value, expires: expires}
 		c.cache[key] = c.lru.PushBack(e)
 
 		if c.maxSize > 0 {
@@ -210,7 +213,7 @@ func (c *LruCache[K, V]) get(key K) *entry[K, V] {
 		return nil
 	}
 
-	if !c.staleReturn && c.maxAge > 0 && le.Value.expires <= time.Now().Unix() {
+	if !c.staleReturn && c.maxAge > 0 && le.Value.expires <= clock.Now().Unix() {
 		c.deleteElement(le)
 		c.maybeDeleteOldest()
 
@@ -220,7 +223,7 @@ func (c *LruCache[K, V]) get(key K) *entry[K, V] {
 	c.lru.MoveToBack(le)
 	el := le.Value
 	if c.maxAge > 0 && c.updateAgeOnGet {
-		el.expires = time.Now().Unix() + c.maxAge
+		el.expires = clock.Now().Unix() + c.maxAge
 	}
 	return el
 }
@@ -253,7 +256,7 @@ func (c *LruCache[K, V]) delete(key K) {
 
 func (c *LruCache[K, V]) maybeDeleteOldest() {
 	if !c.staleReturn && c.maxAge > 0 {
-		now := time.Now().Unix()
+		now := clock.Now().Unix()
 		for le := c.lru.Front(); le != nil && le.Value.expires <= now; le = c.lru.Front() {
 			c.deleteElement(le)
 		}
@@ -323,7 +326,7 @@ func (c *LruCache[K, V]) FilterByKeyPrefix(prefix string) map[string]V {
 		// the clock is only read for a cache that can hold stale entries
 		if !c.staleReturn && c.maxAge > 0 {
 			if now == 0 {
-				now = time.Now().Unix()
+				now = clock.Now().Unix()
 			}
 			if le.Value.expires <= now {
 				c.deleteElement(le)

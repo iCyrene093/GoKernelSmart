@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/clock"
 	"github.com/metacubex/mihomo/common/xsync"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -372,7 +373,7 @@ func (s *ExitState) NoteTargetUnanswerable(target, node string, now time.Time) {
 func (s *ExitState) Withhold(target, node string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.refusals.add(target, node, time.Now().UnixNano())
+	s.refusals.add(target, node, clock.Now().UnixNano())
 }
 
 // WithholdSuccess holds a 2xx control until its node's exit answer arrives, so the answer can
@@ -380,19 +381,19 @@ func (s *ExitState) Withhold(target, node string) {
 func (s *ExitState) WithholdSuccess(target, node string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.controls.add(target, node, time.Now().UnixNano())
+	s.controls.add(target, node, clock.Now().UnixNano())
 }
 
 func (s *ExitState) Release(node string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.refusals.take(node, time.Now().UnixNano())
+	return s.refusals.take(node, clock.Now().UnixNano())
 }
 
 func (s *ExitState) ReleaseSuccess(node string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.controls.take(node, time.Now().UnixNano())
+	return s.controls.take(node, clock.Now().UnixNano())
 }
 
 func (s *ExitState) record(node string) *exitRecord {
@@ -1132,16 +1133,16 @@ func (w *ExitWatcher) NoteSuccess(target, node string) bool {
 		}
 	}
 	if region != "" {
-		raise("region", w.regions.NoteSuccess(target, region, identity, now))
+		raise("region", w.regions.NoteSuccess(target, region, identity, clock.Now()))
 	}
 	if w.wantASN != nil && w.wantASN() && asn != "" {
-		raise("asn", w.asns.NoteSuccess(target, asn, identity, now))
+		raise("asn", w.asns.NoteSuccess(target, asn, identity, clock.Now()))
 	}
 	return raised
 }
 
 func (w *ExitWatcher) confirm(target, node string) bool {
-	now := time.Now()
+	now := clock.Now()
 	region, asn, key := w.exitLabel(target, node)
 	identity := w.identity(key, node)
 	raised := false
@@ -1180,7 +1181,7 @@ func (w *ExitWatcher) Suspected(target, node string) bool {
 	if !w.regions.Active() && !w.asns.Active() {
 		return false
 	}
-	now := time.Now()
+	now := clock.Now()
 	region, asn, _ := w.exitLabel(target, node)
 	if region != "" && w.regions.Suspected(target, region, now) {
 		return true
@@ -1195,6 +1196,7 @@ func (w *ExitWatcher) Defer(target, node string, now time.Time, lease time.Durat
 	if !w.regions.Active() && !w.asns.Active() {
 		return false
 	}
+	now = now.Add(clock.Offset()) // like the times in the trackers
 	region, asn, _ := w.exitLabel(target, node)
 	if w.wantASN != nil && w.wantASN() && asn != "" && w.asns.Defer(target, asn, node, now, lease) {
 		return true
@@ -1206,6 +1208,7 @@ func (w *ExitWatcher) Defer(target, node string, now time.Time, lease time.Durat
 }
 
 func (w *ExitWatcher) AllowFallback(target, node string, now time.Time, lease time.Duration) bool {
+	now = now.Add(clock.Offset())
 	region, asn, _ := w.exitLabel(target, node)
 	regionSuspected := region != "" && w.regions.Suspected(target, region, now)
 	asnSuspected := w.wantASN != nil && w.wantASN() && asn != "" && w.asns.Suspected(target, asn, now)

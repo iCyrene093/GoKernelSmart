@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/clock"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -403,7 +404,7 @@ func NoteHostRefusal(config, group, host, node, reason string) bool {
 	if host == "" || node == "" || !hostRefusalEvidence(reason) {
 		return false
 	}
-	now := time.Now()
+	now := clock.Now()
 	nowNano := now.UnixNano()
 
 	hostBackoffTable.mu.Lock()
@@ -460,7 +461,7 @@ func HostBackedOff(config, group, host string) bool {
 	if host == "" {
 		return false
 	}
-	nowNano := time.Now().UnixNano()
+	nowNano := clock.Now().UnixNano()
 	hostBackoffTable.mu.RLock()
 	defer hostBackoffTable.mu.RUnlock()
 	return hostBackoffTable.entries[hostBackoffKey{config: config, group: group, host: host}].until > nowNano

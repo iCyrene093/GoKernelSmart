@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/common/clock"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/component/iface/anet"
 
@@ -123,7 +124,7 @@ func ResolveInterface(name string) (*Interface, error) {
 	iface, ok := ifaces[name]
 	if !ok {
 		// it may have appeared since the cache was filled
-		now := time.Now().UnixNano()
+		now := clock.Now().UnixNano()
 		if last := lastMiss.Load(); now-last < int64(missInterval) || !lastMiss.CompareAndSwap(last, now) {
 			return nil, ErrIfaceNotFound
 		}

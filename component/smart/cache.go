@@ -198,7 +198,7 @@ func (s *Store) UpdateBlockedNodesCache(group, config string, updates map[string
 		if state == nil {
 			continue
 		}
-		if state.BlockedUntil > 0 && state.BlockedUntil > now {
+		if state.Blocked(now) {
 			newBlocked[node] = true
 		} else {
 			delete(newBlocked, node)
@@ -220,7 +220,7 @@ func (s *Store) loadBlockedNodes(group, config string) map[string]bool {
 	for nodeName, data := range stateData {
 		var state NodeState
 		if json.Unmarshal(data, &state) == nil {
-			if state.BlockedUntil > 0 && state.BlockedUntil > now {
+			if state.Blocked(now) {
 				blockedNodes[nodeName] = true
 			}
 		}
