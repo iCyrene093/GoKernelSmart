@@ -14,8 +14,6 @@ import (
 	"github.com/metacubex/mihomo/component/smart/lightgbm"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
-
-	"github.com/vernesong/leaves"
 )
 
 var (
@@ -76,7 +74,7 @@ func UpdateLgbmModel() (err error) {
 		return fmt.Errorf("failed to write temp file: %w", err)
 	}
 
-	_, err = leaves.LGEnsembleFromFile(tmpPath, false)
+	_, err = lightgbm.LoadEnsemble(tmpPath)
 	if err != nil {
 		return fmt.Errorf("invalid LightGBM model file: %s", err)
 	}
@@ -136,9 +134,9 @@ func RegisterLgbmUpdater() {
 		defer ticker.Stop()
 
 		lastUpdate, err := getLgbmModelUpdateTime()
-		if err != nil {
-			log.Errorln("[Smart] Get LightGBM model update time error: %s", err.Error())
-			return
+		if err != nil { // still being downloaded
+			log.Warnln("[Smart] Get LightGBM model update time error: %s", err.Error())
+			lastUpdate = time.Now()
 		}
 
 		log.Infoln("[Smart] last update time %s", lastUpdate)
@@ -146,7 +144,6 @@ func RegisterLgbmUpdater() {
 			log.Infoln("[Smart] Model has not been updated for %v, update now", time.Duration(lgbmUpdateInterval)*time.Hour)
 			if err := UpdateLgbmModelDatabase(); err != nil {
 				log.Errorln("[Smart] Failed to update LightGBM model: %s", err.Error())
-				return
 			}
 		}
 

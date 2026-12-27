@@ -580,7 +580,7 @@ func (m *WeightModel) loadModel(path string) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
-	model, err := leaves.LGEnsembleFromFile(path, false)
+	model, err := LoadEnsemble(path)
 	if err != nil {
 		return fmt.Errorf("failed to load binary model: %v", err)
 	}

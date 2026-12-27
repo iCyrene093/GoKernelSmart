@@ -233,9 +233,9 @@ func RegisterGeoUpdater() {
 		defer ticker.Stop()
 
 		lastUpdate, err := getUpdateTime()
-		if err != nil {
-			log.Errorln("[GEO] Get GEO database update time error: %s", err.Error())
-			return
+		if err != nil { // still being downloaded
+			log.Warnln("[GEO] Get GEO database update time error: %s", err.Error())
+			lastUpdate = time.Now()
 		}
 
 		log.Infoln("[GEO] last update time %s", lastUpdate)

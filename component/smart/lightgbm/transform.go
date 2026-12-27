@@ -113,12 +113,10 @@ func LoadTransformsFromModel(modelPath string) (*FeatureTransforms, error) {
 		}, nil
 	}
 
-	endIdx := strings.Index(content, endMarker)
-	if endIdx == -1 {
+	transformsContent, _, found := strings.Cut(content[startIdx+len(startMarker):], endMarker)
+	if !found {
 		return nil, fmt.Errorf("found transforms start marker but no end marker")
 	}
-
-	transformsContent := content[startIdx+len(startMarker) : endIdx]
 
 	featureTransforms, err := parseTransformsContent(transformsContent)
 	if err != nil {
