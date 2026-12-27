@@ -282,3 +282,67 @@ func TestMasqueRecovery(t *testing.T) {
 		require.Less(t, recoveryTime(m, 20*time.Second), 3*time.Second)
 	})
 }
+
+// A reload makes a second adapter. Sessions of the first one must go on, on one tunnel.
+func TestMasqueReload(t *testing.T) {
+	for _, network := range []string{"", "h3-l4proxy"} {
+		t.Run("network "+network, func(t *testing.T) {
+			server := newMasqueTestServer(t)
+			m := newTestMasque(t, server.addr, server.pubKey, network)
+			adapter := func() C.ProxyAdapter {
+				next, err := NewMasque(m.option)
+				require.NoError(t, err)
+				return NewSharedTunnelAdapter(next, t.Name())
+			}
+			dst := netip.MustParseAddrPort("10.1.2.3:4000")
+			current := adapter()
+			open := func() func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if network != "" {
+					conn, err := current.DialContext(ctx, &C.Metadata{NetWork: C.TCP, DstIP: dst.Addr(), DstPort: dst.Port()})
+					require.NoError(t, err)
+					t.Cleanup(func() { _ = conn.Close() })
+					return func() {
+						_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+						_, err := conn.Write([]byte("x"))
+						require.NoError(t, err)
+						_, err = conn.Read(make([]byte, 1))
+						require.NoError(t, err)
+					}
+				}
+				pc, err := current.ListenPacketContext(ctx, &C.Metadata{NetWork: C.UDP, DstIP: dst.Addr(), DstPort: dst.Port()})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = pc.Close() })
+				return func() {
+					_ = pc.SetDeadline(time.Now().Add(3 * time.Second))
+					_, err := pc.WriteTo(make([]byte, 100), net.UDPAddrFromAddrPort(dst))
+					require.NoError(t, err)
+					_, _, err = pc.ReadFrom(make([]byte, 2000))
+					require.NoError(t, err)
+				}
+			}
+			var sessions []func()
+			for i := 0; i < 4; i++ {
+				sessions = append(sessions, open())
+				for _, echo := range sessions {
+					echo()
+				}
+				next := adapter()
+				former := current
+				current = next
+				sessions = append(sessions, open())
+				require.NoError(t, former.Close())
+				for _, echo := range sessions {
+					echo()
+				}
+			}
+			server.mu.Lock()
+			if network == "" {
+				require.Len(t, server.conns, 1)
+			}
+			server.mu.Unlock()
+			require.NoError(t, current.Close())
+		})
+	}
+}
