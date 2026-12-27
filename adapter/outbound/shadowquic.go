@@ -198,6 +198,7 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
 					return nil, err
 				}
 				watch.watchPackets(func() uint64 { return quicConn.ConnectionStats().PacketsReceived })
+				watch.watchBytes(func() uint64 { return quicConn.ConnectionStats().BytesReceived })
 				return quicConn, nil
 			},
 		}), nil

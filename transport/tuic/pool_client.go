@@ -21,6 +21,9 @@ type pooledClient struct {
 	Client
 	seen  uint64    // packets received at since
 	since time.Time // of the first stream that saw no other packet
+
+	watch   N.StarvedWatch
+	starved bool // new streams avoid it from now on
 }
 
 // use is called for each new stream.
@@ -36,7 +39,7 @@ func (c *pooledClient) use(now time.Time) {
 // notice, and a new connection would work meanwhile.
 func (c *pooledClient) stalled(now time.Time) bool {
 	received := c.PacketsReceived() // 0 without a connection, there is nothing to replace then
-	return received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
+	return c.starved || received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
 }
 
 type PoolClient struct {
@@ -48,6 +51,7 @@ type PoolClient struct {
 	tcpClientsMutex sync.Mutex
 	udpClients      list.List[*pooledClient]
 	udpClientsMutex sync.Mutex
+	starvedLimit    N.StarvedLimit
 	closed          bool // guarded by both mutexes
 }
 
@@ -126,7 +130,7 @@ func (t *PoolClient) newClient(udp bool) (client Client, err error) {
 		client = NewClientV5(t.newClientOptionV5, udp, t.dialFn)
 	}
 
-	pooled := &pooledClient{Client: client}
+	pooled := &pooledClient{Client: client, watch: t.starvedLimit.Watch()}
 	pooled.use(time.Now())
 	clients.PushFront(pooled)
 	return client, nil
@@ -163,7 +167,11 @@ func (t *PoolClient) getClient(udp bool) (Client, error) {
 		}
 		for it := clients.Front(); it != nil; {
 			client := it.Value
-			if client != bestClient && client.OpenStreams() == 0 && now.Sub(client.LastVisited()) > 30*time.Minute {
+			idle := 30 * time.Minute
+			if client.starved {
+				idle = time.Minute
+			}
+			if client != bestClient && client.OpenStreams() == 0 && now.Sub(client.LastVisited()) > idle {
 				client.Close()
 				next := it.Next()
 				clients.Remove(it)
@@ -171,6 +179,10 @@ func (t *PoolClient) getClient(udp bool) (Client, error) {
 				continue
 			}
 			it = it.Next()
+		}
+		if bestClient != nil && !udp && bestClient.watch.Open(now, bestClient.BytesReceived()) {
+			bestClient.starved = true
+			bestClient = nil
 		}
 		if bestClient != nil {
 			bestClient.use(now)

@@ -31,6 +31,8 @@ type sharedClient[T any] struct {
 	make  func(watch *pathWatch) (T, error)
 	close func(T) error
 
+	starved N.StarvedLimit
+
 	mu      sync.Mutex
 	current *clientLease[T]
 	retired map[*clientLease[T]]struct{}
@@ -57,6 +59,7 @@ func newSharedClient[T any](make func(watch *pathWatch) (T, error), close func(T
 
 func (s *sharedClient[T]) newLease() (*clientLease[T], error) {
 	lease := &clientLease[T]{}
+	lease.watch.starved = s.starved.Watch()
 	client, err := s.make(&lease.watch)
 	if err != nil {
 		return nil, err
@@ -65,7 +68,7 @@ func (s *sharedClient[T]) newLease() (*clientLease[T], error) {
 	return lease, nil
 }
 
-func (s *sharedClient[T]) acquire() (*clientLease[T], error) {
+func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
 	var unused *clientLease[T]
 	defer func() {
 		if unused != nil {
@@ -78,7 +81,12 @@ func (s *sharedClient[T]) acquire() (*clientLease[T], error) {
 	if s.closed {
 		return nil, net.ErrClosed
 	}
-	if s.current.watch.stalled(time.Now()) && len(s.retired) < maxRetiredClients {
+	now := time.Now()
+	stalled := s.current.watch.stalled(now)
+	if !packets && s.current.watch.starving(now) { // one of a few packets is fine with little
+		stalled = true
+	}
+	if stalled && len(s.retired) < maxRetiredClients {
 		lease, err := s.newLease()
 		if err != nil {
 			return nil, err
@@ -126,7 +134,7 @@ func (s *sharedClient[T]) Close() error {
 
 // Dial opens a stream with dial. The client is in use until the stream is closed.
 func (s *sharedClient[T]) Dial(dial func(client T) (net.Conn, error)) (net.Conn, error) {
-	lease, err := s.acquire()
+	lease, err := s.acquire(false)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +148,7 @@ func (s *sharedClient[T]) Dial(dial func(client T) (net.Conn, error)) (net.Conn,
 
 // ListenPacket is Dial for packets.
 func (s *sharedClient[T]) ListenPacket(listen func(client T) (net.PacketConn, error)) (net.PacketConn, error) {
-	lease, err := s.acquire()
+	lease, err := s.acquire(true)
 	if err != nil {
 		return nil, err
 	}
@@ -191,6 +199,8 @@ type pathWatch struct {
 	since        time.Time     // of the first stream that saw no progress
 	received     func() uint64 // packets, by the latest QUIC connection
 	lastReceived uint64
+	bytes        func() uint64 // received by the same connection
+	starved      N.StarvedWatch
 	conns        map[*connActivity]struct{} // see watchMuxConn
 }
 
@@ -247,6 +257,7 @@ func (w *pathWatch) stalled(now time.Time) bool {
 
 func (w *pathWatch) watchQUIC(conn *quic.Conn) {
 	w.watchPackets(func() uint64 { return conn.ConnectionStats().PacketsReceived })
+	w.watchBytes(func() uint64 { return conn.ConnectionStats().BytesReceived })
 }
 
 func (w *pathWatch) watchPackets(received func() uint64) {
@@ -254,6 +265,19 @@ func (w *pathWatch) watchPackets(received func() uint64) {
 	defer w.mu.Unlock()
 	w.received, w.lastReceived = received, 0
 	w.progress.Add(1)
+}
+
+func (w *pathWatch) watchBytes(received func() uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.bytes = received
+}
+
+// starving is called for each new stream that is not for packets.
+func (w *pathWatch) starving(now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.bytes != nil && w.starved.Open(now, w.bytes())
 }
 
 func (w *pathWatch) watchConn(conn net.Conn) net.Conn {

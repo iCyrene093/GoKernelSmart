@@ -18,6 +18,7 @@ type fakeClient struct {
 }
 
 func (c *fakeClient) PacketsReceived() uint64    { return uint64(c.received) }
+func (c *fakeClient) BytesReceived() uint64      { return uint64(c.received) * 1500 }
 func (c *fakeClient) OpenStreams() int64         { return int64(c.streams) }
 func (c *fakeClient) LastVisited() time.Time     { return c.visited }
 func (c *fakeClient) SetLastVisited(t time.Time) { c.visited = t }

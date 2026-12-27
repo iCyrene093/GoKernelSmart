@@ -60,6 +60,13 @@ func (t *clientImpl) PacketsReceived() uint64 {
 	return 0
 }
 
+func (t *clientImpl) BytesReceived() uint64 {
+	if quicConn := t.statsConn.Load(); quicConn != nil {
+		return quicConn.ConnectionStats().BytesReceived
+	}
+	return 0
+}
+
 func (t *clientImpl) LastVisited() time.Time {
 	return t.lastVisited.Load()
 }

@@ -25,6 +25,7 @@ type Client interface {
 	ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error)
 	OpenStreams() int64
 	PacketsReceived() uint64 // 0 without a connection
+	BytesReceived() uint64   // the same
 	LastVisited() time.Time
 	SetLastVisited(last time.Time)
 	Close()
