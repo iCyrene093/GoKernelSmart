@@ -55,6 +55,7 @@ type Resolver struct {
 	networkMu  sync.RWMutex
 	generation uint64
 	resets     int
+	late       map[string][]*lateLookup // oldest first, those that wait for the main servers
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -222,9 +223,10 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 			}
 			cancel()
 			if cache {
-				r.networkMu.RLock()
-				defer r.networkMu.RUnlock()
+				r.networkMu.Lock()
+				defer r.networkMu.Unlock()
 				if generation == r.generation && r.resets == 0 {
+					r.supersede(q.String(), nil)
 					putMsgToCache(r.cache, q, result)
 				}
 			}
@@ -283,9 +285,37 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	return
 }
 
+// lateLookup is one that gave an answer for now and waits for the main servers.
+type lateLookup struct {
+	superseded bool // a later lookup of the name got its answer
+}
+
+// supersede is called with networkMu held for each answer that isn't just for now. The lookups
+// that started before by must not store theirs anymore, all of them if by is nil. The cache
+// itself doesn't tell: the newer answer may be gone from there already.
+func (r *Resolver) supersede(key string, by *lateLookup) {
+	lookups := r.late[key]
+	for len(lookups) > 0 && lookups[0] != by {
+		lookups[0].superseded = true
+		lookups = lookups[1:]
+	}
+	r.setLate(key, lookups)
+}
+
+func (r *Resolver) setLate(key string, lookups []*lateLookup) {
+	if len(lookups) == 0 {
+		delete(r.late, key)
+		return
+	}
+	if r.late == nil {
+		r.late = make(map[string][]*lateLookup)
+	}
+	r.late[key] = lookups
+}
+
 // storeUnconfirmed caches an answer without a record that only the fallback servers gave, and
-// what late returns once the main servers are done. It must be the only one to store something
-// for q until it returns, but a later lookup may be faster than late.
+// what late returns once the main servers are done. Another lookup of the name can only start
+// after it returned, but may be done before late.
 func (r *Resolver) storeUnconfirmed(q D.Question, msg *D.Msg, generation uint64, late func() *D.Msg, done func()) {
 	r.networkMu.Lock()
 	defer r.networkMu.Unlock()
@@ -293,29 +323,33 @@ func (r *Resolver) storeUnconfirmed(q D.Question, msg *D.Msg, generation uint64,
 		done()
 		return
 	}
+	key := q.String()
 	// Even an expired address is better than none until the main servers are done.
-	cached, expires, _ := r.cache.GetWithExpire(q.String())
+	cached, _, _ := r.cache.GetWithExpire(key)
 	keep := cached != nil && hasRecord(cached, q.Qtype)
 	if !keep {
 		putMsgToCache(r.cache, q, msg)
-		cached, _, _ = r.cache.GetWithExpire(q.String())
 	}
+	self := &lateLookup{}
+	r.setLate(key, append(r.late[key], self))
 	go func() {
 		defer done()
 		confirmed := late()
-		r.networkMu.Lock() // nothing may be stored between the check and our answer
+		r.networkMu.Lock()
 		defer r.networkMu.Unlock()
-		if generation != r.generation || r.resets != 0 {
+		if self.superseded { // not in r.late anymore
 			return
 		}
-		// Each stored message is another copy, so this is one from a later lookup, or it was flushed.
-		if current, _, _ := r.cache.GetWithExpire(q.String()); current != cached {
-			return
-		}
-		if confirmed != nil {
+		current := generation == r.generation && r.resets == 0
+		if current && confirmed != nil {
+			r.supersede(key, self)
 			putMsgToCache(r.cache, q, confirmed)
-		} else if keep && expires.Before(time.Now()) {
-			putMsgToCache(r.cache, q, msg)
+		}
+		r.setLate(key, lo.Without(r.late[key], self))
+		if current && confirmed == nil && keep {
+			if cached, expires, _ := r.cache.GetWithExpire(key); cached != nil && hasRecord(cached, q.Qtype) && expires.Before(time.Now()) {
+				putMsgToCache(r.cache, q, msg)
+			}
 		}
 	}()
 }
@@ -413,9 +447,14 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, late f
 	}
 
 	qType := m.Question[0].Qtype
+	// the main servers know that there is no record, an error like FORMERR or NOTIMP doesn't tell
+	confirms := func(mainRes *result) bool {
+		return mainRes.Error == nil && !hasRecord(mainRes.Msg, qType) &&
+			(mainRes.Msg.Rcode == D.RcodeSuccess || mainRes.Msg.Rcode == D.RcodeNameError)
+	}
 	// the main servers have answered, but not with something to use
 	rejected := func(mainRes, res *result) (*D.Msg, func() *D.Msg, error) {
-		if res.Error == nil && !hasRecord(res.Msg, qType) && (mainRes.Error != nil || hasRecord(mainRes.Msg, qType)) {
+		if res.Error == nil && !hasRecord(res.Msg, qType) && !confirms(mainRes) {
 			limitMsgTTL(res.Msg, noDataTTL)
 			return res.Msg, func() *D.Msg { return nil }, nil
 		}
@@ -471,7 +510,7 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, late f
 				if accept(mainRes) {
 					return mainRes.Msg
 				}
-				if mainRes.Error == nil && !hasRecord(mainRes.Msg, qType) {
+				if confirms(mainRes) {
 					return confirmed
 				}
 				return nil
@@ -530,6 +569,9 @@ func (r *Resolver) Invalid() bool {
 
 func (r *Resolver) ClearCache() {
 	if r != nil && r.cache != nil {
+		r.networkMu.Lock()
+		defer r.networkMu.Unlock()
+		r.generation++ // lookups from before must not fill it again
 		r.cache.Clear()
 	}
 }

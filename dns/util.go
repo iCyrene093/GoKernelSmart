@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/picker"
@@ -445,6 +446,7 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
 	defer fast.Close()
 	domain := msgToDomain(m)
 	_, qTypeStr := msgToQtype(m)
+	var unusable atomic.Pointer[D.Msg]
 	for _, client := range clients {
 		client := client // shadow define client to ensure the value captured by the closure will not be changed in the next loop
 		fast.Go(func() (*D.Msg, error) {
@@ -454,6 +456,11 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
 				return nil, err
 			} else if m.Rcode == D.RcodeServerFailure || m.Rcode == D.RcodeRefused {
 				return nil, errors.New("server failure: " + D.RcodeToString[m.Rcode])
+			} else if m.Rcode != D.RcodeSuccess && m.Rcode != D.RcodeNameError {
+				// FORMERR, NOTIMP and so on tell about the server, not the name. Another one may
+				// know it, but the client may need to see this if none does.
+				unusable.CompareAndSwap(nil, m)
+				return nil, errors.New("server failure: " + D.RcodeToString[m.Rcode])
 			}
 			log.Debugln("[DNS] %s --> %s from %s", domain, msgToLogString(m), client.Address())
 			return m, nil
@@ -461,6 +468,9 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
 	}
 
 	msg = fast.Wait()
+	if msg == nil {
+		msg = unusable.Load()
+	}
 	if msg == nil {
 		err = errors.New("all DNS requests failed")
 		if fErr := fast.Error(); fErr != nil {

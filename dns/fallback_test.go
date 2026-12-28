@@ -23,6 +23,7 @@ type slowClient struct {
 	noData   bool
 	nxDomain bool // with a SOA record
 	noSOA    bool
+	rcode    int
 	err      error
 }
 
@@ -42,6 +43,10 @@ func (c *slowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 	}
 	r := new(D.Msg)
 	r.SetReply(m)
+	if c.rcode != 0 {
+		r.Rcode = c.rcode
+		return r, nil
+	}
 	if c.noData || c.nxDomain {
 		if c.nxDomain {
 			r.Rcode = D.RcodeNameError
@@ -167,17 +172,22 @@ func TestFallbackNoDataIsReplacedByLateMain(t *testing.T) {
 		ip       string        // cached in the end, none for no record
 		ttl      time.Duration // at most
 	}{
-		"main is late":            {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{noData: true}, false, "192.0.2.1", time.Minute},
-		"both are late":           {&slowClient{delay: 4200 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{noData: true, delay: 3500 * time.Millisecond}, false, "192.0.2.1", time.Minute},
-		"main confirms late":      {&slowClient{delay: 3500 * time.Millisecond, noData: true}, &slowClient{noData: true}, false, "", 10 * time.Minute},
-		"main is polluted late":   {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.66"}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
-		"network changed":         {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{noData: true}, true, "", noDataTTL * time.Second},
-		"main fails at once":      {&slowClient{err: errors.New("fail")}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
-		"main fails after a time": {&slowClient{err: errors.New("fail"), delay: 2500 * time.Millisecond}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
-		"fails, fallback is slow": {&slowClient{err: errors.New("fail"), delay: 2500 * time.Millisecond}, &slowClient{noData: true, delay: 2800 * time.Millisecond}, false, "", noDataTTL * time.Second},
-		"main is polluted":        {&slowClient{ip: "192.0.2.66"}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
-		"polluted after a time":   {&slowClient{ip: "192.0.2.66", delay: 2500 * time.Millisecond}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
-		"fails, unknown name":     {&slowClient{err: errors.New("fail")}, &slowClient{nxDomain: true}, false, "", noDataTTL * time.Second},
+		"main is late":             {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{noData: true}, false, "192.0.2.1", time.Minute},
+		"both are late":            {&slowClient{delay: 4200 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{noData: true, delay: 3500 * time.Millisecond}, false, "192.0.2.1", time.Minute},
+		"main confirms late":       {&slowClient{delay: 3500 * time.Millisecond, noData: true}, &slowClient{noData: true}, false, "", 10 * time.Minute},
+		"main is polluted late":    {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.66"}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"network changed":          {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{noData: true}, true, "", noDataTTL * time.Second},
+		"main fails at once":       {&slowClient{err: errors.New("fail")}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"main fails after a time":  {&slowClient{err: errors.New("fail"), delay: 2500 * time.Millisecond}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"fails, fallback is slow":  {&slowClient{err: errors.New("fail"), delay: 2500 * time.Millisecond}, &slowClient{noData: true, delay: 2800 * time.Millisecond}, false, "", noDataTTL * time.Second},
+		"main is polluted":         {&slowClient{ip: "192.0.2.66"}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"polluted after a time":    {&slowClient{ip: "192.0.2.66", delay: 2500 * time.Millisecond}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"main can't parse it":      {&slowClient{rcode: D.RcodeFormatError}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"main doesn't support it":  {&slowClient{rcode: D.RcodeNotImplemented}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"unsupported after a time": {&slowClient{rcode: D.RcodeNotImplemented, delay: 2500 * time.Millisecond}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"unsupported late":         {&slowClient{rcode: D.RcodeNotImplemented, delay: 3500 * time.Millisecond}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"main knows no such name":  {&slowClient{nxDomain: true}, &slowClient{noData: true}, false, "", 10 * time.Minute},
+		"fails, unknown name":      {&slowClient{err: errors.New("fail")}, &slowClient{nxDomain: true}, false, "", noDataTTL * time.Second},
 	} {
 		tt := tt
 		t.Run(name, func(t *testing.T) {
@@ -191,7 +201,9 @@ func TestFallbackNoDataIsReplacedByLateMain(t *testing.T) {
 			require.Less(t, time.Since(start), 4*time.Second)
 			require.Empty(t, msg.Answer)
 			for _, rr := range msg.Ns {
-				require.LessOrEqual(t, rr.Header().Ttl, uint32(noDataTTL))
+				if !tt.main.nxDomain { // that confirms it at once
+					require.LessOrEqual(t, rr.Header().Ttl, uint32(noDataTTL))
+				}
 			}
 			if tt.reset {
 				r.ResetConnection()
@@ -304,6 +316,51 @@ func TestFallbackLateMainKeepsNewerAnswer(t *testing.T) {
 					require.Greater(t, time.Until(expires), 10*time.Second)
 				})
 			}
+		}
+	}
+}
+
+// Without a SOA record nothing is cached at first, which looks the same as a later address that
+// is gone again.
+func TestFallbackLateMainAfterCacheIsEmptied(t *testing.T) {
+	for name, tt := range map[string]struct {
+		size  int
+		empty func(r *Resolver)
+	}{
+		"flushed": {0, func(r *Resolver) { r.ClearCache() }},
+		"evicted": {1, func(r *Resolver) {
+			other := new(D.Msg)
+			other.SetQuestion("other.example.", D.TypeA)
+			msg, _ := (&slowClient{ip: "192.0.2.3"}).ExchangeContext(context.Background(), other)
+			putMsgToCache(r.cache, other.Question[0], msg)
+		}},
+	} {
+		tt := tt
+		for _, second := range []bool{false, true} { // whether another lookup was done before
+			second := second
+			if !second && tt.size != 0 {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/second=%t", name, second), func(t *testing.T) {
+				t.Parallel()
+				main := &scriptedClient{answers: []*slowClient{{delay: 4 * time.Second, ip: "192.0.2.1"}, {ip: "192.0.2.2"}}}
+				r := &Resolver{main: []dnsClient{main}, fallback: []dnsClient{&slowClient{noData: true, noSOA: true}}, cache: Config{CacheMaxSize: tt.size}.newCache()}
+				query := new(D.Msg)
+				query.SetQuestion("host.example.", D.TypeA)
+				_, err := r.ExchangeContext(context.Background(), query.Copy())
+				require.NoError(t, err)
+				if second {
+					msg, err := r.ExchangeContext(context.Background(), query.Copy())
+					require.NoError(t, err)
+					require.Equal(t, "192.0.2.2", msgToIP(msg)[0].String())
+				}
+				tt.empty(r)
+				_, _, hit := getMsgFromCache(r.cache, query.Question[0])
+				require.False(t, hit)
+				time.Sleep(1500 * time.Millisecond)
+				_, _, hit = getMsgFromCache(r.cache, query.Question[0])
+				require.False(t, hit, "an old answer was cached")
+			})
 		}
 	}
 }
