@@ -15,9 +15,10 @@ import (
 )
 
 type slowClient struct {
-	delay time.Duration
-	ip    string // none for NXDOMAIN
-	err   error
+	delay  time.Duration
+	ip     string // none for NXDOMAIN unless noData is set
+	noData bool
+	err    error
 }
 
 func (c *slowClient) Address() string  { return "slow" }
@@ -33,10 +34,12 @@ func (c *slowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 	}
 	r := new(D.Msg)
 	r.SetReply(m)
-	if c.ip == "" {
+	if c.noData {
+		r.Ns = []D.RR{&D.SOA{Hdr: D.RR_Header{Name: "example.", Rrtype: D.TypeSOA, Class: D.ClassINET, Ttl: 600}, Minttl: 600}}
+	} else if c.ip == "" {
 		r.Rcode = D.RcodeNameError
 	} else {
-		r.Answer = []D.RR{&D.A{Hdr: D.RR_Header{Name: m.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET}, A: net.ParseIP(c.ip)}}
+		r.Answer = []D.RR{&D.A{Hdr: D.RR_Header{Name: m.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60}, A: net.ParseIP(c.ip)}}
 	}
 	return r, nil
 }
@@ -86,5 +89,29 @@ func TestFallbackWhenMainIsSilent(t *testing.T) {
 				require.Equal(t, tt.ip, msgToIP(msg)[0].String())
 			})
 		}
+	}
+}
+
+// A negative fallback can otherwise hide the main address for the entire SOA TTL.
+func TestFallbackNoDataWaitsForMain(t *testing.T) {
+	for name, lazy := range map[string]bool{"lazy": true, "parallel": false} {
+		lazy := lazy
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			main := &slowClient{delay: mainPatience + 500*time.Millisecond, ip: "192.0.2.1"}
+			r := &Resolver{
+				main:              []dnsClient{main},
+				fallback:          []dnsClient{&slowClient{noData: true}},
+				fallbackLazyQuery: lazy,
+				cache:             Config{}.newCache(),
+			}
+			ips, err := r.LookupIPv4(context.Background(), "host.example")
+			require.NoError(t, err)
+			require.Equal(t, []netip.Addr{netip.MustParseAddr(main.ip)}, ips)
+			q := D.Question{Name: "host.example.", Qtype: D.TypeA, Qclass: D.ClassINET}
+			cached, _, hit := getMsgFromCache(r.cache, q)
+			require.True(t, hit)
+			require.Equal(t, ips, msgToIP(cached))
+		})
 	}
 }

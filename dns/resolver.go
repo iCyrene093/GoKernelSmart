@@ -372,9 +372,14 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 			}
 			return res.Msg, res.Error
 		case res = <-fallbackMsg:
-			// they may not know names that the main servers do
-			if res.Error == nil && res.Msg.Rcode != D.RcodeNameError {
-				return res.Msg, res.Error
+			// A fallback can return NOERROR with no matching record.
+			// Keep that answer only in case the main servers fail.
+			if res.Error == nil && res.Msg.Rcode == D.RcodeSuccess {
+				for _, rr := range res.Msg.Answer {
+					if rr.Header().Rrtype == m.Question[0].Qtype {
+						return res.Msg, nil
+					}
+				}
 			}
 			fallbackMsg = nil
 		}
