@@ -152,6 +152,38 @@ func TestSharedClientReplacesStalled(t *testing.T) {
 	assert.Equal(t, 1, current.closed, "without streams it is closed at once")
 }
 
+// The session of an application that gets no answer is opened again after a while.
+func TestSharedClientReplacesUnanswered(t *testing.T) {
+	for _, answered := range []bool{false, true} {
+		s, clients := newTestSharedClient(t)
+		dial := func() *leasedConn {
+			conn, err := s.Dial(func(c *testClient) (net.Conn, error) {
+				left, right := net.Pipe()
+				go func() { _, _ = io.Copy(io.Discard, right) }()
+				c.watch.progress.CompareAndSwap(0, 1)
+				return left, nil
+			})
+			require.NoError(t, err)
+			return conn.(*leasedConn)
+		}
+		conn := dial()
+		s.current.watch.progress.Add(1) // the session worked
+		_, err := conn.Write([]byte("x"))
+		require.NoError(t, err)
+		conn.silence.since = conn.silence.since.Add(-stallTimeout)
+		if answered {
+			s.current.watch.progress.Add(1)
+		}
+		require.NoError(t, conn.Close())
+		_ = dial().Close()
+		if answered {
+			require.Len(t, *clients, 1)
+		} else {
+			require.Len(t, *clients, 2)
+		}
+	}
+}
+
 func TestSharedClientLimit(t *testing.T) {
 	s, clients := newTestSharedClient(t)
 	for i := 0; i < 2*maxRetiredClients; i++ {

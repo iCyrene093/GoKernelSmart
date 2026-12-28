@@ -9,6 +9,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 
 	"github.com/metacubex/quic-go"
+	"github.com/metacubex/sing/common/buf"
 )
 
 const (
@@ -152,7 +153,7 @@ func (s *sharedClient[T]) dial(packets bool, dial func(client T) (net.Conn, erro
 		s.release(lease)
 		return nil, err
 	}
-	return &leasedConn{ExtendedConn: N.NewExtendedConn(conn), release: func() { s.release(lease) }}, nil
+	return &leasedConn{ExtendedConn: N.NewExtendedConn(conn), silence: silence{watch: &lease.watch}, release: func() { s.release(lease) }}, nil
 }
 
 // ListenPacket is Dial for packets.
@@ -166,17 +167,66 @@ func (s *sharedClient[T]) ListenPacket(listen func(client T) (net.PacketConn, er
 		s.release(lease)
 		return nil, err
 	}
-	return &leasedPacketConn{EnhancePacketConn: N.NewEnhancePacketConn(conn), release: func() { s.release(lease) }}, nil
+	return &leasedPacketConn{EnhancePacketConn: N.NewEnhancePacketConn(conn), silence: silence{watch: &lease.watch}, release: func() { s.release(lease) }}, nil
+}
+
+// silence finds out that nothing arrived on the client since a stream sent something. It
+// tells the watch when the stream is closed: the only UDP session of an application gets
+// opened again after a while without an answer, and this one stream would otherwise be
+// the first that the watch sees without progress.
+type silence struct {
+	watch *pathWatch
+
+	mu      sync.Mutex
+	sampled time.Time
+	seen    uint64    // the progress at since
+	since   time.Time // of the first write that saw no progress
+}
+
+func (s *silence) sent() {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.Sub(s.sampled) < time.Second { // not for each packet
+		return
+	}
+	s.sampled = now
+	if progress := s.watch.current(); s.since.IsZero() || progress != s.seen {
+		s.seen, s.since = progress, now
+	}
+}
+
+func (s *silence) closed() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.since.IsZero() {
+		s.watch.unanswered(s.seen, s.since)
+	}
 }
 
 type leasedConn struct {
 	N.ExtendedConn
+	silence silence
 	once    sync.Once
 	release func()
 }
 
+// Write is not called by a relay that replaces the writer, only packets need it.
+func (c *leasedConn) Write(b []byte) (int, error) {
+	c.silence.sent()
+	return c.ExtendedConn.Write(b)
+}
+
+func (c *leasedConn) WriteBuffer(buffer *buf.Buffer) error {
+	c.silence.sent()
+	return c.ExtendedConn.WriteBuffer(buffer)
+}
+
 func (c *leasedConn) Close() error {
-	defer c.once.Do(c.release)
+	defer c.once.Do(func() {
+		c.silence.closed()
+		c.release()
+	})
 	return c.ExtendedConn.Close()
 }
 
@@ -186,12 +236,21 @@ func (c *leasedConn) WriterReplaceable() bool { return true }
 
 type leasedPacketConn struct {
 	N.EnhancePacketConn
+	silence silence
 	once    sync.Once
 	release func()
 }
 
+func (c *leasedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	c.silence.sent()
+	return c.EnhancePacketConn.WriteTo(b, addr)
+}
+
 func (c *leasedPacketConn) Close() error {
-	defer c.once.Do(c.release)
+	defer c.once.Do(func() {
+		c.silence.closed()
+		c.release()
+	})
 	return c.EnhancePacketConn.Close()
 }
 
@@ -247,13 +306,7 @@ func (w *pathWatch) stalled(now time.Time) bool {
 	if connStalled {
 		return true
 	}
-	if w.received != nil {
-		if received := w.received(); received != w.lastReceived {
-			w.lastReceived = received
-			w.progress.Add(1)
-		}
-	}
-	progress := w.progress.Load()
+	progress := w.currentLocked()
 	if progress == 0 {
 		return false
 	}
@@ -262,6 +315,32 @@ func (w *pathWatch) stalled(now time.Time) bool {
 		return false
 	}
 	return now.Sub(w.since) >= stallTimeout
+}
+
+func (w *pathWatch) current() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.currentLocked()
+}
+
+func (w *pathWatch) currentLocked() uint64 {
+	if w.received != nil {
+		if received := w.received(); received != w.lastReceived {
+			w.lastReceived = received
+			w.progress.Add(1)
+		}
+	}
+	return w.progress.Load()
+}
+
+// unanswered is called when a stream ends that sent something at since, when the progress
+// was seen.
+func (w *pathWatch) unanswered(seen uint64, since time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.currentLocked() == seen && (w.seen != seen || since.Before(w.since)) {
+		w.seen, w.since = seen, since
+	}
 }
 
 func (w *pathWatch) watchQUIC(conn *quic.Conn) {
