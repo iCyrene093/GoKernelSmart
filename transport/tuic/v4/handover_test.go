@@ -1,12 +1,15 @@
 package v4
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/metacubex/mihomo/component/ca"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/tuic/types"
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/tls"
@@ -14,6 +17,14 @@ import (
 )
 
 func loopbackPair(t *testing.T) (*quic.Conn, *quic.Conn) {
+	t.Helper()
+	dial := loopbackDialer(t)
+	first, _ := dial()
+	second, _ := dial()
+	return first, second
+}
+
+func loopbackDialer(t *testing.T) func() (*quic.Conn, *quic.Conn) {
 	t.Helper()
 	cert, key, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
 	require.NoError(t, err)
@@ -23,17 +34,16 @@ func loopbackPair(t *testing.T) (*quic.Conn, *quic.Conn) {
 	l, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{pair}, NextProtos: []string{"test"}}, conf)
 	require.NoError(t, err)
 	t.Cleanup(func() { l.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	dial := func() *quic.Conn {
+	return func() (*quic.Conn, *quic.Conn) {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
 		c, err := quic.DialAddr(ctx, l.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"test"}}, conf)
 		require.NoError(t, err)
-		_, err = l.Accept(ctx)
+		peer, err := l.Accept(ctx)
 		require.NoError(t, err)
 		t.Cleanup(func() { c.CloseWithError(0, "") })
-		return c
+		return c, peer
 	}
-	return dial(), dial()
 }
 
 func handoverClient(conn *quic.Conn) *clientImpl {
@@ -95,4 +105,64 @@ func TestHandoverCloseWrite(t *testing.T) {
 	}
 	_, err = pc.WriteTo([]byte("hello"), nil)
 	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+func TestDialResponseContext(t *testing.T) {
+	for _, name := range []string{"cancel", "connected", "fast-open"} {
+		t.Run(name, func(t *testing.T) {
+			conn, peer := loopbackDialer(t)()
+			client := handoverClient(conn)
+			client.udp = false
+			client.FastOpen = name == "fast-open"
+			client.RequestTimeout = 10 * time.Second
+			testCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancel(testCtx)
+			defer cancel()
+			var stream net.Conn
+			var dialErr error
+			done := make(chan struct{})
+			go func() {
+				stream, dialErr = client.DialContext(ctx, &C.Metadata{Host: "test.example", DstPort: 443, NetWork: C.TCP})
+				close(done)
+			}()
+			server, err := peer.AcceptStream(testCtx)
+			require.NoError(t, err)
+			reply := func() {
+				var b bytes.Buffer
+				require.NoError(t, NewResponseSucceed().WriteTo(&b))
+				b.WriteString("ok")
+				_, err := server.Write(b.Bytes())
+				require.NoError(t, err)
+			}
+			switch name {
+			case "cancel":
+				cancel()
+			case "connected":
+				reply()
+			}
+			select {
+			case <-done:
+			case <-testCtx.Done():
+				t.Fatal("dial did not finish")
+			}
+			require.NoError(t, conn.Context().Err())
+			if name == "cancel" {
+				require.ErrorIs(t, dialErr, context.Canceled)
+				require.Nil(t, stream)
+				return
+			}
+			require.NoError(t, dialErr)
+			defer stream.Close()
+			cancel()
+			if client.FastOpen {
+				reply()
+			}
+			require.NoError(t, stream.SetReadDeadline(time.Now().Add(time.Second)))
+			buf := make([]byte, 2)
+			_, err = io.ReadFull(stream, buf)
+			require.NoError(t, err)
+			require.Equal(t, "ok", string(buf))
+		})
+	}
 }
