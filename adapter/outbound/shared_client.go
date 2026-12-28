@@ -99,7 +99,8 @@ func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
 			stalled = true
 		}
 	}
-	if stalled && len(s.retired) < maxRetiredClients {
+	// Replacing an idle client needs no extra retirement slot.
+	if stalled && (s.current.refs == 0 || len(s.retired) < maxRetiredClients) {
 		lease, err := s.newLease()
 		if err != nil {
 			return nil, err

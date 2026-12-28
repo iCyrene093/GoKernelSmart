@@ -281,3 +281,29 @@ func TestSharedClientReplacedAfterNetworkChange(t *testing.T) {
 	_ = b.Close()
 	require.Equal(t, 1, (*clients)[0].closed)
 }
+
+func TestSharedClientReplacesIdleAtLimit(t *testing.T) {
+	s, clients := newTestSharedClient(t)
+	defer s.Close()
+	dial := func() net.Conn {
+		conn, err := s.Dial((*testClient).dial)
+		require.NoError(t, err)
+		return conn
+	}
+	// Keep each retired client busy across successive network changes.
+	for i := 0; i < maxRetiredClients; i++ {
+		defer dial().Close()
+		iface.NotifyChange()
+	}
+	require.NoError(t, dial().Close())
+	require.Len(t, s.retired, maxRetiredClients)
+	old := s.current.client
+	iface.NotifyChange()
+	require.NoError(t, dial().Close())
+	require.NotSame(t, old, s.current.client)
+	require.Equal(t, 1, old.closed)
+	require.Len(t, s.retired, maxRetiredClients)
+	for _, c := range (*clients)[:maxRetiredClients] {
+		require.Zero(t, c.closed)
+	}
+}
