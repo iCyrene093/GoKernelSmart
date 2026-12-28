@@ -23,7 +23,9 @@ type slowClient struct {
 	noData   bool
 	nxDomain bool // with a SOA record
 	noSOA    bool
+	soaTTL   uint32 // 600 by default
 	rcode    int
+	zeroTTL  string // "answer" or "extra"
 	err      error
 }
 
@@ -53,11 +55,20 @@ func (c *slowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 		}
 		if !c.noSOA {
 			r.Ns = []D.RR{&D.SOA{Hdr: D.RR_Header{Name: "example.", Rrtype: D.TypeSOA, Class: D.ClassINET, Ttl: 600}, Minttl: 600}}
+			if c.soaTTL != 0 {
+				r.Ns[0].Header().Ttl = c.soaTTL
+			}
 		}
 	} else if c.ip == "" {
 		r.Rcode = D.RcodeNameError
 	} else {
 		r.Answer = []D.RR{&D.A{Hdr: D.RR_Header{Name: m.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60}, A: net.ParseIP(c.ip)}}
+		switch c.zeroTTL {
+		case "answer":
+			r.Answer[0].Header().Ttl = 0
+		case "extra":
+			r.Extra = []D.RR{&D.A{Hdr: D.RR_Header{Name: "ns.example.", Rrtype: D.TypeA, Class: D.ClassINET}, A: net.ParseIP("192.0.2.53")}}
+		}
 	}
 	return r, nil
 }
@@ -362,5 +373,137 @@ func TestFallbackLateMainAfterCacheIsEmptied(t *testing.T) {
 				require.False(t, hit, "an old answer was cached")
 			})
 		}
+	}
+}
+
+// An answer that may not be cached didn't replace an expired one there, which was used again
+// and again then.
+func TestFallbackAnswerWithoutTTL(t *testing.T) {
+	const slow = 3500 * time.Millisecond
+	for name, tt := range map[string]struct {
+		first *slowClient
+		delay time.Duration // of the main servers from then on
+		old   string        // cached before
+		stale string        // still the answer once after that
+	}{
+		"recovered":   {&slowClient{delay: slow, ip: "192.0.2.1"}, 0, "", "192.0.2.1"},
+		"failed":      {&slowClient{err: errors.New("fail")}, 0, "", "192.0.2.2"},
+		"takes a bit": {&slowClient{err: errors.New("fail")}, time.Second, "", ""},
+		"stays slow":  {&slowClient{delay: slow, ip: "192.0.2.2"}, slow, "", "192.0.2.2"},
+		"new address": {&slowClient{ip: "192.0.2.2"}, 0, "192.0.2.9", "192.0.2.2"},
+	} {
+		for _, algorithm := range []string{"lru", "arc"} {
+			for _, lazy := range []bool{false, true} {
+				for _, zero := range []string{"answer", "extra"} {
+					algorithm, lazy, zero, tt := algorithm, lazy, zero, tt
+					t.Run(fmt.Sprintf("%s/%s/lazy=%t/%s", name, algorithm, lazy, zero), func(t *testing.T) {
+						t.Parallel()
+						main := &scriptedClient{answers: []*slowClient{{delay: tt.first.delay, err: tt.first.err, ip: tt.first.ip, zeroTTL: zero}}}
+						for i := 0; i < 20; i++ {
+							main.answers = append(main.answers, &slowClient{delay: tt.delay, ip: "192.0.2.2", zeroTTL: zero})
+						}
+						r := &Resolver{main: []dnsClient{main}, fallback: []dnsClient{&slowClient{noData: true}}, fallbackLazyQuery: lazy, cache: Config{CacheAlgorithm: algorithm}.newCache()}
+						query := new(D.Msg)
+						query.SetQuestion("host.example.", D.TypeA)
+						key := query.Question[0].String()
+						expire := func() {
+							if msg, _, hit := r.cache.GetWithExpire(key); hit {
+								r.cache.SetWithExpire(key, msg, time.Now().Add(-2*time.Second))
+							}
+						}
+						lookup := func() string {
+							msg, err := r.ExchangeContext(context.Background(), query.Copy())
+							require.NoError(t, err)
+							if ips := msgToIP(msg); len(ips) > 0 {
+								return ips[0].String()
+							}
+							return ""
+						}
+						if tt.old != "" {
+							old, _ := (&slowClient{ip: tt.old}).ExchangeContext(context.Background(), query)
+							r.cache.SetWithExpire(key, old, time.Now())
+							expire()
+						}
+						settle := tt.delay + 200*time.Millisecond // until what goes on in the background is done
+						if tt.first.delay > tt.delay {
+							settle = tt.first.delay + 200*time.Millisecond
+						}
+						require.Equal(t, tt.old, lookup())
+						time.Sleep(settle)
+						expire()
+						require.Equal(t, tt.stale, lookup())
+						time.Sleep(settle)
+						for i := 0; i < 2; i++ {
+							expire()
+							require.Equal(t, "192.0.2.2", lookup(), i)
+							time.Sleep(20 * time.Millisecond)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// An expired answer without a record must not cost more than a moment while the servers are
+// down, and an expired address nothing.
+func TestExpiredAnswerWhileServersAreDown(t *testing.T) {
+	for name, tt := range map[string]struct {
+		old  *slowClient
+		wait time.Duration
+	}{
+		"address":   {&slowClient{ip: "192.0.2.1"}, 0},
+		"no record": {&slowClient{noData: true}, expiredNoDataPatience},
+	} {
+		tt := tt
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := &Resolver{main: []dnsClient{&slowClient{delay: time.Hour}}, cache: Config{}.newCache()}
+			query := new(D.Msg)
+			query.SetQuestion("host.example.", D.TypeA)
+			old, _ := tt.old.ExchangeContext(context.Background(), query)
+			r.cache.SetWithExpire(query.Question[0].String(), old, time.Now().Add(-2*time.Second))
+			start := time.Now()
+			msg, err := r.ExchangeContext(context.Background(), query)
+			require.NoError(t, err)
+			require.Equal(t, len(old.Answer), len(msg.Answer))
+			require.GreaterOrEqual(t, time.Since(start), tt.wait)
+			require.Less(t, time.Since(start), tt.wait+300*time.Millisecond)
+		})
+	}
+}
+
+// An error of the servers tells nothing about the name.
+func TestErrorKeepsExpiredAddress(t *testing.T) {
+	r := &Resolver{main: []dnsClient{&slowClient{rcode: D.RcodeNotImplemented}}, cache: Config{}.newCache()}
+	query := new(D.Msg)
+	query.SetQuestion("host.example.", D.TypeA)
+	old, _ := (&slowClient{ip: "192.0.2.1"}).ExchangeContext(context.Background(), query)
+	r.cache.SetWithExpire(query.Question[0].String(), old, time.Now().Add(-2*time.Second))
+	for i := 0; i < 3; i++ {
+		msg, err := r.ExchangeContext(context.Background(), query.Copy())
+		require.NoError(t, err)
+		require.Len(t, msg.Answer, 1)
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// The fallback servers may allow to cache it for longer than the main ones.
+func TestFallbackNoDataUsesTTLOfMain(t *testing.T) {
+	for _, delay := range []time.Duration{0, 3500 * time.Millisecond} {
+		delay := delay
+		t.Run(delay.String(), func(t *testing.T) {
+			t.Parallel()
+			main := &slowClient{delay: delay, noData: true, soaTTL: 30}
+			r := &Resolver{main: []dnsClient{main}, fallback: []dnsClient{&slowClient{noData: true}}, cache: Config{}.newCache()}
+			query := new(D.Msg)
+			query.SetQuestion("host.example.", D.TypeA)
+			_, err := r.ExchangeContext(context.Background(), query)
+			require.NoError(t, err)
+			time.Sleep(delay / 3)
+			_, expires, hit := getMsgFromCache(r.cache, query.Question[0])
+			require.True(t, hit)
+			require.InDelta(t, 30, time.Until(expires).Seconds(), 3)
+		})
 	}
 }

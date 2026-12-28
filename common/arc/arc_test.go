@@ -1,6 +1,7 @@
 package arc
 
 import (
+	"math/rand"
 	"testing"
 )
 
@@ -100,6 +101,33 @@ func TestEviction(t *testing.T) {
 	for _, tt := range tests[1:] {
 		if got, ok := cache.Get(tt.k); !ok || got != tt.v {
 			t.Errorf("cache.Get(%v): got (%v,%t) want (%v,true)", tt.k, got, ok, tt.v)
+		}
+	}
+}
+
+func TestDelete(t *testing.T) {
+	const size = 8
+	cache := New(WithSize[int, int](size))
+	random := rand.New(rand.NewSource(1))
+	for i := 0; i < 100000; i++ {
+		key := random.Intn(4 * size)
+		switch random.Intn(4) {
+		case 0:
+			cache.Delete(key)
+			if _, ok := cache.Get(key); ok {
+				t.Fatal("still there")
+			}
+		case 1:
+			cache.Get(key)
+		default:
+			cache.Set(key, i)
+			if value, ok := cache.Get(key); !ok || value != i {
+				t.Fatal("not stored")
+			}
+		}
+		lists := cache.t1.Len() + cache.t2.Len() + cache.b1.Len() + cache.b2.Len()
+		if cache.t1.Len()+cache.t2.Len() > size || lists > 2*size || lists != len(cache.cache) {
+			t.Fatal("wrong size", cache.t1.Len(), cache.t2.Len(), cache.b1.Len(), cache.b2.Len(), len(cache.cache))
 		}
 	}
 }

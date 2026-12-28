@@ -29,6 +29,7 @@ type dnsClient interface {
 type dnsCache interface {
 	GetWithExpire(key string) (*D.Msg, time.Time, bool)
 	SetWithExpire(key string, value *D.Msg, expire time.Time)
+	Delete(key string)
 	Clear()
 }
 
@@ -184,8 +185,17 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
 		now := time.Now()
 		if expireTime.Before(now) {
-			setMsgTTL(msg, uint32(1)) // Continue fetch
-			continueFetch = true
+			setMsgTTL(msg, uint32(1))
+			if isIPRequest(q) && !hasRecord(msg, q.Qtype) {
+				// Unlike an old address this is of no use, there may be one by now.
+				fetchCtx, cancel := context.WithTimeout(ctx, expiredNoDataPatience)
+				defer cancel()
+				if fresh, fetchErr := r.exchangeWithoutCache(fetchCtx, m); fetchErr == nil {
+					return fresh, nil
+				}
+				return // the fetch goes on if it just takes longer
+			}
+			continueFetch = true // Continue fetch
 		} else {
 			// updating TTL by subtracting common delta time from each DNS record
 			updateMsgTTL(msg, uint32(time.Until(expireTime).Seconds()))
@@ -227,7 +237,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 				defer r.networkMu.Unlock()
 				if generation == r.generation && r.resets == 0 {
 					r.supersede(q.String(), nil)
-					putMsgToCache(r.cache, q, result)
+					replaceMsgInCache(r.cache, q, result, false)
 				}
 			}
 		}()
@@ -343,7 +353,7 @@ func (r *Resolver) storeUnconfirmed(q D.Question, msg *D.Msg, generation uint64,
 		current := generation == r.generation && r.resets == 0
 		if current && confirmed != nil {
 			r.supersede(key, self)
-			putMsgToCache(r.cache, q, confirmed)
+			replaceMsgInCache(r.cache, q, confirmed, true)
 		}
 		r.setLate(key, lo.Without(r.late[key], self))
 		if current && confirmed == nil && keep {
@@ -406,6 +416,10 @@ const noDataPatience = time.Second
 // for long.
 const noDataTTL = 5
 
+// expiredNoDataPatience is how long to wait for a new answer before an expired one without a
+// record is used again. It's short, as each lookup takes that long while the servers are down.
+const expiredNoDataPatience = 500 * time.Millisecond
+
 // ipExchange returns late with an answer without a record that the main servers didn't confirm.
 // It waits for them if they didn't answer yet, as long as ctx is valid, and returns the answer
 // to use from then on, or nil if they don't have one.
@@ -452,9 +466,20 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, late f
 		return mainRes.Error == nil && !hasRecord(mainRes.Msg, qType) &&
 			(mainRes.Msg.Rcode == D.RcodeSuccess || mainRes.Msg.Rcode == D.RcodeNameError)
 	}
+	// Neither has a record. It may only be cached as long as the main servers say, if they do:
+	// they are the ones who will have it first.
+	agree := func(mainRes *result, msg *D.Msg) *D.Msg {
+		if records := lo.Concat(mainRes.Msg.Answer, mainRes.Msg.Ns); len(records) != 0 {
+			limitMsgTTL(msg, minimalTTL(records))
+		}
+		return msg
+	}
 	// the main servers have answered, but not with something to use
 	rejected := func(mainRes, res *result) (*D.Msg, func() *D.Msg, error) {
-		if res.Error == nil && !hasRecord(res.Msg, qType) && !confirms(mainRes) {
+		if res.Error == nil && !hasRecord(res.Msg, qType) {
+			if confirms(mainRes) {
+				return agree(mainRes, res.Msg), nil, nil
+			}
 			limitMsgTTL(res.Msg, noDataTTL)
 			return res.Msg, func() *D.Msg { return nil }, nil
 		}
@@ -511,7 +536,7 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, late f
 					return mainRes.Msg
 				}
 				if confirms(mainRes) {
-					return confirmed
+					return agree(mainRes, confirmed)
 				}
 				return nil
 			}, nil

@@ -137,6 +137,22 @@ func (a *ARC[K, V]) GetWithExpire(key K) (V, time.Time, bool) {
 	return ent.value, time.Unix(ent.expires, 0).Add(-clock.Offset()), true
 }
 
+// Delete removes the entry of a given key.
+func (a *ARC[K, V]) Delete(key K) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	ent, ok := a.cache[key]
+	if !ok {
+		return
+	}
+	if !ent.ghost {
+		a.len--
+	}
+	ent.detach()
+	delete(a.cache, key)
+}
+
 // Len determines the number of currently cached entries.
 // This method is side-effect free in the sense that it does not attempt to optimize random cache access.
 func (a *ARC[K, V]) Len() int {
@@ -213,6 +229,9 @@ func (a *ARC[K, V]) delLRU(list *list.List[*entry[K, V]]) {
 }
 
 func (a *ARC[K, V]) replace(ent *entry[K, V]) {
+	if a.t1.Len()+a.t2.Len() < a.c {
+		return // there is room after a Delete
+	}
 	if a.t1.Len() > 0 && ((a.t1.Len() > a.p) || (ent.ll == a.b2 && a.t1.Len() == a.p)) {
 		lru := a.t1.Back().Value
 		lru.value = lo.Empty[V]()
