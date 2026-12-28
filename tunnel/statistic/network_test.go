@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,4 +51,12 @@ func TestLocalAddr(t *testing.T) {
 	require.False(t, localAddr(nil).IsValid())
 	require.False(t, localAddr((*net.TCPAddr)(nil)).IsValid())
 	require.False(t, localAddr(&net.UnixAddr{}).IsValid())
+}
+
+func TestLocalAddrWrappedPacketConn(t *testing.T) {
+	raw := &net.UDPAddr{IP: net.ParseIP("192.0.2.1")}
+	wrapped := N.NewCustomAddr("proxy", "id", raw)
+	require.Equal(t, netip.MustParseAddr("192.0.2.1"), localAddr(wrapped))
+	require.Equal(t, localAddr(raw), localAddr(N.NewCustomAddr("outer", "id", wrapped)))
+	require.False(t, localAddr(N.NewCustomAddr("proxy", "id", nil)).IsValid())
 }

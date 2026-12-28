@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/log"
@@ -60,6 +61,14 @@ func (l *lostAddrs) forget(now time.Time) {
 }
 
 func localAddr(addr net.Addr) netip.Addr {
+	// Packet outbounds wrap the socket address to give each session a unique ID.
+	for depth := 0; depth < 16; depth++ {
+		wrapped, ok := addr.(N.CustomAddr)
+		if !ok {
+			break
+		}
+		addr = wrapped.RawAddr()
+	}
 	var ip net.IP
 	switch addr := addr.(type) {
 	case *net.TCPAddr:
