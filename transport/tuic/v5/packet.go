@@ -29,14 +29,15 @@ type quicStreamPacketConn struct {
 
 	closeOnce sync.Once
 	closeErr  error
-	closed    bool
+	closed    atomic.Bool
+	readMu    sync.Mutex
 
 	deFragger
 }
 
 func (q *quicStreamPacketConn) Close() error {
 	q.closeOnce.Do(func() {
-		q.closed = true
+		q.closed.Store(true)
 		q.closeErr = q.close()
 	})
 	return q.closeErr
@@ -53,7 +54,6 @@ func (q *quicStreamPacketConn) close() (err error) {
 	}
 	if q.inputConn != nil {
 		_ = q.inputConn.Close()
-		q.inputConn = nil
 
 		buf := pool.GetBuffer()
 		defer pool.PutBuffer(buf)
@@ -96,10 +96,12 @@ func (q *quicStreamPacketConn) SetWriteDeadline(t time.Time) error {
 }
 
 func (q *quicStreamPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	if inputConn := q.inputConn; inputConn != nil { // copy inputConn avoid be nil in for loop
+	q.readMu.Lock()
+	defer q.readMu.Unlock()
+	if !q.closed.Load() && q.inputConn != nil {
 		for {
 			var packet Packet
-			packet, err = ReadPacket(inputConn)
+			packet, err = ReadPacket(q.inputConn)
 			if err != nil {
 				return
 			}
@@ -116,10 +118,12 @@ func (q *quicStreamPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err err
 }
 
 func (q *quicStreamPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
-	if inputConn := q.inputConn; inputConn != nil { // copy inputConn avoid be nil in for loop
+	q.readMu.Lock()
+	defer q.readMu.Unlock()
+	if !q.closed.Load() && q.inputConn != nil {
 		for {
 			var packet Packet
-			packet, err = ReadPacket(inputConn)
+			packet, err = ReadPacket(q.inputConn)
 			if err != nil {
 				return
 			}
@@ -139,7 +143,7 @@ func (q *quicStreamPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err erro
 	if len(p) > 0xffff { // uint16 max
 		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 0xffff}
 	}
-	if q.closed {
+	if q.closed.Load() {
 		return 0, net.ErrClosed
 	}
 	if q.writeClosed != nil && q.writeClosed.Load() {
