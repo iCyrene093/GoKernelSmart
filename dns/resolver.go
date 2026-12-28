@@ -205,9 +205,32 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		generation := r.generation
 		r.networkMu.RUnlock()
 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
-		defer cancel()
 		cache := false
+		var late func() *D.Msg
+		var postponed *D.Msg
 
+		store := func(msg *D.Msg) {
+			r.networkMu.RLock()
+			defer r.networkMu.RUnlock()
+			if generation == r.generation && r.resets == 0 {
+				putMsgToCache(r.cache, q, msg)
+			}
+		}
+
+		defer func() {
+			if late == nil {
+				cancel()
+			} else {
+				go func() { // after the answer for now was stored
+					defer cancel()
+					if msg := late(); msg != nil {
+						store(msg)
+					} else if postponed != nil {
+						store(postponed)
+					}
+				}()
+			}
+		}()
 		defer func() {
 			if err != nil {
 				result = &D.Msg{}
@@ -217,18 +240,22 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 			}
 
 			if cache {
-				r.networkMu.RLock()
-				defer r.networkMu.RUnlock()
-				if generation == r.generation && r.resets == 0 {
-					putMsgToCache(r.cache, q, result)
+				if late != nil {
+					// an expired address is still better than none until the main servers are done
+					if old, _, hit := getMsgFromCache(r.cache, q); hit && hasRecord(old, q.Qtype) {
+						postponed = result.Copy()
+						return
+					}
 				}
+				store(result)
 			}
 		}()
 
 		isIPReq := isIPRequest(q)
 		if isIPReq {
 			cache = true
-			return r.ipExchange(ctx, m)
+			result, late, err = r.ipExchange(ctx, m)
+			return
 		}
 
 		if matched := r.matchPolicy(m); len(matched) != 0 {
@@ -324,28 +351,33 @@ const mainPatience = 2 * time.Second
 // the usual answer for the IPv6 address of most names, so it can't take the whole time either.
 const noDataPatience = time.Second
 
-// noDataTTL is for such an answer that the main servers didn't confirm.
+// noDataTTL is for an answer without a record that only the fallback servers gave, because
+// the main ones failed or didn't answer yet. It must not hide what they know for long.
 const noDataTTL = 5
 
-func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+// ipExchange may return before the main servers answered. Then late isn't nil: it waits for
+// them, as long as ctx is valid, and returns the answer to use from then on or nil.
+func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, late func() *D.Msg, err error) {
 	if matched := r.matchPolicy(m); len(matched) != 0 {
 		res := <-r.asyncExchange(ctx, matched, m)
-		return res.Msg, res.Error
+		return res.Msg, nil, res.Error
 	}
 
 	onlyFallback := r.shouldOnlyQueryFallback(m)
 
 	if onlyFallback {
 		res := <-r.asyncExchange(ctx, r.fallback, m)
-		return res.Msg, res.Error
+		return res.Msg, nil, res.Error
 	}
 
+	if r.fallback != nil {
+		m = m.Copy() // the main servers may still use it when the caller doesn't wait anymore
+	}
 	msgCh := r.asyncExchange(ctx, r.main, m)
 
 	if r.fallback == nil { // directly return if no fallback servers are available
 		res := <-msgCh
-		msg, err = res.Msg, res.Error
-		return
+		return res.Msg, nil, res.Error
 	}
 
 	var fallbackMsg <-chan *result
@@ -362,55 +394,69 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 		})
 	}
 
+	qType := m.Question[0].Qtype
+	// the main servers have answered, but not with something to use
+	rejected := func(mainRes, res *result) (*D.Msg, func() *D.Msg, error) {
+		if mainRes.Error != nil && res.Error == nil && !hasRecord(res.Msg, qType) {
+			limitMsgTTL(res.Msg, noDataTTL)
+		}
+		return res.Msg, nil, res.Error
+	}
+
 	patience := time.NewTimer(mainPatience)
 	defer patience.Stop()
 	select {
 	case res := <-msgCh:
 		if accept(res) {
-			return res.Msg, res.Error // no need to wait for fallback result
+			return res.Msg, nil, res.Error // no need to wait for fallback result
 		}
 		if fallbackMsg == nil {
 			fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
 		}
-		res = <-fallbackMsg
-		return res.Msg, res.Error
+		return rejected(res, <-fallbackMsg)
 	case <-patience.C:
 	}
 
 	if fallbackMsg == nil {
 		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
 	}
-	var res *result // of the fallback servers
-	var noData <-chan time.Time
+	noData := time.NewTimer(noDataPatience)
+	defer noData.Stop()
+	var res *result               // of the fallback servers
+	var noDataCh <-chan time.Time // only once they answered that there is no record
 	for {
 		select {
 		case mainRes := <-msgCh:
 			if accept(mainRes) {
-				return mainRes.Msg, mainRes.Error
+				return mainRes.Msg, nil, mainRes.Error
 			}
 			if res == nil {
 				res = <-fallbackMsg
 			}
-			return res.Msg, res.Error
+			return rejected(mainRes, res)
 		case res = <-fallbackMsg:
 			// A fallback can return NOERROR with no matching record.
 			// Keep that answer in case the main servers fail or stay silent.
 			if res.Error == nil && res.Msg.Rcode == D.RcodeSuccess {
-				for _, rr := range res.Msg.Answer {
-					if rr.Header().Rrtype == m.Question[0].Qtype {
-						return res.Msg, nil
-					}
+				if hasRecord(res.Msg, qType) {
+					return res.Msg, nil, nil
 				}
-				timer := time.NewTimer(noDataPatience)
-				defer timer.Stop()
-				noData = timer.C
+				noDataCh = noData.C
 			}
 			fallbackMsg = nil
-		case <-noData:
-			if minimalTTL(lo.Concat(res.Msg.Answer, res.Msg.Ns)) > noDataTTL {
-				setMsgTTL(res.Msg, noDataTTL)
-			}
-			return res.Msg, nil
+		case <-noDataCh:
+			confirmed := res.Msg.Copy()
+			limitMsgTTL(res.Msg, noDataTTL)
+			return res.Msg, func() *D.Msg {
+				mainRes := <-msgCh
+				if accept(mainRes) {
+					return mainRes.Msg
+				}
+				if mainRes.Error == nil && !hasRecord(mainRes.Msg, qType) {
+					return confirmed
+				}
+				return nil
+			}, nil
 		}
 	}
 }

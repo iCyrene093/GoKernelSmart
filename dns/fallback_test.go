@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,10 +16,12 @@ import (
 )
 
 type slowClient struct {
-	delay  time.Duration
-	ip     string // none for NXDOMAIN unless noData is set
-	noData bool
-	err    error
+	canceled atomic.Int32
+	delay    time.Duration
+	ip       string // none for NXDOMAIN unless noData is set
+	noData   bool
+	nxDomain bool // with a SOA record
+	err      error
 }
 
 func (c *slowClient) Address() string  { return "slow" }
@@ -27,6 +30,9 @@ func (c *slowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 	select {
 	case <-time.After(c.delay):
 	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			c.canceled.Add(1)
+		}
 		return nil, ctx.Err()
 	}
 	if c.err != nil {
@@ -34,7 +40,10 @@ func (c *slowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 	}
 	r := new(D.Msg)
 	r.SetReply(m)
-	if c.noData {
+	if c.noData || c.nxDomain {
+		if c.nxDomain {
+			r.Rcode = D.RcodeNameError
+		}
 		r.Ns = []D.RR{&D.SOA{Hdr: D.RR_Header{Name: "example.", Rrtype: D.TypeSOA, Class: D.ClassINET, Ttl: 600}, Minttl: 600}}
 	} else if c.ip == "" {
 		r.Rcode = D.RcodeNameError
@@ -52,32 +61,32 @@ func TestFallbackWhenMainIsSilent(t *testing.T) {
 	const never = time.Hour
 	fail := errors.New("fail")
 	for name, tt := range map[string]struct {
-		main, fallback slowClient
+		main, fallback *slowClient
 		ip             string // none for an error or NXDOMAIN
 		min, max       time.Duration
 	}{
-		"main answers":            {slowClient{ip: "192.0.2.1"}, slowClient{ip: "192.0.2.2"}, "192.0.2.1", 0, time.Second},
-		"main is slow":            {slowClient{ip: "192.0.2.1", delay: time.Second}, slowClient{ip: "192.0.2.2"}, "192.0.2.1", time.Second, 2 * time.Second},
-		"main is polluted":        {slowClient{ip: "192.0.2.66"}, slowClient{ip: "192.0.2.2"}, "192.0.2.2", 0, time.Second},
-		"main fails":              {slowClient{err: fail}, slowClient{ip: "192.0.2.2"}, "192.0.2.2", 0, time.Second},
-		"main is silent":          {slowClient{delay: never}, slowClient{ip: "192.0.2.2"}, "192.0.2.2", mainPatience, 3 * time.Second},
-		"both are slow":           {slowClient{delay: never}, slowClient{ip: "192.0.2.2", delay: 3 * time.Second / 2}, "192.0.2.2", mainPatience, 4 * time.Second},
-		"only main knows it":      {slowClient{ip: "192.0.2.1", delay: 5 * time.Second / 2}, slowClient{}, "192.0.2.1", 0, 3 * time.Second},
-		"main late, fallback off": {slowClient{ip: "192.0.2.1", delay: 5 * time.Second / 2}, slowClient{err: fail}, "192.0.2.1", 0, 3 * time.Second},
-		"both are silent":         {slowClient{delay: never}, slowClient{delay: never}, "", 4 * time.Second, 6 * time.Second},
+		"main answers":            {&slowClient{ip: "192.0.2.1"}, &slowClient{ip: "192.0.2.2"}, "192.0.2.1", 0, time.Second},
+		"main is slow":            {&slowClient{ip: "192.0.2.1", delay: time.Second}, &slowClient{ip: "192.0.2.2"}, "192.0.2.1", time.Second, 2 * time.Second},
+		"main is polluted":        {&slowClient{ip: "192.0.2.66"}, &slowClient{ip: "192.0.2.2"}, "192.0.2.2", 0, time.Second},
+		"main fails":              {&slowClient{err: fail}, &slowClient{ip: "192.0.2.2"}, "192.0.2.2", 0, time.Second},
+		"main is silent":          {&slowClient{delay: never}, &slowClient{ip: "192.0.2.2"}, "192.0.2.2", mainPatience, 3 * time.Second},
+		"both are slow":           {&slowClient{delay: never}, &slowClient{ip: "192.0.2.2", delay: 3 * time.Second / 2}, "192.0.2.2", mainPatience, 4 * time.Second},
+		"only main knows it":      {&slowClient{ip: "192.0.2.1", delay: 5 * time.Second / 2}, &slowClient{}, "192.0.2.1", 0, 3 * time.Second},
+		"main late, fallback off": {&slowClient{ip: "192.0.2.1", delay: 5 * time.Second / 2}, &slowClient{err: fail}, "192.0.2.1", 0, 3 * time.Second},
+		"both are silent":         {&slowClient{delay: never}, &slowClient{delay: never}, "", 4 * time.Second, 6 * time.Second},
 	} {
 		tt := tt
 		for _, lazy := range []bool{false, true} {
 			lazy := lazy
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				r := &Resolver{main: []dnsClient{&tt.main}, fallback: []dnsClient{&tt.fallback}, fallbackLazyQuery: lazy, fallbackIPFilters: []C.IpMatcher{pollutedIP{}}}
+				r := &Resolver{main: []dnsClient{tt.main}, fallback: []dnsClient{tt.fallback}, fallbackLazyQuery: lazy, fallbackIPFilters: []C.IpMatcher{pollutedIP{}}}
 				query := new(D.Msg)
 				query.SetQuestion("example.com.", D.TypeA)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				start := time.Now()
-				msg, err := r.ipExchange(ctx, query)
+				msg, _, err := r.ipExchange(ctx, query)
 				took := time.Since(start)
 				require.GreaterOrEqual(t, took, tt.min)
 				require.Less(t, took, tt.max)
@@ -140,6 +149,93 @@ func TestFallbackNoDataWhenMainIsSilent(t *testing.T) {
 			_, expires, hit := getMsgFromCache(r.cache, query.Question[0])
 			require.True(t, hit)
 			require.LessOrEqual(t, time.Until(expires), noDataTTL*time.Second)
+		})
+	}
+}
+
+// The answer without a record that is given meanwhile must neither stop the main servers nor
+// be kept for long, or a name that takes them longer never resolves.
+func TestFallbackNoDataIsReplacedByLateMain(t *testing.T) {
+	for name, tt := range map[string]struct {
+		main     *slowClient
+		fallback *slowClient
+		reset    bool
+		ip       string        // cached in the end, none for no record
+		ttl      time.Duration // at most
+	}{
+		"main is late":            {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{noData: true}, false, "192.0.2.1", time.Minute},
+		"both are late":           {&slowClient{delay: 4200 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{noData: true, delay: 3500 * time.Millisecond}, false, "192.0.2.1", time.Minute},
+		"main confirms late":      {&slowClient{delay: 3500 * time.Millisecond, noData: true}, &slowClient{noData: true}, false, "", 10 * time.Minute},
+		"main is polluted late":   {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.66"}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"network changed":         {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{noData: true}, true, "", noDataTTL * time.Second},
+		"main fails at once":      {&slowClient{err: errors.New("fail")}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"main fails after a time": {&slowClient{err: errors.New("fail"), delay: 2500 * time.Millisecond}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"fails, fallback is slow": {&slowClient{err: errors.New("fail"), delay: 2500 * time.Millisecond}, &slowClient{noData: true, delay: 2800 * time.Millisecond}, false, "", noDataTTL * time.Second},
+		"fails, unknown name":     {&slowClient{err: errors.New("fail")}, &slowClient{nxDomain: true}, false, "", noDataTTL * time.Second},
+	} {
+		tt := tt
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := &Resolver{main: []dnsClient{tt.main}, fallback: []dnsClient{tt.fallback}, fallbackIPFilters: []C.IpMatcher{pollutedIP{}}, cache: Config{}.newCache()}
+			query := new(D.Msg)
+			query.SetQuestion("host.example.", D.TypeA)
+			start := time.Now()
+			msg, err := r.ExchangeContext(context.Background(), query)
+			require.NoError(t, err)
+			require.Less(t, time.Since(start), 4*time.Second)
+			require.Empty(t, msg.Answer)
+			for _, rr := range msg.Ns {
+				require.LessOrEqual(t, rr.Header().Ttl, uint32(noDataTTL))
+			}
+			if tt.reset {
+				r.ResetConnection()
+			}
+			time.Sleep(time.Until(start.Add(4500 * time.Millisecond)))
+			cached, expires, hit := getMsgFromCache(r.cache, query.Question[0])
+			require.True(t, hit)
+			require.LessOrEqual(t, time.Until(expires), tt.ttl)
+			if tt.ip == "" {
+				require.Empty(t, cached.Answer)
+			} else {
+				require.Equal(t, []netip.Addr{netip.MustParseAddr(tt.ip)}, msgToIP(cached))
+			}
+			if name := t.Name(); tt.ttl > time.Minute {
+				require.Greater(t, time.Until(expires), time.Minute, name)
+			}
+			require.Zero(t, tt.main.canceled.Load(), "main servers were given up")
+		})
+	}
+}
+
+func TestFallbackNoDataKeepsExpiredAnswer(t *testing.T) {
+	for name, delay := range map[string]time.Duration{"main is late": 3500 * time.Millisecond, "main is silent": time.Hour} {
+		delay := delay
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := &Resolver{main: []dnsClient{&slowClient{delay: delay, ip: "192.0.2.1"}}, fallback: []dnsClient{&slowClient{noData: true}}, cache: Config{}.newCache()}
+			query := new(D.Msg)
+			query.SetQuestion("host.example.", D.TypeA)
+			old, _ := (&slowClient{ip: "192.0.2.9"}).ExchangeContext(context.Background(), query)
+			r.cache.SetWithExpire(query.Question[0].String(), old, time.Now().Add(-time.Second))
+			start := time.Now()
+			at := func(after time.Duration) string {
+				time.Sleep(time.Until(start.Add(after)))
+				msg, _, hit := getMsgFromCache(r.cache, query.Question[0])
+				require.True(t, hit)
+				if ips := msgToIP(msg); len(ips) > 0 {
+					return ips[0].String()
+				}
+				return ""
+			}
+			msg, err := r.ExchangeContext(context.Background(), query)
+			require.NoError(t, err)
+			require.Equal(t, "192.0.2.9", msgToIP(msg)[0].String())
+			require.Equal(t, "192.0.2.9", at(3250*time.Millisecond))
+			if delay < time.Minute {
+				require.Equal(t, "192.0.2.1", at(4*time.Second))
+			} else {
+				require.Equal(t, "", at(5500*time.Millisecond))
+			}
 		})
 	}
 }

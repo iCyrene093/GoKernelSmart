@@ -103,6 +103,24 @@ func setMsgTTL(msg *D.Msg, ttl uint32) {
 	}
 }
 
+// hasRecord tells whether msg answers a question for qType, not only with an alias.
+func hasRecord(msg *D.Msg, qType uint16) bool {
+	return msg.Rcode == D.RcodeSuccess && lo.SomeBy(msg.Answer, func(rr D.RR) bool {
+		return rr.Header().Rrtype == qType
+	})
+}
+
+// limitMsgTTL lowers the TTL of the records to at most ttl.
+func limitMsgTTL(msg *D.Msg, ttl uint32) {
+	for _, records := range [][]D.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range records {
+			if rr.Header().Rrtype != D.TypeOPT && rr.Header().Ttl > ttl { // see setMsgTTL for OPT
+				rr.Header().Ttl = ttl
+			}
+		}
+	}
+}
+
 func updateMsgTTL(msg *D.Msg, ttl uint32) {
 	updateTTL(msg.Answer, ttl)
 	updateTTL(msg.Ns, ttl)
