@@ -10,6 +10,7 @@ import (
 	"github.com/metacubex/mihomo/common/arc"
 	"github.com/metacubex/mihomo/common/lru"
 	"github.com/metacubex/mihomo/common/singleflight"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/trie"
 	C "github.com/metacubex/mihomo/constant"
@@ -54,6 +55,7 @@ type Resolver struct {
 
 	// Serialize network changes with the final cache write, never with I/O.
 	networkMu  sync.RWMutex
+	network    time.Time
 	generation uint64
 	resets     int
 	late       map[string][]*lateLookup // oldest first, those that wait for the main servers
@@ -180,6 +182,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 
 	q := m.Question[0]
 	domain := msgToDomain(m)
+	r.checkNetwork()
 	msg, expireTime, hit := getMsgFromCache(r.cache, q)
 	if hit {
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
@@ -593,6 +596,26 @@ func (r *Resolver) Invalid() bool {
 		return false
 	}
 	return len(r.main) > 0
+}
+
+// Transport resets run asynchronously and may block. Check before using the
+// cache so even the first lookup on a new network (including bootstrap DNS)
+// cannot reuse a split DNS answer or join an old query.
+func (r *Resolver) checkNetwork() {
+	r.networkMu.RLock()
+	current := r.network.Equal(iface.LastChange())
+	r.networkMu.RUnlock()
+	if current {
+		return
+	}
+	r.networkMu.Lock()
+	defer r.networkMu.Unlock()
+	if network := iface.LastChange(); !r.network.Equal(network) {
+		r.network = network
+		r.generation++
+		r.group.Reset()
+		r.cache.Clear()
+	}
 }
 
 func (r *Resolver) ClearCache() {
