@@ -115,3 +115,31 @@ func TestFallbackNoDataWaitsForMain(t *testing.T) {
 		})
 	}
 }
+
+// Most names have no IPv6 address. With silent main servers their lookup must not take the
+// whole time that an application waits, and the answer must not hide the main one for long.
+func TestFallbackNoDataWhenMainIsSilent(t *testing.T) {
+	for name, lazy := range map[string]bool{"lazy": true, "parallel": false} {
+		lazy := lazy
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := &Resolver{
+				main:              []dnsClient{&slowClient{delay: time.Hour}},
+				fallback:          []dnsClient{&slowClient{noData: true}},
+				fallbackLazyQuery: lazy,
+				cache:             Config{}.newCache(),
+			}
+			query := new(D.Msg)
+			query.SetQuestion("host.example.", D.TypeAAAA)
+			start := time.Now()
+			msg, err := r.ExchangeContext(context.Background(), query)
+			require.NoError(t, err)
+			require.Less(t, time.Since(start), 4*time.Second)
+			require.Equal(t, D.RcodeSuccess, msg.Rcode)
+			require.Empty(t, msg.Answer)
+			_, expires, hit := getMsgFromCache(r.cache, query.Question[0])
+			require.True(t, hit)
+			require.LessOrEqual(t, time.Until(expires), noDataTTL*time.Second)
+		})
+	}
+}

@@ -320,6 +320,13 @@ func (r *Resolver) shouldOnlyQueryFallback(m *D.Msg) bool {
 // for every name. It leaves time to send a lost query again.
 const mainPatience = 2 * time.Second
 
+// noDataPatience is how much longer to wait when the fallback servers have no record. That is
+// the usual answer for the IPv6 address of most names, so it can't take the whole time either.
+const noDataPatience = time.Second
+
+// noDataTTL is for such an answer that the main servers didn't confirm.
+const noDataTTL = 5
+
 func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
 	if matched := r.matchPolicy(m); len(matched) != 0 {
 		res := <-r.asyncExchange(ctx, matched, m)
@@ -374,6 +381,7 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
 	}
 	var res *result // of the fallback servers
+	var noData <-chan time.Time
 	for {
 		select {
 		case mainRes := <-msgCh:
@@ -386,15 +394,23 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 			return res.Msg, res.Error
 		case res = <-fallbackMsg:
 			// A fallback can return NOERROR with no matching record.
-			// Keep that answer only in case the main servers fail.
+			// Keep that answer in case the main servers fail or stay silent.
 			if res.Error == nil && res.Msg.Rcode == D.RcodeSuccess {
 				for _, rr := range res.Msg.Answer {
 					if rr.Header().Rrtype == m.Question[0].Qtype {
 						return res.Msg, nil
 					}
 				}
+				timer := time.NewTimer(noDataPatience)
+				defer timer.Stop()
+				noData = timer.C
 			}
 			fallbackMsg = nil
+		case <-noData:
+			if minimalTTL(lo.Concat(res.Msg.Answer, res.Msg.Ns)) > noDataTTL {
+				setMsgTTL(res.Msg, noDataTTL)
+			}
+			return res.Msg, nil
 		}
 	}
 }
