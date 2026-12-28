@@ -36,6 +36,22 @@ func minimalTTL(records []D.RR) uint32 {
 	return rr.Header().Ttl
 }
 
+// cacheTTL is how long the records of msg may be cached as an answer to qType. If there is none
+// of that type it's up to the SOA record: the lower one of its TTL and its MINIMUM field, see
+// RFC 2308 section 5.
+func cacheTTL(records []D.RR, msg *D.Msg, qType uint16) uint32 {
+	ttl := minimalTTL(records)
+	if hasRecord(msg, qType) || msg.Rcode == D.RcodeSuccess && qType == D.TypeANY && len(msg.Answer) != 0 {
+		return ttl
+	}
+	for _, rr := range msg.Ns {
+		if soa, ok := rr.(*D.SOA); ok && soa.Minttl < ttl {
+			ttl = soa.Minttl
+		}
+	}
+	return ttl
+}
+
 func updateTTL(records []D.RR, ttl uint32) {
 	if len(records) == 0 {
 		return
@@ -56,6 +72,14 @@ func getMsgFromCache(c dnsCache, q D.Question) (*D.Msg, time.Time, bool) {
 	return msg, expireTime, hit
 }
 
+// removeOPT must be done before msg is cached: OPT RRs MUST NOT be cached, forwarded, or stored
+// in or loaded from master files.
+func removeOPT(msg *D.Msg) {
+	msg.Extra = lo.Filter(msg.Extra, func(rr D.RR, index int) bool {
+		return rr.Header().Rrtype != D.TypeOPT
+	})
+}
+
 // putMsgToCache puts a dns message into the cache.
 // the msg is copied before being stored in the cache, so it can be modified without affecting the original msg.
 func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) (stored bool) {
@@ -67,10 +91,7 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) (stored bool) {
 
 	msg = msg.Copy() // never modify the original msg
 
-	// OPT RRs MUST NOT be cached, forwarded, or stored in or loaded from master files.
-	msg.Extra = lo.Filter(msg.Extra, func(rr D.RR, index int) bool {
-		return rr.Header().Rrtype != D.TypeOPT
-	})
+	removeOPT(msg)
 
 	var ttl uint32
 	if msg.Rcode == D.RcodeServerFailure {
@@ -78,7 +99,7 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) (stored bool) {
 		// If it does so it MUST NOT cache it for longer than five (5) minutes [...]
 		ttl = serverFailureCacheTTL
 	} else {
-		ttl = minimalTTL(lo.Concat(msg.Answer, msg.Ns, msg.Extra))
+		ttl = cacheTTL(lo.Concat(msg.Answer, msg.Ns, msg.Extra), msg, q.Qtype)
 	}
 	if ttl == 0 {
 		return false
@@ -100,11 +121,17 @@ func replaceMsgInCache(c dnsCache, q D.Question, msg *D.Msg, late bool) {
 	}
 	if late && hasRecord(msg, q.Qtype) {
 		msg = msg.Copy()
-		setMsgTTL(msg, noDataTTL)
-		putMsgToCache(c, q, msg)
+		removeOPT(msg)
+		setMsgTTL(msg, 0) // see isKeptAnyway
+		c.SetWithExpire(q.String(), msg, time.Now().Add(noDataTTL*time.Second))
 		return
 	}
 	c.Delete(q.String())
+}
+
+// isKeptAnyway tells whether a cached msg is an address that wasn't meant to be cached.
+func isKeptAnyway(msg *D.Msg, qType uint16) bool {
+	return hasRecord(msg, qType) && msg.Answer[0].Header().Ttl == 0
 }
 
 func setMsgTTL(msg *D.Msg, ttl uint32) {

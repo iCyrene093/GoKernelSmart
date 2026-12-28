@@ -24,6 +24,7 @@ type slowClient struct {
 	nxDomain bool // with a SOA record
 	noSOA    bool
 	soaTTL   uint32 // 600 by default
+	soaMin   uint32 // 600 by default
 	rcode    int
 	zeroTTL  string // "answer" or "extra"
 	err      error
@@ -45,6 +46,7 @@ func (c *slowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 	}
 	r := new(D.Msg)
 	r.SetReply(m)
+	r.SetEdns0(1232, false)
 	if c.rcode != 0 {
 		r.Rcode = c.rcode
 		return r, nil
@@ -58,6 +60,9 @@ func (c *slowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 			if c.soaTTL != 0 {
 				r.Ns[0].Header().Ttl = c.soaTTL
 			}
+			if c.soaMin != 0 {
+				r.Ns[0].(*D.SOA).Minttl = c.soaMin
+			}
 		}
 	} else if c.ip == "" {
 		r.Rcode = D.RcodeNameError
@@ -67,7 +72,7 @@ func (c *slowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 		case "answer":
 			r.Answer[0].Header().Ttl = 0
 		case "extra":
-			r.Extra = []D.RR{&D.A{Hdr: D.RR_Header{Name: "ns.example.", Rrtype: D.TypeA, Class: D.ClassINET}, A: net.ParseIP("192.0.2.53")}}
+			r.Extra = append(r.Extra, &D.A{Hdr: D.RR_Header{Name: "ns.example.", Rrtype: D.TypeA, Class: D.ClassINET}, A: net.ParseIP("192.0.2.53")})
 		}
 	}
 	return r, nil
@@ -386,7 +391,7 @@ func TestFallbackAnswerWithoutTTL(t *testing.T) {
 		old   string        // cached before
 		stale string        // still the answer once after that
 	}{
-		"recovered":   {&slowClient{delay: slow, ip: "192.0.2.1"}, 0, "", "192.0.2.1"},
+		"recovered":   {&slowClient{delay: slow, ip: "192.0.2.1"}, 0, "", "192.0.2.2"},
 		"failed":      {&slowClient{err: errors.New("fail")}, 0, "", "192.0.2.2"},
 		"takes a bit": {&slowClient{err: errors.New("fail")}, time.Second, "", ""},
 		"stays slow":  {&slowClient{delay: slow, ip: "192.0.2.2"}, slow, "", "192.0.2.2"},
@@ -453,7 +458,7 @@ func TestExpiredAnswerWhileServersAreDown(t *testing.T) {
 		wait time.Duration
 	}{
 		"address":   {&slowClient{ip: "192.0.2.1"}, 0},
-		"no record": {&slowClient{noData: true}, expiredNoDataPatience},
+		"no record": {&slowClient{noData: true}, expiredPatience},
 	} {
 		tt := tt
 		t.Run(name, func(t *testing.T) {
@@ -505,5 +510,99 @@ func TestFallbackNoDataUsesTTLOfMain(t *testing.T) {
 			require.True(t, hit)
 			require.InDelta(t, 30, time.Until(expires).Seconds(), 3)
 		})
+	}
+}
+
+// RFC 2308: it's the lower one of the TTL and the MINIMUM field of the SOA record.
+func TestNoDataUsesMinimumOfSOA(t *testing.T) {
+	const slow = 3500 * time.Millisecond
+	for name, tt := range map[string]struct {
+		main, fallback *slowClient
+		ttl            float64
+	}{
+		"no fallback":    {&slowClient{noData: true, soaMin: 30}, nil, 30},
+		"unknown name":   {&slowClient{nxDomain: true, soaMin: 30}, nil, 30},
+		"lower TTL":      {&slowClient{noData: true, soaTTL: 30}, nil, 30},
+		"of main":        {&slowClient{noData: true, soaMin: 30}, &slowClient{noData: true}, 30},
+		"of fallback":    {&slowClient{noData: true}, &slowClient{noData: true, soaMin: 30}, 30},
+		"of late main":   {&slowClient{delay: slow, nxDomain: true, soaMin: 30}, &slowClient{noData: true}, 30},
+		"only fallback":  {&slowClient{err: errors.New("fail")}, &slowClient{noData: true, soaMin: 3}, 3},
+		"with an answer": {&slowClient{ip: "192.0.2.1", soaMin: 30}, nil, 60},
+	} {
+		for _, algorithm := range []string{"lru", "arc"} {
+			algorithm, tt := algorithm, tt
+			t.Run(name+"/"+algorithm, func(t *testing.T) {
+				t.Parallel()
+				r := &Resolver{main: []dnsClient{tt.main}, cache: Config{CacheAlgorithm: algorithm}.newCache()}
+				if tt.fallback != nil {
+					r.fallback = []dnsClient{tt.fallback}
+				}
+				query := new(D.Msg)
+				query.SetQuestion("host.example.", D.TypeA)
+				_, err := r.ExchangeContext(context.Background(), query)
+				require.NoError(t, err)
+				time.Sleep(tt.main.delay / 3)
+				_, expires, hit := getMsgFromCache(r.cache, query.Question[0])
+				require.True(t, hit)
+				left := time.Until(expires).Seconds() // it's stored in whole seconds
+				require.LessOrEqual(t, left, tt.ttl)
+				require.Greater(t, left, tt.ttl-3)
+				msg, err := r.ExchangeContext(context.Background(), query)
+				require.NoError(t, err)
+				for _, rr := range append(msg.Answer, msg.Ns...) {
+					require.LessOrEqual(t, float64(rr.Header().Ttl), tt.ttl)
+				}
+			})
+		}
+	}
+}
+
+// A late address that wasn't meant to be cached is only for those who ask again soon.
+func TestFallbackLateAnswerWithoutTTLIsReplaced(t *testing.T) {
+	const slow = 3500 * time.Millisecond
+	for name, tt := range map[string]struct {
+		then *slowClient
+		want string
+	}{
+		"moved":        {&slowClient{ip: "192.0.2.2", zeroTTL: "answer"}, "192.0.2.2"},
+		"now cached":   {&slowClient{ip: "192.0.2.2"}, "192.0.2.2"},
+		"still slow":   {&slowClient{ip: "192.0.2.2", zeroTTL: "answer", delay: slow}, "192.0.2.1"},
+		"main fails":   {&slowClient{err: errors.New("fail")}, ""},
+		"name is gone": {&slowClient{nxDomain: true}, ""},
+	} {
+		for _, algorithm := range []string{"lru", "arc"} {
+			for _, zero := range []string{"answer", "extra"} {
+				algorithm, zero, tt := algorithm, zero, tt
+				t.Run(name+"/"+algorithm+"/"+zero, func(t *testing.T) {
+					t.Parallel()
+					main := &scriptedClient{answers: []*slowClient{{delay: slow, ip: "192.0.2.1", zeroTTL: zero}, tt.then}}
+					r := &Resolver{main: []dnsClient{main}, fallback: []dnsClient{&slowClient{noData: true}}, cache: Config{CacheAlgorithm: algorithm}.newCache()}
+					query := new(D.Msg)
+					query.SetQuestion("host.example.", D.TypeA)
+					lookup := func() (*D.Msg, string) {
+						msg, err := r.ExchangeContext(context.Background(), query.Copy())
+						require.NoError(t, err)
+						if ips := msgToIP(msg); len(ips) > 0 {
+							return msg, ips[0].String()
+						}
+						return msg, ""
+					}
+					_, ip := lookup()
+					require.Empty(t, ip)
+					time.Sleep(700 * time.Millisecond)
+					msg, ip := lookup() // soon enough
+					require.Equal(t, "192.0.2.1", ip)
+					require.Zero(t, msg.Answer[0].Header().Ttl)
+					require.Nil(t, msg.IsEdns0())
+					key := query.Question[0].String()
+					cached, _, _ := r.cache.GetWithExpire(key)
+					r.cache.SetWithExpire(key, cached, time.Now().Add(-2*time.Second))
+					start := time.Now()
+					_, ip = lookup()
+					require.Equal(t, tt.want, ip)
+					require.Less(t, time.Since(start), expiredPatience+300*time.Millisecond)
+				})
+			}
+		}
 	}
 }

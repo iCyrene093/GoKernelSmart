@@ -185,10 +185,12 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
 		now := time.Now()
 		if expireTime.Before(now) {
+			outdated := isKeptAnyway(msg, q.Qtype)
 			setMsgTTL(msg, uint32(1))
-			if isIPRequest(q) && !hasRecord(msg, q.Qtype) {
-				// Unlike an old address this is of no use, there may be one by now.
-				fetchCtx, cancel := context.WithTimeout(ctx, expiredNoDataPatience)
+			if isIPRequest(q) && (outdated || !hasRecord(msg, q.Qtype)) {
+				// Unlike an address that just expired this is of little use, there may be a
+				// better one by now.
+				fetchCtx, cancel := context.WithTimeout(ctx, expiredPatience)
 				defer cancel()
 				if fresh, fetchErr := r.exchangeWithoutCache(fetchCtx, m); fetchErr == nil {
 					return fresh, nil
@@ -196,7 +198,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 				return // the fetch goes on if it just takes longer
 			}
 			continueFetch = true // Continue fetch
-		} else {
+		} else if !isKeptAnyway(msg, q.Qtype) {
 			// updating TTL by subtracting common delta time from each DNS record
 			updateMsgTTL(msg, uint32(time.Until(expireTime).Seconds()))
 		}
@@ -416,9 +418,10 @@ const noDataPatience = time.Second
 // for long.
 const noDataTTL = 5
 
-// expiredNoDataPatience is how long to wait for a new answer before an expired one without a
-// record is used again. It's short, as each lookup takes that long while the servers are down.
-const expiredNoDataPatience = 500 * time.Millisecond
+// expiredPatience is how long to wait for a new answer before an expired one without a record,
+// or with an address that wasn't meant to be cached, is used again. It's short, as each lookup
+// takes that long while the servers are down.
+const expiredPatience = 500 * time.Millisecond
 
 // ipExchange returns late with an answer without a record that the main servers didn't confirm.
 // It waits for them if they didn't answer yet, as long as ctx is valid, and returns the answer
@@ -470,7 +473,7 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, late f
 	// they are the ones who will have it first.
 	agree := func(mainRes *result, msg *D.Msg) *D.Msg {
 		if records := lo.Concat(mainRes.Msg.Answer, mainRes.Msg.Ns); len(records) != 0 {
-			limitMsgTTL(msg, minimalTTL(records))
+			limitMsgTTL(msg, cacheTTL(records, mainRes.Msg, qType))
 		}
 		return msg
 	}
