@@ -89,7 +89,7 @@ func (m *Manager) watchNetwork() {
 	})
 
 	var addrs lostAddrs
-	timer := time.NewTimer(networkInterval)
+	timer := time.NewTimer(time.Second) // know the addresses before they change
 	defer timer.Stop()
 	for {
 		notified := false
@@ -109,9 +109,6 @@ func (m *Manager) watchNetwork() {
 }
 
 func (m *Manager) checkNetwork(addrs *lostAddrs, notified bool) (next time.Duration) {
-	if !notified && addrs.present != nil && m.connections.Size() == 0 {
-		return networkInterval
-	}
 	present, err := iface.LocalAddrs()
 	if err != nil {
 		return networkInterval
