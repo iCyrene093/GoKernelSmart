@@ -23,7 +23,7 @@ type pooledClient struct {
 	seen  uint64    // packets received at since
 	since time.Time // of the first stream that saw no other packet
 
-	network time.Time // the last change of the network before the connection was made
+	network time.Time // fixed before the first dial, even while the handshake is pending
 
 	watch   N.StarvedWatch
 	starved bool // new streams avoid it from now on
@@ -33,9 +33,6 @@ type pooledClient struct {
 func (c *pooledClient) use(now time.Time) {
 	if received := c.PacketsReceived(); received == 0 || received != c.seen {
 		c.seen, c.since = received, now
-	}
-	if c.seen == 0 {
-		c.network = iface.LastChange()
 	}
 	c.SetLastVisited(now)
 }
@@ -51,7 +48,7 @@ func (c *pooledClient) stalled(now time.Time) bool {
 // outdated tells whether the network changed since the connection was made. It may be bound
 // to an interface that isn't connected anymore.
 func (c *pooledClient) outdated() bool {
-	return c.PacketsReceived() != 0 && !c.network.Equal(iface.LastChange())
+	return !c.network.Equal(iface.LastChange())
 }
 
 type PoolClient struct {
@@ -142,7 +139,7 @@ func (t *PoolClient) newClient(udp bool) (client Client, err error) {
 		client = NewClientV5(t.newClientOptionV5, udp, t.dialFn)
 	}
 
-	pooled := &pooledClient{Client: client, watch: t.starvedLimit.Watch()}
+	pooled := &pooledClient{Client: client, network: iface.LastChange(), watch: t.starvedLimit.Watch()}
 	pooled.use(time.Now())
 	clients.PushFront(pooled)
 	return client, nil

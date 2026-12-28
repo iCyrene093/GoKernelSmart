@@ -89,3 +89,25 @@ func TestPoolClientDropsOutdated(t *testing.T) {
 	get()
 	require.True(t, old.closed)
 }
+
+func TestPoolHandoverDuringDial(t *testing.T) {
+	for _, udp := range []bool{false, true} {
+		p := NewPoolClientV5(&ClientOptionV5{}, nil)
+		get := func() Client {
+			c, err := p.getClient(udp)
+			require.NoError(t, err)
+			if pooled, ok := c.(*pooledClient); ok {
+				return pooled.Client
+			}
+			return c
+		}
+		first := get()
+		require.Zero(t, first.PacketsReceived())
+		require.Same(t, first, get(), "concurrent requests share the pending dial")
+		iface.NotifyChange()
+		next := get()
+		require.NotSame(t, first, next, "pending handshakes belong to the old network")
+		require.Same(t, next, get())
+		require.NoError(t, p.Close())
+	}
+}
