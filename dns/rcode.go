@@ -40,6 +40,8 @@ type rcodeClient struct {
 var _ dnsClient = rcodeClient{}
 
 func (r rcodeClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	// The main and fallback queries may still be using the same request.
+	m = m.Copy()
 	m.Response = true
 	m.Rcode = r.rcode
 	return m, nil
