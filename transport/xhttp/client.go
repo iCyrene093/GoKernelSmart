@@ -52,6 +52,7 @@ type PacketUpWriter struct {
 	buf                  []byte
 	timer                *time.Timer
 	flushErr             error
+	onBroken             func() // called when a request got no response, its data is lost
 }
 
 func (c *PacketUpWriter) Write(b []byte) (int, error) {
@@ -128,6 +129,9 @@ func (c *PacketUpWriter) write(b []byte) (int, error) {
 
 	resp, err := c.transport.RoundTrip(req)
 	if err != nil {
+		if c.onBroken != nil {
+			c.onBroken()
+		}
 		return 0, err
 	}
 	defer resp.Body.Close()
@@ -651,6 +655,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	reqCtx, reqCancel := context.WithCancel(c.ctx) // reqCtx must alive during conn not closed
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
+	writer.onBroken = reqCancel                    // the download would hang, and for packets nothing else ends it
 
 	addrCtx := httputils.NewAddrContext(&conn.NetAddr, reqCtx)
 	downloadCtx := httptrace.WithClientTrace(addrCtx, &httptrace.ClientTrace{

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -22,6 +23,9 @@ type packetSender struct {
 
 	firstReplyBy time.Time // only accessed by Process
 	unanswered   unansweredPackets
+
+	conn    atomic.Pointer[C.PacketConn] // set by Process
+	writing atomic.Int64                 // since when in unix nanoseconds, 0 without a write
 
 	// destination NAT mapping
 	originToTarget map[string]netip.Addr
@@ -47,6 +51,20 @@ type unansweredPackets struct {
 	received int64
 	since    time.Time
 	last     time.Time
+}
+
+// checkWrite is called for each packet that comes. Some transports send in step with the
+// server, so a write on a dead path blocks until that times out, and no further packet
+// would be counted as unanswered.
+func (s *packetSender) checkWrite() {
+	since := s.writing.Load()
+	if since == 0 || time.Now().UnixNano()-since < int64(unansweredTimeout) {
+		return
+	}
+	if conn := s.conn.Load(); conn != nil && s.writing.CompareAndSwap(since, 0) {
+		log.Debugln("[UDP] sending is stuck, reconnecting")
+		_ = (*conn).SetReadDeadline(time.Now()) // like for unanswered packets
+	}
 }
 
 // sent returns true when the session should get a new outbound connection. received is
@@ -144,6 +162,7 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 }
 
 func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
+	s.conn.Store(&pc)
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -169,6 +188,7 @@ func (s *packetSender) dropAll() {
 }
 
 func (s *packetSender) Send(packet C.PacketAdapter) {
+	s.checkWrite()
 	select {
 	case <-s.ctx.Done():
 		packet.Drop() // sender closed before Send()
@@ -198,20 +218,25 @@ func (s *packetSender) handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, ad
 		return errors.New("udp addr invalid")
 	}
 
-	if _, err := pc.WriteTo(packet.Data(), addr); err != nil {
-		return err
-	}
 	// Retransmissions must not keep an unanswered Smart DNS or QUIC
 	// mapping alive indefinitely. Resume normal idle expiry after a reply.
+	tracker, ok := pc.(statistic.Tracker)
+	if ok && s.unanswered.sent(time.Now(), tracker.Info().DownloadTotal.Load()) {
+		log.Debugln("[UDP] no reply from %s, reconnecting", addr)
+		_ = pc.SetReadDeadline(time.Now()) // ends the session, the next packet starts a new one
+		return nil
+	}
+	s.writing.Store(time.Now().UnixNano())
+	_, err := pc.WriteTo(packet.Data(), addr)
+	s.writing.Store(0)
 	now := time.Now()
+	s.unanswered.last = now // a write that blocks is no pause
+	if err != nil {
+		return err
+	}
 	idle := now.Add(udpTimeout)
-	if tracker, ok := pc.(statistic.Tracker); ok {
+	if ok {
 		info := tracker.Info()
-		if s.unanswered.sent(now, info.DownloadTotal.Load()) {
-			log.Debugln("[UDP] no reply from %s, reconnecting", addr)
-			_ = pc.SetReadDeadline(now) // ends the session, the next packet starts a new one
-			return nil
-		}
 		if addr.Port == 53 || addr.Port == 443 {
 			if info.Metadata.WildcardTarget != "" && int(info.Metadata.DstPort) == addr.Port && info.DownloadTotal.Load() == 0 {
 				if s.firstReplyBy.IsZero() {

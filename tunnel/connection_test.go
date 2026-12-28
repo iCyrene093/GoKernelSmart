@@ -1,8 +1,13 @@
 package tunnel
 
 import (
+	"net"
+	"net/netip"
+	"sync"
 	"testing"
 	"time"
+
+	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/stretchr/testify/require"
 )
@@ -35,4 +40,54 @@ func TestUnansweredPackets(t *testing.T) {
 	require.Zero(t, send(15*time.Second, time.Hour, silentAfter(0)), "keepalives")
 	require.Zero(t, send(25*time.Second, time.Hour, never), "keepalives only")
 	require.Equal(t, unansweredTimeoutOneWay, send(time.Second, time.Hour, never), "one way")
+}
+
+type stuckPacketConn struct {
+	C.PacketConn
+	once    sync.Once
+	writing chan struct{}
+	ended   chan struct{}
+}
+
+func (c *stuckPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	c.once.Do(func() { close(c.writing) })
+	<-c.ended
+	return 0, net.ErrClosed
+}
+
+func (c *stuckPacketConn) SetReadDeadline(time.Time) error {
+	close(c.ended)
+	return nil
+}
+
+type testPacket struct {
+	C.PacketAdapter
+	metadata C.Metadata
+}
+
+func (p *testPacket) Data() []byte          { return []byte("x") }
+func (p *testPacket) Drop()                 {}
+func (p *testPacket) Metadata() *C.Metadata { return &p.metadata }
+
+func TestStuckWriteEndsSession(t *testing.T) {
+	conn := &stuckPacketConn{writing: make(chan struct{}), ended: make(chan struct{})}
+	sender := newPacketSender().(*packetSender)
+	defer sender.Close()
+	go sender.Process(conn, nil)
+	packet := &testPacket{metadata: C.Metadata{NetWork: C.UDP, DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 1}}
+	sender.Send(packet)
+	<-conn.writing
+	sender.Send(packet)
+	select {
+	case <-conn.ended:
+		t.Fatal("ended too early")
+	case <-time.After(50 * time.Millisecond):
+	}
+	sender.writing.Store(time.Now().Add(-unansweredTimeout).UnixNano())
+	sender.Send(packet)
+	select {
+	case <-conn.ended:
+	case <-time.After(time.Second):
+		t.Fatal("not ended")
+	}
 }
