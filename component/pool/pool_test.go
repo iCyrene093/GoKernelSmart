@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/iface"
+
 	"github.com/stretchr/testify/assert"
 )
 
@@ -70,4 +72,18 @@ func TestPool_MaxAge(t *testing.T) {
 	time.Sleep(time.Millisecond * 22)
 	elm, _ = pool.Get()
 	assert.Equal(t, 1, elm)
+}
+
+func TestPool_NetworkChange(t *testing.T) {
+	g := lg()
+	evicted := 0
+	pool := New[int](g, WithEvict[int](func(int) { evicted++ }))
+	pool.Put(100)
+	time.Sleep(time.Millisecond)
+	iface.NotifyChange()
+	time.Sleep(time.Millisecond)
+	pool.Put(200)
+	elm, _ := pool.Get()
+	assert.Equal(t, 200, elm)
+	assert.Equal(t, 1, evicted)
 }

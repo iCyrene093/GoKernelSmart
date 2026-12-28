@@ -43,6 +43,7 @@ type Session struct {
 	// pool
 	seq       uint64
 	idleSince time.Time
+	network   time.Time // the last change of the network before the connection was made
 	padding   *atomic.Pointer[padding.PaddingFactory]
 
 	peerVersion atomic.Uint32

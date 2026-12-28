@@ -10,6 +10,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -44,6 +45,9 @@ const (
 	// unansweredMaxPause ends the count. Keepalives, that nobody answers, are sent every
 	// 15 seconds or less often, and the peer may rely on the port they come from.
 	unansweredMaxPause = 10 * time.Second
+	// unansweredAfterChange is for a session from before the network changed. Its socket
+	// may be bound to an interface that isn't connected anymore.
+	unansweredAfterChange = 3 * time.Second
 )
 
 // unansweredPackets tells how long packets are sent without a reply.
@@ -51,6 +55,25 @@ type unansweredPackets struct {
 	received int64
 	since    time.Time
 	last     time.Time
+
+	networkChange  time.Time // the last one seen
+	changeSince    time.Time // when the first packet after it was sent, zero once answered
+	changeReceived int64
+}
+
+// sentAfter is like sent for a network change. Every session is only renewed once for it,
+// as the new one starts after the change.
+func (u *unansweredPackets) sentAfter(change, now time.Time, received int64) bool {
+	if u.last.IsZero() {
+		u.networkChange = change
+	}
+	if !u.networkChange.Equal(change) {
+		u.networkChange, u.changeSince, u.changeReceived = change, now, received
+	}
+	if u.changeReceived != received {
+		u.changeSince = time.Time{}
+	}
+	return !u.changeSince.IsZero() && now.Sub(u.changeSince) >= unansweredAfterChange
 }
 
 // checkWrite is called for each packet that comes. Some transports send in step with the
@@ -221,10 +244,14 @@ func (s *packetSender) handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, ad
 	// Retransmissions must not keep an unanswered Smart DNS or QUIC
 	// mapping alive indefinitely. Resume normal idle expiry after a reply.
 	tracker, ok := pc.(statistic.Tracker)
-	if ok && s.unanswered.sent(time.Now(), tracker.Info().DownloadTotal.Load()) {
-		log.Debugln("[UDP] no reply from %s, reconnecting", addr)
-		_ = pc.SetReadDeadline(time.Now()) // ends the session, the next packet starts a new one
-		return nil
+	if ok {
+		start, received := time.Now(), tracker.Info().DownloadTotal.Load()
+		changed := s.unanswered.sentAfter(iface.LastChange(), start, received) // before sent
+		if s.unanswered.sent(start, received) || changed {
+			log.Debugln("[UDP] no reply from %s, reconnecting", addr)
+			_ = pc.SetReadDeadline(start) // ends the session, the next packet starts a new one
+			return nil
+		}
 	}
 	s.writing.Store(time.Now().UnixNano())
 	_, err := pc.WriteTo(packet.Data(), addr)

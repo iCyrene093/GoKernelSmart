@@ -8,6 +8,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/iface"
 	C "github.com/metacubex/mihomo/constant"
 
 	list "github.com/bahlo/generic-list-go"
@@ -22,6 +23,8 @@ type pooledClient struct {
 	seen  uint64    // packets received at since
 	since time.Time // of the first stream that saw no other packet
 
+	network time.Time // the last change of the network before the connection was made
+
 	watch   N.StarvedWatch
 	starved bool // new streams avoid it from now on
 }
@@ -31,6 +34,9 @@ func (c *pooledClient) use(now time.Time) {
 	if received := c.PacketsReceived(); received == 0 || received != c.seen {
 		c.seen, c.since = received, now
 	}
+	if c.seen == 0 {
+		c.network = iface.LastChange()
+	}
 	c.SetLastVisited(now)
 }
 
@@ -39,6 +45,9 @@ func (c *pooledClient) use(now time.Time) {
 // notice, and a new connection would work meanwhile.
 func (c *pooledClient) stalled(now time.Time) bool {
 	received := c.PacketsReceived() // 0 without a connection, there is nothing to replace then
+	if received != 0 && !c.network.Equal(iface.LastChange()) {
+		return true // it may be bound to an interface that isn't connected anymore
+	}
 	return c.starved || received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
 }
 

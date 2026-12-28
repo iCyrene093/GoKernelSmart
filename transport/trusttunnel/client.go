@@ -14,6 +14,7 @@ import (
 	"github.com/metacubex/mihomo/common/httputils"
 	"github.com/metacubex/mihomo/common/once"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/iface"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/vmess"
 
@@ -61,6 +62,8 @@ type Client struct {
 
 	seen  uint64    // received at since, both guarded by PoolClient.mutex
 	since time.Time // of the first stream after which nothing arrived
+
+	network time.Time // the last change of the network before the connection was made
 }
 
 // stallTimeout is how long nothing may arrive on a connection, while new streams are
@@ -79,6 +82,9 @@ func (c *Client) received() uint64 {
 func (c *Client) use(now time.Time) {
 	if received := c.received(); received == 0 || received != c.seen {
 		c.seen, c.since = received, now
+	}
+	if c.seen == 0 {
+		c.network = iface.LastChange()
 	}
 }
 
@@ -427,6 +433,7 @@ func (c *PoolClient) getClient() (*Client, error) {
 		return nil, net.ErrClosed
 	}
 	now := time.Now()
+	c.retireChangedLocked()
 	c.retireStalledLocked(now)
 	transport, err := c.selectClientLocked()
 	if err != nil {
@@ -434,6 +441,20 @@ func (c *PoolClient) getClient() (*Client, error) {
 	}
 	transport.use(now)
 	return transport, nil
+}
+
+// retireChangedLocked is for connections from before the network changed. They may be bound
+// to an interface that isn't connected anymore.
+func (c *PoolClient) retireChangedLocked() {
+	change := iface.LastChange()
+	c.clients = slices.DeleteFunc(c.clients, func(t *Client) bool {
+		if t.network.Equal(change) || t.received() == 0 {
+			return false
+		}
+		c.retired = append(c.retired, t)
+		t.retire()
+		return true
+	})
 }
 
 func (c *PoolClient) retireStalledLocked(now time.Time) {

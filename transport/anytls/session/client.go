@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/transport/anytls/padding"
 	"github.com/metacubex/mihomo/transport/anytls/skiplist"
 	"github.com/metacubex/mihomo/transport/anytls/util"
@@ -70,6 +71,10 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 
 	if !c.disableReuse {
 		for session := c.getIdleSession(); session != nil; session = c.getIdleSession() {
+			if !session.network.Equal(iface.LastChange()) {
+				session.Close() // may be bound to an interface that isn't connected anymore
+				continue
+			}
 			if stream, err := c.openStream(session); err == nil {
 				return stream, nil
 			} // it ended just now, others may work
@@ -135,6 +140,7 @@ func (c *Client) getIdleSession() (idle *Session) {
 }
 
 func (c *Client) createSession(ctx context.Context) (*Session, error) {
+	network := iface.LastChange()
 	underlying, err := c.dialOut(ctx)
 	if err != nil {
 		return nil, err
@@ -142,6 +148,7 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 
 	session := NewClientSession(underlying, c.padding, c.clientMetadata)
 	session.seq = c.sessionCounter.Add(1)
+	session.network = network
 	// The path of the others that were idle since then is most likely dead as well.
 	// Without this, one stream after another would fail to find that out.
 	session.synTimeout = func() { c.closeIdleSince(time.Now().Add(-synAckTimeout)) }

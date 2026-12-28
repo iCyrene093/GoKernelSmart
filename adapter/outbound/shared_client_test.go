@@ -10,6 +10,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/iface"
 
 	"github.com/metacubex/sing/common"
 	"github.com/stretchr/testify/assert"
@@ -256,4 +257,27 @@ func TestWatchedConnUpstream(t *testing.T) {
 	_, ok := common.Cast[syscall.Conn](watched) // for the brutal of sing-mux
 	assert.True(t, ok)
 	assert.Same(t, watched, N.UnwrapReader(watched), "reads must be counted")
+}
+
+func TestSharedClientReplacedAfterNetworkChange(t *testing.T) {
+	s, clients := newTestSharedClient(t)
+	iface.NotifyChange()
+	a, err := s.Dial((*testClient).dial)
+	require.NoError(t, err)
+	require.Len(t, *clients, 1, "had no connection yet")
+	b, err := s.Dial((*testClient).dial)
+	require.NoError(t, err)
+	require.Len(t, *clients, 1)
+	time.Sleep(time.Millisecond)
+	iface.NotifyChange()
+	for i := 0; i < 2; i++ {
+		c, err := s.Dial((*testClient).dial)
+		require.NoError(t, err)
+		defer c.Close()
+		require.Len(t, *clients, 2, "once for each change")
+	}
+	require.Zero(t, (*clients)[0].closed, "its streams go on")
+	_ = a.Close()
+	_ = b.Close()
+	require.Equal(t, 1, (*clients)[0].closed)
 }

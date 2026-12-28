@@ -91,3 +91,35 @@ func TestStuckWriteEndsSession(t *testing.T) {
 		t.Fatal("not ended")
 	}
 }
+
+func TestUnansweredAfterNetworkChange(t *testing.T) {
+	// send returns how long after the change the session is renewed, 0 for not at all
+	send := func(interval time.Duration, received func(at time.Duration) int64) time.Duration {
+		var u unansweredPackets
+		start := time.Now()
+		change := start.Add(-time.Minute) // before the session, doesn't matter
+		for at := time.Duration(0); at < 25*time.Second; at += interval {
+			if at == 5*time.Second {
+				change = start.Add(at)
+			}
+			if u.sentAfter(change, start.Add(at), received(at)) {
+				return at - 5*time.Second
+			}
+			u.sent(start.Add(at), received(at))
+		}
+		return 0
+	}
+	require.Zero(t, send(time.Second, func(at time.Duration) int64 { return int64(at) }), "still works")
+	require.Zero(t, send(time.Second, func(at time.Duration) int64 {
+		if at >= 7*time.Second {
+			return 2
+		}
+		return 1
+	}), "answered in time")
+	require.Equal(t, unansweredAfterChange, send(time.Second, func(at time.Duration) int64 {
+		if at > 5*time.Second {
+			at = 5 * time.Second
+		}
+		return int64(at)
+	}), "path died")
+}

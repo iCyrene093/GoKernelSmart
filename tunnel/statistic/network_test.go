@@ -1,0 +1,52 @@
+package statistic
+
+import (
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestLostAddrs(t *testing.T) {
+	a, b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	set := func(addrs ...netip.Addr) map[netip.Addr]struct{} {
+		m := make(map[netip.Addr]struct{})
+		for _, addr := range addrs {
+			m[addr] = struct{}{}
+		}
+		return m
+	}
+	var l lostAddrs
+	now := time.Now()
+	lost, pending := l.update(set(a, b), now)
+	require.False(t, lost || pending)
+
+	lost, pending = l.update(set(b), now)
+	require.True(t, lost && pending)
+	require.False(t, l.gone(a, now), "within the grace period")
+
+	// comes back in time
+	lost, pending = l.update(set(a, b), now.Add(time.Second))
+	require.False(t, lost || pending)
+	require.False(t, l.gone(a, now.Add(time.Hour)))
+
+	l.update(set(b), now)
+	now = now.Add(addressGrace)
+	lost, pending = l.update(set(b), now)
+	require.False(t, lost || pending)
+	require.True(t, l.gone(a, now))
+	require.False(t, l.gone(b, now))
+	require.False(t, l.gone(netip.Addr{}, now), "unknown address")
+	require.False(t, l.gone(netip.MustParseAddr("10.0.0.1"), now), "address of a tunnel, never one of this host")
+	l.forget(now.Add(time.Minute))
+	require.False(t, l.gone(a, now))
+}
+
+func TestLocalAddr(t *testing.T) {
+	require.Equal(t, "192.0.2.1", localAddr(&net.TCPAddr{IP: net.ParseIP("192.0.2.1")}).String())
+	require.False(t, localAddr(nil).IsValid())
+	require.False(t, localAddr((*net.TCPAddr)(nil)).IsValid())
+	require.False(t, localAddr(&net.UnixAddr{}).IsValid())
+}

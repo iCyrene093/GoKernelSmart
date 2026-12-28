@@ -23,6 +23,7 @@ func init() {
 	}
 
 	go DefaultManager.handle()
+	go DefaultManager.watchNetwork()
 }
 
 type Manager struct {

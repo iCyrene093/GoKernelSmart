@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/mihomo/component/iface"
 )
 
 type Factory[T any] func(context.Context) (T, error)
@@ -57,6 +59,13 @@ func (p *pool[T]) GetContext(ctx context.Context) (T, error) {
 		case item := <-p.ch:
 			elm := item
 			if p.maxAge != 0 && now.Sub(item.time).Milliseconds() > p.maxAge {
+				if p.evict != nil {
+					p.evict(elm.elm)
+				}
+				continue
+			}
+			if item.time.Before(iface.LastChange()) {
+				// a connection may be bound to an interface that isn't connected anymore
 				if p.evict != nil {
 					p.evict(elm.elm)
 				}

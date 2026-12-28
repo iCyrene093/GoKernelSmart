@@ -7,6 +7,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/iface"
 
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/sing/common/buf"
@@ -43,7 +44,10 @@ type sharedClient[T any] struct {
 type clientLease[T any] struct {
 	client T
 	watch  pathWatch
-	refs   int // guarded by sharedClient.mu
+
+	// guarded by sharedClient.mu
+	refs    int
+	network time.Time // the last change of the network before the client was in use
 }
 
 // newSharedClient makes the first client at once, to report a wrong config. make
@@ -59,7 +63,7 @@ func newSharedClient[T any](make func(watch *pathWatch) (T, error), close func(T
 }
 
 func (s *sharedClient[T]) newLease() (*clientLease[T], error) {
-	lease := &clientLease[T]{}
+	lease := &clientLease[T]{network: iface.LastChange()}
 	lease.watch.starved = s.starved.Watch()
 	client, err := s.make(&lease.watch)
 	if err != nil {
@@ -86,6 +90,14 @@ func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
 	stalled := s.current.watch.stalled(now)
 	if !packets && s.current.watch.starving(now) { // one of a few packets is fine with little
 		stalled = true
+	}
+	// Its connections may be bound to an interface that isn't connected anymore.
+	if change := iface.LastChange(); !change.Equal(s.current.network) {
+		if s.current.watch.current() == 0 {
+			s.current.network = change
+		} else {
+			stalled = true
+		}
 	}
 	if stalled && len(s.retired) < maxRetiredClients {
 		lease, err := s.newLease()
