@@ -207,47 +207,26 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		cache := false
 		var late func() *D.Msg
-		var postponed *D.Msg
 
-		store := func(msg *D.Msg) {
-			r.networkMu.RLock()
-			defer r.networkMu.RUnlock()
-			if generation == r.generation && r.resets == 0 {
-				putMsgToCache(r.cache, q, msg)
-			}
-		}
-
-		defer func() {
-			if late == nil {
-				cancel()
-			} else {
-				go func() { // after the answer for now was stored
-					defer cancel()
-					if msg := late(); msg != nil {
-						store(msg)
-					} else if postponed != nil {
-						store(postponed)
-					}
-				}()
-			}
-		}()
 		defer func() {
 			if err != nil {
+				cancel()
 				result = &D.Msg{}
 				result.Opcode = retryNum
 				retryNum++
 				return
 			}
-
+			if late != nil {
+				r.storeUnconfirmed(q, result.Copy(), generation, late, cancel)
+				return
+			}
+			cancel()
 			if cache {
-				if late != nil {
-					// an expired address is still better than none until the main servers are done
-					if old, _, hit := getMsgFromCache(r.cache, q); hit && hasRecord(old, q.Qtype) {
-						postponed = result.Copy()
-						return
-					}
+				r.networkMu.RLock()
+				defer r.networkMu.RUnlock()
+				if generation == r.generation && r.resets == 0 {
+					putMsgToCache(r.cache, q, result)
 				}
-				store(result)
 			}
 		}()
 
@@ -304,6 +283,43 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	return
 }
 
+// storeUnconfirmed caches an answer without a record that only the fallback servers gave, and
+// what late returns once the main servers are done. It must be the only one to store something
+// for q until it returns, but a later lookup may be faster than late.
+func (r *Resolver) storeUnconfirmed(q D.Question, msg *D.Msg, generation uint64, late func() *D.Msg, done func()) {
+	r.networkMu.Lock()
+	defer r.networkMu.Unlock()
+	if generation != r.generation || r.resets != 0 {
+		done()
+		return
+	}
+	// Even an expired address is better than none until the main servers are done.
+	cached, expires, _ := r.cache.GetWithExpire(q.String())
+	keep := cached != nil && hasRecord(cached, q.Qtype)
+	if !keep {
+		putMsgToCache(r.cache, q, msg)
+		cached, _, _ = r.cache.GetWithExpire(q.String())
+	}
+	go func() {
+		defer done()
+		confirmed := late()
+		r.networkMu.Lock() // nothing may be stored between the check and our answer
+		defer r.networkMu.Unlock()
+		if generation != r.generation || r.resets != 0 {
+			return
+		}
+		// Each stored message is another copy, so this is one from a later lookup, or it was flushed.
+		if current, _, _ := r.cache.GetWithExpire(q.String()); current != cached {
+			return
+		}
+		if confirmed != nil {
+			putMsgToCache(r.cache, q, confirmed)
+		} else if keep && expires.Before(time.Now()) {
+			putMsgToCache(r.cache, q, msg)
+		}
+	}()
+}
+
 func (r *Resolver) matchPolicy(m *D.Msg) []dnsClient {
 	if r.policy == nil {
 		return nil
@@ -351,12 +367,14 @@ const mainPatience = 2 * time.Second
 // the usual answer for the IPv6 address of most names, so it can't take the whole time either.
 const noDataPatience = time.Second
 
-// noDataTTL is for an answer without a record that only the fallback servers gave, because
-// the main ones failed or didn't answer yet. It must not hide what they know for long.
+// noDataTTL is for an answer without a record that only the fallback servers gave: the main
+// ones failed, didn't answer yet, or have one that is filtered. It must not hide an address
+// for long.
 const noDataTTL = 5
 
-// ipExchange may return before the main servers answered. Then late isn't nil: it waits for
-// them, as long as ctx is valid, and returns the answer to use from then on or nil.
+// ipExchange returns late with an answer without a record that the main servers didn't confirm.
+// It waits for them if they didn't answer yet, as long as ctx is valid, and returns the answer
+// to use from then on, or nil if they don't have one.
 func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, late func() *D.Msg, err error) {
 	if matched := r.matchPolicy(m); len(matched) != 0 {
 		res := <-r.asyncExchange(ctx, matched, m)
@@ -397,8 +415,9 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, late f
 	qType := m.Question[0].Qtype
 	// the main servers have answered, but not with something to use
 	rejected := func(mainRes, res *result) (*D.Msg, func() *D.Msg, error) {
-		if mainRes.Error != nil && res.Error == nil && !hasRecord(res.Msg, qType) {
+		if res.Error == nil && !hasRecord(res.Msg, qType) && (mainRes.Error != nil || hasRecord(mainRes.Msg, qType)) {
 			limitMsgTTL(res.Msg, noDataTTL)
+			return res.Msg, func() *D.Msg { return nil }, nil
 		}
 		return res.Msg, nil, res.Error
 	}

@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -21,6 +22,7 @@ type slowClient struct {
 	ip       string // none for NXDOMAIN unless noData is set
 	noData   bool
 	nxDomain bool // with a SOA record
+	noSOA    bool
 	err      error
 }
 
@@ -44,7 +46,9 @@ func (c *slowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 		if c.nxDomain {
 			r.Rcode = D.RcodeNameError
 		}
-		r.Ns = []D.RR{&D.SOA{Hdr: D.RR_Header{Name: "example.", Rrtype: D.TypeSOA, Class: D.ClassINET, Ttl: 600}, Minttl: 600}}
+		if !c.noSOA {
+			r.Ns = []D.RR{&D.SOA{Hdr: D.RR_Header{Name: "example.", Rrtype: D.TypeSOA, Class: D.ClassINET, Ttl: 600}, Minttl: 600}}
+		}
 	} else if c.ip == "" {
 		r.Rcode = D.RcodeNameError
 	} else {
@@ -171,6 +175,8 @@ func TestFallbackNoDataIsReplacedByLateMain(t *testing.T) {
 		"main fails at once":      {&slowClient{err: errors.New("fail")}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
 		"main fails after a time": {&slowClient{err: errors.New("fail"), delay: 2500 * time.Millisecond}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
 		"fails, fallback is slow": {&slowClient{err: errors.New("fail"), delay: 2500 * time.Millisecond}, &slowClient{noData: true, delay: 2800 * time.Millisecond}, false, "", noDataTTL * time.Second},
+		"main is polluted":        {&slowClient{ip: "192.0.2.66"}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
+		"polluted after a time":   {&slowClient{ip: "192.0.2.66", delay: 2500 * time.Millisecond}, &slowClient{noData: true}, false, "", noDataTTL * time.Second},
 		"fails, unknown name":     {&slowClient{err: errors.New("fail")}, &slowClient{nxDomain: true}, false, "", noDataTTL * time.Second},
 	} {
 		tt := tt
@@ -237,5 +243,67 @@ func TestFallbackNoDataKeepsExpiredAnswer(t *testing.T) {
 				require.Equal(t, "", at(5500*time.Millisecond))
 			}
 		})
+	}
+}
+
+// scriptedClient answers each query in another way.
+type scriptedClient struct {
+	calls   atomic.Int32
+	answers []*slowClient
+}
+
+func (c *scriptedClient) Address() string  { return "scripted" }
+func (c *scriptedClient) ResetConnection() {}
+func (c *scriptedClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	n := int(c.calls.Add(1)) - 1
+	if n >= len(c.answers) {
+		return nil, errors.New("unexpected query")
+	}
+	return c.answers[n].ExchangeContext(ctx, m)
+}
+
+// The main servers may answer a lookup only after a later one for the same name is done.
+func TestFallbackLateMainKeepsNewerAnswer(t *testing.T) {
+	const late = 4 * time.Second
+	for name, tt := range map[string]struct {
+		first, second *slowClient
+		ip            string // cached in the end
+	}{
+		"late without a record":   {&slowClient{delay: late, noData: true}, &slowClient{ip: "192.0.2.2"}, "192.0.2.2"},
+		"late with an old record": {&slowClient{delay: late, ip: "192.0.2.1"}, &slowClient{ip: "192.0.2.2"}, "192.0.2.2"},
+		"late failure":            {&slowClient{delay: late, err: errors.New("fail")}, &slowClient{ip: "192.0.2.2"}, "192.0.2.2"},
+		"never":                   {&slowClient{delay: time.Hour}, &slowClient{ip: "192.0.2.2"}, "192.0.2.2"},
+		// the later lookup knows nothing for sure and must not hide the address that arrived meanwhile
+		"later one fails after": {&slowClient{delay: 3500 * time.Millisecond, ip: "192.0.2.1"}, &slowClient{delay: 700 * time.Millisecond, err: errors.New("fail")}, "192.0.2.1"},
+	} {
+		tt := tt
+		for _, lazy := range []bool{false, true} {
+			lazy := lazy
+			for _, expired := range []bool{false, true} { // or the name wasn't cached before
+				expired := expired
+				t.Run(fmt.Sprintf("%s/lazy=%t/expired=%t", name, lazy, expired), func(t *testing.T) {
+					t.Parallel()
+					fallback := &slowClient{noData: true, noSOA: !expired} // not cached, so the name is looked up again
+					r := &Resolver{main: []dnsClient{&scriptedClient{answers: []*slowClient{tt.first, tt.second}}}, fallback: []dnsClient{fallback}, fallbackLazyQuery: lazy, cache: Config{}.newCache()}
+					query := new(D.Msg)
+					query.SetQuestion("host.example.", D.TypeA)
+					if expired {
+						old, _ := (&slowClient{ip: "192.0.2.9"}).ExchangeContext(context.Background(), query)
+						r.cache.SetWithExpire(query.Question[0].String(), old, time.Now().Add(-time.Second))
+					}
+					start := time.Now()
+					_, err := r.ExchangeContext(context.Background(), query.Copy())
+					require.NoError(t, err)
+					time.Sleep(time.Until(start.Add(3200 * time.Millisecond)))
+					_, err = r.ExchangeContext(context.Background(), query.Copy())
+					require.NoError(t, err)
+					time.Sleep(time.Until(start.Add(5500 * time.Millisecond)))
+					msg, expires, hit := getMsgFromCache(r.cache, query.Question[0])
+					require.True(t, hit)
+					require.Equal(t, []netip.Addr{netip.MustParseAddr(tt.ip)}, msgToIP(msg))
+					require.Greater(t, time.Until(expires), 10*time.Second)
+				})
+			}
+		}
 	}
 }
