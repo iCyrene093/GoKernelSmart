@@ -100,3 +100,35 @@ func TestHandoverDoTLateTimeout(t *testing.T) {
 	c.resetPool(c.generation + 1)
 	require.Zero(t, c.connections.Len())
 }
+
+func TestHandoverCachedAnswers(t *testing.T) {
+	for _, algorithm := range []string{"lru", "arc"} {
+		for name, old := range map[string]*slowClient{
+			"address":  {ip: "192.0.2.1"},
+			"negative": {nxDomain: true},
+		} {
+			t.Run(algorithm+"/"+name, func(t *testing.T) {
+				c := &scriptedClient{answers: []*slowClient{old, {ip: "192.0.2.2"}}}
+				r := NewResolverFromClient(c)
+				r.cache = Config{CacheAlgorithm: algorithm}.newCache()
+				lookup := func() string {
+					ips, err := r.LookupIPv4(context.Background(), "internal.example")
+					if err != nil {
+						return ""
+					}
+					return ips[0].String()
+				}
+				require.Equal(t, old.ip, lookup())
+				r.ResetConnection()
+				require.Equal(t, old.ip, lookup())
+				require.EqualValues(t, 1, c.calls.Load(), "same network")
+				// Mark the cached answer as belonging to a previous network
+				// without changing the interface for other tests.
+				r.network = time.Now().Add(-time.Hour)
+				require.Equal(t, "192.0.2.2", lookup())
+				require.Equal(t, "192.0.2.2", lookup())
+				require.EqualValues(t, 2, c.calls.Load())
+			})
+		}
+	}
+}

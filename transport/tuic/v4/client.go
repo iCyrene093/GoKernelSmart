@@ -435,7 +435,11 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
 	if t.FastOpen {
 		return N.NewEarlyConn(bufConn, response), nil
 	}
+	// Only the synchronous response is part of dialing. Once handed off
+	// (including FastOpen), the stream must outlive the dial context.
+	done := N.SetupContextForConn(ctx, stream)
 	err = response()
+	done(&err)
 	if err != nil {
 		return nil, err
 	}
