@@ -302,6 +302,11 @@ func (r *Resolver) shouldOnlyQueryFallback(m *D.Msg) bool {
 	return false
 }
 
+// mainPatience is how long the answer of the fallback servers is held back for the main
+// ones. When those are down it would otherwise take the whole time an application waits,
+// for every name. It leaves time to send a lost query again.
+const mainPatience = 2 * time.Second
+
 func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
 	if matched := r.matchPolicy(m); len(matched) != 0 {
 		res := <-r.asyncExchange(ctx, matched, m)
@@ -327,25 +332,53 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 	if !r.fallbackLazyQuery {
 		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
 	}
-	res := <-msgCh
-	if res.Error == nil {
-		if ips := msgToIP(res.Msg); len(ips) != 0 {
-			shouldNotFallback := lo.EveryBy(ips, func(ip netip.Addr) bool {
-				return !r.shouldIPFallback(ip)
-			})
-			if shouldNotFallback {
-				msg, err = res.Msg, res.Error // no need to wait for fallback result
-				return
-			}
+	accept := func(res *result) bool {
+		if res.Error != nil {
+			return false
 		}
+		ips := msgToIP(res.Msg)
+		return len(ips) != 0 && lo.EveryBy(ips, func(ip netip.Addr) bool {
+			return !r.shouldIPFallback(ip)
+		})
+	}
+
+	patience := time.NewTimer(mainPatience)
+	defer patience.Stop()
+	select {
+	case res := <-msgCh:
+		if accept(res) {
+			return res.Msg, res.Error // no need to wait for fallback result
+		}
+		if fallbackMsg == nil {
+			fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
+		}
+		res = <-fallbackMsg
+		return res.Msg, res.Error
+	case <-patience.C:
 	}
 
 	if fallbackMsg == nil {
 		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
 	}
-	res = <-fallbackMsg
-	msg, err = res.Msg, res.Error
-	return
+	var res *result // of the fallback servers
+	for {
+		select {
+		case mainRes := <-msgCh:
+			if accept(mainRes) {
+				return mainRes.Msg, mainRes.Error
+			}
+			if res == nil {
+				res = <-fallbackMsg
+			}
+			return res.Msg, res.Error
+		case res = <-fallbackMsg:
+			// they may not know names that the main servers do
+			if res.Error == nil && res.Msg.Rcode != D.RcodeNameError {
+				return res.Msg, res.Error
+			}
+			fallbackMsg = nil
+		}
+	}
 }
 
 func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (ips []netip.Addr, err error) {
