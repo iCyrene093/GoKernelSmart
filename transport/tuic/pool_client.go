@@ -45,10 +45,13 @@ func (c *pooledClient) use(now time.Time) {
 // notice, and a new connection would work meanwhile.
 func (c *pooledClient) stalled(now time.Time) bool {
 	received := c.PacketsReceived() // 0 without a connection, there is nothing to replace then
-	if received != 0 && !c.network.Equal(iface.LastChange()) {
-		return true // it may be bound to an interface that isn't connected anymore
-	}
-	return c.starved || received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
+	return c.outdated() || c.starved || received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
+}
+
+// outdated tells whether the network changed since the connection was made. It may be bound
+// to an interface that isn't connected anymore.
+func (c *pooledClient) outdated() bool {
+	return c.PacketsReceived() != 0 && !c.network.Equal(iface.LastChange())
 }
 
 type PoolClient struct {
@@ -177,7 +180,7 @@ func (t *PoolClient) getClient(udp bool) (Client, error) {
 		for it := clients.Front(); it != nil; {
 			client := it.Value
 			idle := 30 * time.Minute
-			if client.starved {
+			if client.starved || client.outdated() { // never used again
 				idle = time.Minute
 			}
 			if client != bestClient && client.OpenStreams() == 0 && now.Sub(client.LastVisited()) > idle {

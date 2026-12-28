@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/iface"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/stretchr/testify/require"
@@ -30,7 +31,7 @@ func (c *fakeClient) DialContext(context.Context, *C.Metadata) (net.Conn, error)
 func TestPoolClientAvoidsStalled(t *testing.T) {
 	pool := NewPoolClientV5(&ClientOptionV5{}, nil)
 	busy, idle := &fakeClient{received: 10, streams: 5}, &fakeClient{received: 10}
-	pooledBusy, pooledIdle := &pooledClient{Client: busy}, &pooledClient{Client: idle}
+	pooledBusy, pooledIdle := &pooledClient{network: iface.LastChange(), Client: busy}, &pooledClient{network: iface.LastChange(), Client: idle}
 	pool.tcpClients.PushBack(pooledBusy)
 	pool.tcpClients.PushBack(pooledIdle)
 	get := func() Client {
@@ -57,4 +58,34 @@ func TestPoolClientAvoidsStalled(t *testing.T) {
 	require.NotSame(t, idle, client)
 	require.NotSame(t, busy, client)
 	require.Equal(t, 3, pool.tcpClients.Len())
+}
+
+type closingClient struct {
+	fakeClient
+	closed bool
+}
+
+func (c *closingClient) Close() { c.closed = true }
+
+func TestPoolClientDropsOutdated(t *testing.T) {
+	pool := NewPoolClientV5(&ClientOptionV5{}, nil)
+	old := &closingClient{fakeClient: fakeClient{received: 1, streams: 1}}
+	client := &pooledClient{Client: old, network: iface.LastChange()}
+	client.seen, client.since = 1, time.Now()
+	pool.tcpClients.PushFront(client)
+	get := func() Client {
+		c, err := pool.getClient(false)
+		require.NoError(t, err)
+		return c
+	}
+	require.True(t, get() == Client(client))
+
+	iface.NotifyChange()
+	require.False(t, get() == Client(client), "from before the network changed")
+	old.visited = time.Now().Add(-2 * time.Minute)
+	get()
+	require.False(t, old.closed, "its stream goes on")
+	old.streams = 0
+	get()
+	require.True(t, old.closed)
 }
