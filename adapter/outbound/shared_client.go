@@ -92,15 +92,17 @@ func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
 		stalled = true
 	}
 	// Its connections may be bound to an interface that isn't connected anymore.
+	changed := false
 	if change := iface.LastChange(); !change.Equal(s.current.network) {
-		if s.current.watch.current() == 0 {
+		if s.current.refs == 0 && s.current.watch.current() == 0 {
 			s.current.network = change
 		} else {
-			stalled = true
+			changed = true
 		}
 	}
-	// Replacing an idle client needs no extra retirement slot.
-	if stalled && (s.current.refs == 0 || len(s.retired) < maxRetiredClients) {
+	// Limit speculative replacements only. A network change requires a
+	// fresh client even when every slot is busy. Old streams still drain.
+	if changed || (stalled && (s.current.refs == 0 || len(s.retired) < maxRetiredClients)) {
 		lease, err := s.newLease()
 		if err != nil {
 			return nil, err
