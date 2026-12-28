@@ -1,6 +1,8 @@
 package lru
 
 import (
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -181,4 +183,34 @@ func TestCloneTo(t *testing.T) {
 
 	n.Set("5", 5)
 	assert.False(t, n.Exist("1"))
+}
+
+// Both caches stay in use for a while when the config is reloaded, each with its own lock.
+func TestCloneToSharesNothing(t *testing.T) {
+	values := []string{"a", strings.Repeat("b", 1000)}
+	old := New[int, string](WithSize[int, string](8))
+	old.Set(1, values[0])
+	clone := New[int, string](WithSize[int, string](8))
+	old.CloneTo(clone)
+	old.Set(1, values[1])
+	if value, _ := clone.Get(1); value != values[0] {
+		t.Fatal("changed along with the other one")
+	}
+
+	var wg sync.WaitGroup
+	for _, cache := range []*LruCache[int, string]{old, clone} {
+		cache := cache
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10000; i++ {
+				cache.Set(1, values[i%2])
+				if value, _ := cache.Get(1); value != values[i%2] {
+					t.Error("not what was set")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
