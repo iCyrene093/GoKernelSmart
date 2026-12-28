@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -49,6 +50,11 @@ type Resolver struct {
 	policy                []dnsPolicy
 	policyClients         []dnsClient // clients that only exist because of policy
 	defaultResolver       *Resolver
+
+	// Serialize network changes with the final cache write, never with I/O.
+	networkMu  sync.RWMutex
+	generation uint64
+	resets     int
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -195,6 +201,9 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	retryNum := 0
 	retryMax := 3
 	fn := func() (result *D.Msg, err error) {
+		r.networkMu.RLock()
+		generation := r.generation
+		r.networkMu.RUnlock()
 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		defer cancel()
 		cache := false
@@ -208,7 +217,11 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 			}
 
 			if cache {
-				putMsgToCache(r.cache, q, result)
+				r.networkMu.RLock()
+				defer r.networkMu.RUnlock()
+				if generation == r.generation && r.resets == 0 {
+					putMsgToCache(r.cache, q, result)
+				}
 			}
 		}()
 
@@ -440,12 +453,24 @@ func (r *Resolver) ClearCache() {
 	}
 }
 
+// Forgetting a lookup stops new callers from joining it, but its result
+// could still overwrite a newer answer. Fence both ends of each reset,
+// including when resets overlap.
+func (r *Resolver) resetLookups(delta int) {
+	r.networkMu.Lock()
+	defer r.networkMu.Unlock()
+	r.resets += delta
+	r.generation++
+	r.group.Reset()
+}
+
 func (r *Resolver) ResetConnection() {
 	if r != nil {
 		// The network changed: lookups still in flight went out on the old network and may never be
 		// answered. Forget them before resetting the clients, which can block (DoH waits for clientMu),
 		// so new requests start a fresh lookup right away instead of joining the old ones.
-		r.group.Reset()
+		r.resetLookups(1)
+		defer r.resetLookups(-1)
 		for _, c := range r.main {
 			c.ResetConnection()
 		}
@@ -458,9 +483,6 @@ func (r *Resolver) ResetConnection() {
 		if dr := r.defaultResolver; dr != nil {
 			dr.ResetConnection()
 		}
-		// Forget them again after: a lookup that started while the clients were being reset may be using
-		// a connection from before the change, and requests made after ResetConnection must not join it.
-		r.group.Reset()
 	}
 }
 
