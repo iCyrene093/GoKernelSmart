@@ -1,9 +1,11 @@
 package shadowquic
 
 import (
+	"context"
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/net/deadline"
@@ -26,7 +28,9 @@ type association struct {
 	recvIDSet  map[uint16]struct{}
 	uniStreams map[string]*quic.SendStream
 
-	closed    chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	writing   atomic.Pointer[quic.SendStream] // only one writer under mu
 	closeOnce sync.Once
 	closeErr  error
 
@@ -35,6 +39,7 @@ type association struct {
 }
 
 func newAssociation(parent *connState, control *quic.Stream, mode udpMode) *association {
+	ctx, cancel := context.WithCancel(parent.ctx)
 	a := &association{
 		parent:        parent,
 		mode:          mode,
@@ -44,13 +49,14 @@ func newAssociation(parent *connState, control *quic.Stream, mode udpMode) *asso
 		sendIDSet:     make(map[uint16]struct{}),
 		recvIDSet:     make(map[uint16]struct{}),
 		uniStreams:    make(map[string]*quic.SendStream),
-		closed:        make(chan struct{}),
+		ctx:           ctx,
+		cancel:        cancel,
 		readDeadline:  deadline.MakePipeDeadline(),
 		writeDeadline: deadline.MakePipeDeadline(),
 	}
 	go a.readControl()
 	go func() {
-		<-parent.ctx.Done()
+		<-ctx.Done()
 		_ = a.Close()
 	}()
 	return a
@@ -65,16 +71,20 @@ func (a *association) readControl() {
 			return
 		}
 		a.mu.Lock()
+		if a.ctx.Err() != nil {
+			a.mu.Unlock()
+			return
+		}
 		a.recvIDSet[id] = struct{}{}
-		a.mu.Unlock()
 		a.parent.storeRecv(id, a, addr)
+		a.mu.Unlock()
 	}
 }
 
 func (a *association) deliver(packet receivedPacket) {
 	select {
 	case a.input <- packet:
-	case <-a.closed:
+	case <-a.ctx.Done():
 	default:
 	}
 }
@@ -83,7 +93,7 @@ func (a *association) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
 	case packet := <-a.input:
 		return copy(p, packet.data), packet.addr, nil
-	case <-a.closed:
+	case <-a.ctx.Done():
 		return 0, nil, net.ErrClosed
 	case <-a.readDeadline.Wait():
 		return 0, nil, os.ErrDeadlineExceeded
@@ -94,7 +104,7 @@ func (a *association) WaitReadFrom() ([]byte, func(), net.Addr, error) {
 	select {
 	case packet := <-a.input:
 		return packet.data, nil, packet.addr, nil
-	case <-a.closed:
+	case <-a.ctx.Done():
 		return nil, nil, nil, net.ErrClosed
 	case <-a.readDeadline.Wait():
 		return nil, nil, nil, os.ErrDeadlineExceeded
@@ -106,7 +116,7 @@ func (a *association) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 		return 0, errPacketTooLarge
 	}
 	select {
-	case <-a.closed:
+	case <-a.ctx.Done():
 		return 0, net.ErrClosed
 	case <-a.writeDeadline.Wait():
 		return 0, os.ErrDeadlineExceeded
@@ -122,6 +132,10 @@ func (a *association) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	// Close may have run while this writer waited for the previous one.
+	if a.ctx.Err() != nil {
+		return 0, net.ErrClosed
+	}
 	id, exists := a.sendIDs[key]
 	if !exists {
 		id, err = a.parent.allocSendID()
@@ -138,17 +152,27 @@ func (a *association) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 
 	switch a.mode {
 	case udpModeStream:
-		stream := a.uniStreams[key]
-		if stream == nil {
-			stream, err = a.parent.quicConn.OpenUniStreamSync(a.parent.ctx)
+		stream, opened := a.uniStreams[key]
+		if !opened {
+			stream, err = a.parent.quicConn.OpenUniStreamSync(a.ctx)
 			if err != nil {
 				return 0, err
 			}
+			a.uniStreams[key] = stream
+		}
+		// Publish before checking cancellation so Close either sees this
+		// stream or prevents the write from starting.
+		a.writing.Store(stream)
+		defer a.writing.Store(nil)
+		if a.ctx.Err() != nil {
+			return 0, net.ErrClosed
+		}
+		if !opened {
 			if err = WritePacketStreamHeader(stream, id); err != nil {
+				delete(a.uniStreams, key)
 				_ = stream.Close()
 				return 0, err
 			}
-			a.uniStreams[key] = stream
 		}
 		if err = WritePacketStreamPayload(stream, p); err != nil {
 			return 0, err
@@ -168,7 +192,7 @@ func (a *association) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 
 func (a *association) Close() error {
 	a.closeOnce.Do(func() {
-		close(a.closed)
+		a.cancel()
 		a.closeErr = a.close()
 	})
 	return a.closeErr
@@ -177,6 +201,11 @@ func (a *association) Close() error {
 func (a *association) close() error {
 	a.control.CancelRead(0)
 	_ = a.control.SetWriteDeadline(time.Now())
+	// A data stream may be waiting for flow control while holding mu.
+	// Interrupt only this association's write, not the shared connection.
+	if stream := a.writing.Load(); stream != nil {
+		_ = stream.SetWriteDeadline(time.Now())
+	}
 
 	a.mu.Lock()
 	sendIDSet := make(map[uint16]struct{}, len(a.sendIDSet))
