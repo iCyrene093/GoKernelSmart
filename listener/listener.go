@@ -673,8 +673,15 @@ func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 
 	// Close first, so that a port can move to another listener in one reload.
 	for name, oldListener := range inboundListeners {
-		newListener, ok := newListenerMap[name]
-		if ok && oldListener.Config().Equal(newListener.Config()) || !ok && !dropOld {
+		if newListener, ok := newListenerMap[name]; ok {
+			config := newListener.Config()
+			if oldListener.Config().Equal(config) {
+				continue
+			}
+			if updater, ok := oldListener.(interface{ UpdateConfig(C.InboundConfig) bool }); ok && updater.UpdateConfig(config) {
+				continue
+			}
+		} else if !dropOld {
 			continue
 		}
 		_ = oldListener.Close()

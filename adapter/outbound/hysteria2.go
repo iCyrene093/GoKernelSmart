@@ -16,6 +16,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/tuic/common"
+	webrtcobfs "github.com/metacubex/mihomo/transport/webrtc-obfs"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
@@ -155,6 +156,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	var salamanderPassword string
 	var geckoPassword string
 	var geckoMinPacketSize, geckoMaxPacketSize int
+	var webrtcSecret string
 	if len(option.Obfs) > 0 {
 		if option.ObfsPassword == "" {
 			return nil, errors.New("missing obfs password")
@@ -166,6 +168,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			geckoPassword = option.ObfsPassword
 			geckoMinPacketSize = option.ObfsMinPacketSize
 			geckoMaxPacketSize = option.ObfsMaxPacketSize
+		case "webrtc":
+			webrtcSecret = webrtcobfs.DeriveSTUNSecret(option.ObfsPassword)
 		default:
 			return nil, fmt.Errorf("unknown obfs type: %s", option.Obfs)
 		}
@@ -234,7 +238,6 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		UdpMTU:             option.UdpMTU,
 		ServerAddress:      M.ParseSocksaddr(addr),
 		PacketListener:     outbound.dialer,
-
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
 		},
@@ -338,6 +341,18 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			err := echConfig.ClientHandle(ctx, tlsCfg)
 			if err != nil {
 				return nil, nil, err
+			}
+			if webrtcSecret != "" {
+				baseDialer := dialer
+				dialer = qtls.PacketDialerFunc(func(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
+					pc, lerr := baseDialer.ListenPacket(ctx, network, address, rAddrPort)
+					if lerr != nil {
+						return nil, lerr
+					}
+					return webrtcobfs.WrapClientPacketConnWithConfig(pc, webrtcobfs.ClientConfig{
+						STUNSecret: webrtcSecret,
+					}), nil
+				})
 			}
 			pc, conn, err := common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
 			if err != nil {

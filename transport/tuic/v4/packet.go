@@ -94,9 +94,9 @@ func (q *quicStreamPacketConn) SetWriteDeadline(t time.Time) error {
 func (q *quicStreamPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	q.readMu.Lock()
 	defer q.readMu.Unlock()
-	if !q.closed.Load() && q.inputConn != nil {
+	if inputConn := q.inputConn; !q.closed.Load() && inputConn != nil {
 		var packet Packet
-		packet, err = ReadPacket(q.inputConn)
+		packet, err = ReadPacket(inputConn)
 		if err != nil {
 			return
 		}
@@ -111,9 +111,9 @@ func (q *quicStreamPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err err
 func (q *quicStreamPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
 	q.readMu.Lock()
 	defer q.readMu.Unlock()
-	if !q.closed.Load() && q.inputConn != nil {
+	if inputConn := q.inputConn; !q.closed.Load() && inputConn != nil {
 		var packet Packet
-		packet, err = ReadPacket(q.inputConn)
+		packet, err = ReadPacket(inputConn)
 		if err != nil {
 			return
 		}
