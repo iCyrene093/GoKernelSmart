@@ -108,6 +108,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stream := &streamConn{ReadCloser: r.Body, writer: w, controller: rc}
 		httputils.SetAddrFromRequest(&stream.NetAddr, r)
 		defer stream.closeWrapper()
+		defer httputils.ReleaseBody(r)()
 		conn = stream
 	}
 	if padded {

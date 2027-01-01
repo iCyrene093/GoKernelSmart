@@ -88,6 +88,7 @@ func (s *Service) Start(tcpListener net.Listener, udpConn net.PacketConn, tlsCon
 				return s.ctx
 			},
 			Protocols: protocols,
+			HTTP2:     httputils.TunnelHTTP2Config(),
 		}
 		listener := tcpListener
 		s.tcpListener = tcpListener
@@ -234,6 +235,7 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		wrapper := &h2ConnWrapper{
 			ExtendedConn: N.NewDeadlineConn(conn),
 		}
+		defer httputils.ReleaseBody(request)()
 		_ = s.handler.NewConnection(ctx, wrapper, M.Metadata{
 			Protocol:    "trusttunnel",
 			Source:      M.ParseSocksaddr(request.RemoteAddr),

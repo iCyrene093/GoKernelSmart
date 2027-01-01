@@ -50,6 +50,7 @@ func NewServerHandler(options ServerOption) http.Handler {
 				// so call N.NewDeadlineConn to add a safe wrapper
 				ExtendedConn: N.NewDeadlineConn(conn),
 			}
+			defer httputils.ReleaseBody(request)()
 			connHandler(wrapper)
 			wrapper.CloseWrapper()
 
