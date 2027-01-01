@@ -62,12 +62,12 @@ func TestTunRetryStopsWhenDisabled(t *testing.T) {
 	require.EqualValues(t, 1, starts.Load())
 }
 
-func TestTunRetryGivesUp(t *testing.T) {
-	starts := stubTun(t, 2, 100)
+func TestTunRetryGoesOn(t *testing.T) {
+	starts := stubTun(t, 2, 5) // more failures than delays
 	ReCreateTun(LC.Tun{Enable: true}, nil)
-	time.Sleep(500 * time.Millisecond)
-	require.EqualValues(t, 3, starts.Load())
 	require.False(t, tunRunning())
+	require.Eventually(t, tunRunning, 5*time.Second, 10*time.Millisecond)
+	require.EqualValues(t, 6, starts.Load())
 }
 
 func TestTunFileDescriptorIsNotRetried(t *testing.T) {

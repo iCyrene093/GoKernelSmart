@@ -507,9 +507,10 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 	log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())
 }
 
-// tunRetryDelays are the waits before another attempt after TUN failed to start.
-// The causes are often gone soon, like a device that is still being released or a
-// network that isn't up yet at boot, and nothing is proxied until TUN is there.
+// tunRetryDelays are the waits before another attempt after TUN failed to start, the
+// last one repeats. The causes are often gone soon, like a device that is still being
+// released or a network that isn't up yet at boot, but may also last until somebody
+// unlocks the device, and nothing is proxied until TUN is there.
 var tunRetryDelays = []time.Duration{5 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute}
 
 // tunGeneration changes with every config for TUN, which ends the attempts for an older one.
@@ -543,7 +544,10 @@ func reCreateTun(tunConf LC.Tun, tunnel C.Tunnel, generation int64, attempt int)
 	if err != nil {
 		log.Errorln("Start TUN listening error: %s", err.Error())
 		// a file descriptor is gone after the first attempt
-		if attempt < len(tunRetryDelays) && tunConf.FileDescriptor == 0 {
+		if tunConf.FileDescriptor == 0 {
+			if attempt >= len(tunRetryDelays) {
+				attempt = len(tunRetryDelays) - 1
+			}
 			delay, retryConf := tunRetryDelays[attempt], tunConf
 			log.Warnln("[TUN] Will try to start again in %s", delay)
 			time.AfterFunc(delay, func() {
