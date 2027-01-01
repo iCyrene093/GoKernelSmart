@@ -1,6 +1,7 @@
 package webrtcobfs
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -534,6 +535,7 @@ type dtlsLiteClient struct {
 	clientRandom [32]byte
 	serverRandom [32]byte
 	useEMS       bool
+	cookie       []byte // of the hello in transcript
 	transcript   []byte
 	masterSecret []byte
 	aead         *dtlsAEADState
@@ -568,7 +570,19 @@ func (c *dtlsLiteClient) start() []byte {
 
 // handle processes an incoming DTLS datagram and returns zero or more datagrams to send.
 // When c.done becomes true, c.keys contains the exported SRTP AEAD key pair.
+// handle leaves the handshake as it was if the datagram doesn't fit, like one that
+// belongs to an earlier handshake.
 func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
+	before := *c
+	out, err := c.handleRecords(datagram)
+	if err != nil {
+		*c = before
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *dtlsLiteClient) handleRecords(datagram []byte) ([][]byte, error) {
 	recs, err := parseDTLSRecords(datagram)
 	if err != nil {
 		return nil, err
@@ -611,7 +625,7 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 		}
 		switch hs.hsType {
 		case dtlsHSHelloVerifyRequest:
-			if c.sentFlight3 || len(c.transcript) > 0 {
+			if c.sentFlight3 {
 				continue
 			}
 			if len(hs.body) < 3 {
@@ -622,10 +636,14 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 				return nil, errDTLSBadRecord
 			}
 			cookie := hs.body[3 : 3+cLen]
+			if len(c.transcript) > 0 && bytes.Equal(cookie, c.cookie) {
+				continue // answers a hello that was sent again
+			}
+			c.cookie = append([]byte(nil), cookie...)
 			chBody := buildClientHelloBody(c.clientRandom, cookie)
 			chHS := marshalDTLSHandshake(dtlsHSClientHello, c.msgSeq, chBody)
 			c.msgSeq++
-			c.transcript = append(c.transcript[:0], chHS...)
+			c.transcript = append([]byte(nil), chHS...)
 			seq := c.recSeqE0
 			c.recSeqE0++
 			out = append(out, marshalDTLSRecord(dtlsContentHandshake, dtlsVer12, 0, seq, chHS))
@@ -823,6 +841,11 @@ type dtlsLiteServer struct {
 	recSeqE0     uint64
 	recSeqE1     uint64
 	ecdhPriv     *ecdh.PrivateKey
+	// The client sends its flight again if the answer gets lost or is late. The same
+	// answer has to go out, a new one would have other keys.
+	clientHello    []byte // that helloFlight answers
+	helloFlight    []byte
+	finishedFlight []byte
 	done         bool
 	keys         *srtpKeyPair
 }
@@ -840,7 +863,19 @@ func (s *dtlsLiteServer) makeCookie(clientKey string, clientRandom [32]byte) []b
 	return h.Sum(nil)[:20]
 }
 
+// handle leaves the handshake as it was if the datagram doesn't fit, like one that
+// belongs to an earlier handshake.
 func (s *dtlsLiteServer) handle(clientKey string, datagram []byte) ([][]byte, error) {
+	before := *s
+	out, err := s.handleRecords(clientKey, datagram)
+	if err != nil {
+		*s = before
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *dtlsLiteServer) handleRecords(clientKey string, datagram []byte) ([][]byte, error) {
 	recs, err := parseDTLSRecords(datagram)
 	if err != nil {
 		return nil, err
@@ -864,6 +899,10 @@ func (s *dtlsLiteServer) handle(clientKey string, datagram []byte) ([][]byte, er
 			hs, err := parseDTLSHandshake(plain)
 			if err != nil || hs.hsType != dtlsHSFinished || len(hs.body) != 12 {
 				return nil, errDTLSBadFinished
+			}
+			if s.finishedFlight != nil {
+				out = append(out, s.finishedFlight)
+				continue
 			}
 			want := finishedVerifyData(s.masterSecret, "client finished", s.transcript)
 			if !hmac.Equal(hs.body, want) {
@@ -889,6 +928,7 @@ func (s *dtlsLiteServer) handle(clientKey string, datagram []byte) ([][]byte, er
 			if err != nil {
 				return nil, err
 			}
+			s.finishedFlight = flight
 			s.done = true
 			continue
 		}
@@ -913,16 +953,25 @@ func (s *dtlsLiteServer) handle(clientKey string, datagram []byte) ([][]byte, er
 				hvrBody[2] = byte(len(wantCookie))
 				copy(hvrBody[3:], wantCookie)
 				hvrHS := marshalDTLSHandshake(dtlsHSHelloVerifyRequest, 0, hvrBody)
-				s.msgSeq = 1
 				seq := s.recSeqE0
 				s.recSeqE0++
 				out = append(out, marshalDTLSRecord(dtlsContentHandshake, dtlsVer12, 0, seq, hvrHS))
 				continue
 			}
 
+			if bytes.Equal(hs.raw, s.clientHello) {
+				if s.masterSecret == nil { // else the client has it already
+					out = append(out, s.helloFlight)
+				}
+				continue
+			}
+
 			s.clientRandom = cr
 			s.useEMS = hasEMS
-			s.transcript = append(s.transcript[:0], hs.raw...)
+			s.msgSeq = 1 // after HelloVerifyRequest
+			s.clientHello = append([]byte(nil), hs.raw...)
+			s.transcript = append([]byte(nil), hs.raw...)
+			s.masterSecret, s.aead, s.finishedFlight = nil, nil, nil
 
 			certDER, certPriv, err := generateEphemeralCert()
 			if err != nil {
@@ -990,11 +1039,15 @@ func (s *dtlsLiteServer) handle(clientKey string, datagram []byte) ([][]byte, er
 				s.recSeqE0++
 				flight = append(flight, marshalDTLSRecord(dtlsContentHandshake, dtlsVer12, 0, seq, part)...)
 			}
+			s.helloFlight = flight
 			out = append(out, flight)
 
 		case dtlsHSClientKeyExchange:
 			if s.ecdhPriv == nil || len(hs.body) < 2 {
 				return nil, errDTLSHandshake
+			}
+			if s.masterSecret != nil {
+				continue
 			}
 			pl := int(hs.body[0])
 			if len(hs.body) < 1+pl {

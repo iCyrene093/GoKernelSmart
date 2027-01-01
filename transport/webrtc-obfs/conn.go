@@ -14,6 +14,9 @@ const (
 	migrationAliasGrace = 15 * time.Second
 	stunIPGraceWindow   = 5 * time.Second
 	maxSessions         = 4096
+
+	minResendDelay   = 300 * time.Millisecond
+	maxFlightResends = 2
 )
 
 var errClosed = errors.New("webrtcobfs: connection closed")
@@ -522,15 +525,20 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 		}
 	}()
 
-	// Run STUN + DTLS 1.2 handshake with 300ms retry pacing.
-	req, _ := buildSTUNBindingRequest(c.iceUser, c.secret, 2130706431, 0x123456789ABCDEF0)
+	// Run STUN + DTLS 1.2 handshake. STUN is repeated every 300ms and tells how long an
+	// answer takes: a server may choose new keys when it gets a DTLS flight twice, so
+	// sending it again before the answer can arrive would make the handshake fail.
+	resendDelay := time.Second
+	sent := make(map[[12]byte]time.Time)
 	gotSTUN := false
 	for attempt := 0; attempt < 6 && !gotSTUN; attempt++ {
+		req, txID := buildSTUNBindingRequest(c.iceUser, c.secret, 2130706431, 0x123456789ABCDEF0)
+		sent[txID] = time.Now()
 		if _, err := c.PacketConn.WriteTo(req, addr); err != nil {
 			c.hsMu.Unlock()
 			return err
 		}
-		pkt, ok, err := c.recvHandshakePacket(true, 300*time.Millisecond, &touchedDeadline)
+		pkt, ok, err := c.recvHandshakePacket(true, minResendDelay, &touchedDeadline)
 		if err != nil {
 			c.hsMu.Unlock()
 			return err
@@ -538,6 +546,11 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 		if ok && isSTUNPacket(pkt) {
 			if m, perr := parseSTUN(pkt); perr == nil && m.msgType == stunTypeBindingResponse {
 				gotSTUN = true
+				if sentAt, ok := sent[m.txID]; ok {
+					if resendDelay = 2 * time.Since(sentAt); resendDelay < minResendDelay {
+						resendDelay = minResendDelay
+					}
+				}
 				break
 			}
 		}
@@ -548,36 +561,50 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 	_, _ = rand.Read(jb[:])
 	time.Sleep(time.Duration(95+int(jb[0])%116) * time.Millisecond)
 
+	var (
+		lastFlight []byte
+		resendAt   time.Time
+		resends    int
+	)
+	send := func(flight []byte) error {
+		lastFlight, resendAt = flight, time.Now().Add(resendDelay)
+		_, err := c.PacketConn.WriteTo(flight, addr)
+		return err
+	}
 	c.dtls = newDTLSLiteClient()
-	ch := c.dtls.start()
-	lastFlight := ch
-	if _, err := c.PacketConn.WriteTo(ch, addr); err != nil {
+	if err := send(c.dtls.start()); err != nil {
 		c.hsMu.Unlock()
 		return err
 	}
 
+	handshakeErr := errDTLSHandshake
 	deadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(deadline) {
-		pkt, ok, err := c.recvHandshakePacket(false, 300*time.Millisecond, &touchedDeadline)
+	for now := time.Now(); now.Before(deadline); now = time.Now() {
+		if !now.Before(resendAt) {
+			if resends++; resends > maxFlightResends {
+				// A server that doesn't expect a flight twice can't go on with this one.
+				c.dtls, resends = newDTLSLiteClient(), 0
+				lastFlight = c.dtls.start()
+			}
+			_ = send(lastFlight)
+			continue
+		}
+		pkt, ok, err := c.recvHandshakePacket(false, resendAt.Sub(now), &touchedDeadline)
 		if err != nil {
 			c.hsMu.Unlock()
 			return err
 		}
-		if !ok {
-			_, _ = c.PacketConn.WriteTo(lastFlight, addr)
-			continue
-		}
-		if !isDTLSRecord(pkt) {
+		if !ok || !isDTLSRecord(pkt) {
 			continue
 		}
 		replies, herr := c.dtls.handle(pkt)
-		if herr != nil {
-			c.hsMu.Unlock()
-			return herr
+		if herr != nil { // may be a late packet of an earlier handshake
+			handshakeErr = herr
+			continue
 		}
 		for _, r := range replies {
-			lastFlight = r
-			if _, err := c.PacketConn.WriteTo(r, addr); err != nil {
+			resends = 0
+			if err := send(r); err != nil {
 				c.hsMu.Unlock()
 				return err
 			}
@@ -592,7 +619,7 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 		}
 	}
 	c.hsMu.Unlock()
-	return errDTLSHandshake
+	return handshakeErr
 }
 
 func (c *ClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
