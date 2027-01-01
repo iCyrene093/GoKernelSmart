@@ -432,3 +432,122 @@ func TestSessionSlowReaderKeepsStream(t *testing.T) {
 		t.Fatalf("received %d of %d bytes", received, size)
 	}
 }
+
+// Closing a stream must end it at the peer too: what the peer goes on sending would take
+// the bandwidth of the other streams.
+func TestStreamCloseEndsPeerWrites(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	clientSession, err := NewClientSession(clientConn)
+	if err != nil {
+		t.Fatalf("new client session: %v", err)
+	}
+	serverSession, err := NewServerSession(serverConn)
+	if err != nil {
+		t.Fatalf("new server session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+	})
+
+	writeErr := make(chan error, 1)
+	go func() {
+		conn, _, err := serverSession.AcceptStream()
+		for chunk := make([]byte, 1024); err == nil; {
+			_, err = conn.Write(chunk)
+		}
+		writeErr <- err
+	}()
+	stream, err := clientSession.OpenStream(nil)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if _, err := io.ReadFull(stream, make([]byte, 4096)); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	select {
+	case <-writeErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the peer goes on writing to a closed stream")
+	}
+	if serverSession.IsClosed() || clientSession.IsClosed() {
+		t.Fatal("the session ended with the stream")
+	}
+}
+
+// Whoever closes a stream must not wait for a write on a path that has died: the session is
+// closed, and the write ended, only after the last stream has been.
+func TestStreamCloseDuringStuckWrite(t *testing.T) {
+	clientConn, serverConn := net.Pipe() // nobody reads from serverConn
+	session, err := NewClientSession(clientConn)
+	if err != nil {
+		t.Fatalf("new client session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = serverConn.Close()
+	})
+	opened := make(chan net.Conn, 1)
+	go func() {
+		stream, err := session.OpenStream(nil)
+		if err != nil {
+			t.Errorf("open stream: %v", err)
+		}
+		opened <- stream
+	}()
+	if _, err := io.ReadFull(serverConn, make([]byte, headerSize)); err != nil {
+		t.Fatalf("read open frame: %v", err)
+	}
+	stream := <-opened
+
+	written := make(chan error, 1)
+	go func() {
+		_, err := stream.Write(make([]byte, 3*maxDataPayload))
+		written <- err
+	}()
+	read := make(chan error, 1)
+	go func() {
+		_, err := stream.Read(make([]byte, 1))
+		read <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	closed := make(chan struct{})
+	go func() {
+		_ = stream.Close()
+		close(closed)
+	}()
+	for name, done := range map[string]func() bool{
+		"Close": func() bool {
+			select {
+			case <-closed:
+				return true
+			case <-time.After(2 * time.Second):
+				return false
+			}
+		},
+		"Read": func() bool {
+			select {
+			case err := <-read:
+				return err != nil
+			case <-time.After(2 * time.Second):
+				return false
+			}
+		},
+	} {
+		if !done() {
+			t.Fatalf("%s waits for the stuck write", name)
+		}
+	}
+	_ = session.Close()
+	select {
+	case err := <-written:
+		if err == nil {
+			t.Fatal("the write succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the write goes on after the session was closed")
+	}
+}

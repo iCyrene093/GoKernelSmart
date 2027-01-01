@@ -250,7 +250,7 @@ func (s *Session) sendQueued(frameType byte, streamID uint32, payload []byte) er
 	}
 	s.pending.Write(header[:])
 	s.pending.Write(payload)
-	full := s.pending.Len() >= coalesceMaxPending
+	full := s.pending.Len() >= coalesceMaxPending && len(payload) > 0 // control frames never wait
 	s.pendMu.Unlock()
 	return s.flushPending(full)
 }
@@ -414,7 +414,10 @@ func (s *Session) AcceptStream() (net.Conn, []byte, error) {
 }
 
 func (s *Session) readLoop() {
-	var header [headerSize]byte
+	var (
+		header    [headerSize]byte
+		lastReset uint32
+	)
 	for {
 		if _, err := io.ReadFull(s.conn, header[:]); err != nil {
 			s.closeWithError(err)
@@ -475,11 +478,17 @@ func (s *Session) readLoop() {
 			}()
 
 		case frameData:
-			st := s.getStream(streamID)
-			if st == nil {
+			if len(payload) == 0 { // the keepalive, among others
 				continue
 			}
-			if len(payload) == 0 {
+			st := s.getStream(streamID)
+			if st == nil {
+				// Closed by this side, which a close frame tells only half of. Left alone, the
+				// peer would go on and fill the connection with what nobody reads.
+				if streamID != lastReset {
+					lastReset = streamID
+					go s.sendReset(streamID, "")
+				}
 				continue
 			}
 			if err := st.enqueue(payload); err != nil {
@@ -602,6 +611,12 @@ func (c *stream) closeRemoteWrite() bool {
 	return remove
 }
 
+func (c *stream) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
 func (c *stream) closedErr() error {
 	c.mu.Lock()
 	err := c.closedErrLocked()
@@ -692,6 +707,9 @@ func (c *stream) Write(p []byte) (int, error) {
 		if len(chunk) > maxDataPayload {
 			chunk = p[:maxDataPayload]
 		}
+		if written > 0 && c.isClosed() {
+			return written, c.closedErr()
+		}
 		if err := c.session.sendFrame(frameData, c.id, chunk); err != nil {
 			return written, err
 		}
@@ -702,9 +720,6 @@ func (c *stream) Write(p []byte) (int, error) {
 }
 
 func (c *stream) Close() error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -723,12 +738,26 @@ func (c *stream) Close() error {
 	c.cond.Broadcast()
 	c.mu.Unlock()
 
-	if c.session != nil {
-		if sendClose {
-			_ = c.session.sendFrame(frameClose, c.id, nil)
-		}
-		c.session.removeStream(c.id)
+	if c.session == nil {
+		return nil
 	}
+	c.session.removeStream(c.id)
+	if !sendClose {
+		return nil
+	}
+	if c.writeMu.TryLock() {
+		defer c.writeMu.Unlock()
+		_ = c.session.sendFrame(frameClose, c.id, nil)
+		return nil
+	}
+	// A write of this stream is still going on, and the frame must come after it. When the
+	// path has died that may take minutes, which whoever closes the stream must not wait for:
+	// a session that nobody uses anymore is only closed, and the write ended, after this.
+	go func() {
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+		_ = c.session.sendFrame(frameClose, c.id, nil)
+	}()
 	return nil
 }
 
