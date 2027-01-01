@@ -56,6 +56,7 @@ type Conn struct {
 	closeMutex sync.Mutex
 	closed     bool
 	onClose    func()
+	cancel     context.CancelFunc // of the request, can be nil
 
 	// deadlines
 	deadline *time.Timer
@@ -206,6 +207,13 @@ func (g *Conn) Close() error {
 		if err := reader.Close(); err != nil {
 			errorArr = append(errorArr, err)
 		}
+		if g.cancel != nil {
+			g.cancel()
+		}
+	} else if g.cancel != nil {
+		// The server sends its response header with the first data, which may never
+		// come. What was written before still has some time to reach it.
+		time.AfterFunc(closeTimeout, g.cancel)
 	}
 
 	if closer := g.closer; closer != nil {
@@ -323,6 +331,9 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 	return wrap
 }
 
+// closeTimeout is how long a closed stream without a response stays open.
+const closeTimeout = 5 * time.Second
+
 // idleConnTimeout closes a connection without streams before a NAT on the way
 // forgets it, the next stream would have to wait until that is noticed.
 const idleConnTimeout = 5 * time.Minute
@@ -363,7 +374,8 @@ func (t *Transport) Dial() (net.Conn, error) {
 		ProtoMinor: 0,
 		Header:     header,
 	}
-	request = request.WithContext(t.ctx)
+	ctx, cancel := context.WithCancel(t.ctx)
+	request = request.WithContext(ctx)
 	initStarted := make(chan struct{})
 
 	conn := &Conn{
@@ -377,6 +389,7 @@ func (t *Transport) Dial() (net.Conn, error) {
 			return response.Body, nil
 		},
 		writer: writer,
+		cancel: cancel,
 	}
 
 	t.count.Add(1)
