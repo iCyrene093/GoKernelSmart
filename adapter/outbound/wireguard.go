@@ -16,6 +16,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/gvisor"
 	"github.com/metacubex/mihomo/component/proxydialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/slowdown"
@@ -202,7 +203,12 @@ func newIPStack(option IPStackOption, localAddresses []netip.Prefix, mtu uint32)
 	}
 	switch mode {
 	case ipStackGVisor:
-		return wireguard.NewStackDevice(localAddresses, mtu)
+		device, err := wireguard.NewStackDevice(localAddresses, mtu)
+		if err != nil {
+			return nil, err
+		}
+		gvisor.DisableRACK(device)
+		return device, nil
 	case ipStackMips:
 		return mipstack.New(mipstack.Config{
 			LocalAddresses: localAddresses,
