@@ -6,6 +6,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
 
@@ -55,6 +56,10 @@ func Handle(conn net.Conn, tunnel C.Tunnel, request *mierumodel.Request, additio
 		pc := mierucommon.NewPacketOverStreamTunnel(conn)
 		ep := N.NewEnhancePacketConn(pc)
 		defer ep.Close()
+		// All sessions of a client can come from the same address, as they share its
+		// connections. Each one needs its own entry in the NAT table, or its replies would
+		// go to the one that sent last.
+		connID := utils.NewUUIDV4().String()
 		for {
 			data, put, addr, err := ep.WaitReadFrom()
 			if err != nil {
@@ -72,7 +77,7 @@ func Handle(conn net.Conn, tunnel C.Tunnel, request *mierumodel.Request, additio
 			}
 			packet := &packet{
 				pc:      ep,
-				addr:    addr,
+				addr:    N.NewCustomAddr(C.MIERU.String(), connID, addr),
 				payload: payload,
 				put:     put,
 			}
