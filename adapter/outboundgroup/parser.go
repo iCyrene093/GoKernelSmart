@@ -147,6 +147,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		}
 
 		// if test URL is empty, use the first health check URL of providers
+		needTest := groupOption.URL != "" || groupOption.Type != "select"
 		if groupOption.URL == "" {
 			for _, pd := range PDs {
 				if pd.HealthCheckURL() != "" {
@@ -157,7 +158,10 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 			if groupOption.URL == "" {
 				groupOption.URL = C.DefaultTestURL
 			}
-		} else {
+		}
+		// Providers that never test this URL count all of their proxies as alive, and a
+		// group that chooses on its own would keep using a dead one.
+		if needTest {
 			addTestUrlToProviders(PDs, groupOption.URL, expectedStatus, groupOption.Filter, uint(groupOption.Interval))
 		}
 		providers = append(providers, PDs...)
