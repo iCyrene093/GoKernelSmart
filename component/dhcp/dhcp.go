@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"time"
 
 	"github.com/metacubex/mihomo/component/iface"
 
@@ -39,19 +40,29 @@ func ResolveDNSFromDHCP(context context.Context, ifaceName string) ([]netip.Addr
 
 	go receiveOffer(conn, discovery.TransactionID, result)
 
-	_, err = conn.WriteTo(discovery.ToBytes(), &net.UDPAddr{IP: net.IPv4bcast, Port: 67})
-	if err != nil {
-		return nil, err
-	}
-
-	select {
-	case r, ok := <-result:
-		if !ok {
-			return nil, ErrNotFound
+	// A lost message would otherwise cost all the time that context has, and a switch may
+	// drop everything for half a minute after the link came up.
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for delay := time.Second; ; {
+		select {
+		case <-timer.C:
+			_, err = conn.WriteTo(discovery.ToBytes(), &net.UDPAddr{IP: net.IPv4bcast, Port: 67})
+			if err != nil {
+				return nil, err
+			}
+			timer.Reset(delay)
+			if delay < 8*time.Second {
+				delay *= 2
+			}
+		case r, ok := <-result:
+			if !ok {
+				return nil, ErrNotFound
+			}
+			return r, nil
+		case <-context.Done():
+			return nil, ErrNotResponding
 		}
-		return r, nil
-	case <-context.Done():
-		return nil, ErrNotResponding
 	}
 }
 
