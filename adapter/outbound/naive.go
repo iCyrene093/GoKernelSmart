@@ -143,7 +143,7 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 }
 
 func (n *Naive) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	conn, err := n.client.Dial(func(client *naiveproxy.Client) (net.Conn, error) {
+	conn, err := n.client.Dial(ctx, func(client *naiveproxy.Client) (net.Conn, error) {
 		return client.DialContext(ctx, "tcp", metadata.RemoteAddress())
 	})
 	if err != nil {
@@ -161,7 +161,7 @@ func (n *Naive) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	}
 
 	target := uot.RequestDestination(n.uotVersion)
-	conn, err := n.client.DialForPackets(func(client *naiveproxy.Client) (net.Conn, error) {
+	conn, err := n.client.DialForPackets(ctx, func(client *naiveproxy.Client) (net.Conn, error) {
 		return client.DialContext(ctx, "tcp", target.String())
 	})
 	if err != nil {

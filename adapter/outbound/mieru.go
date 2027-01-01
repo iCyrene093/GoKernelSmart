@@ -109,13 +109,13 @@ func (m *Mieru) ProxyInfo() C.ProxyInfo {
 }
 
 func (m *Mieru) dial(ctx context.Context, addr net.Addr) (net.Conn, error) {
-	return m.client.Dial(func(client mieruclient.Client) (net.Conn, error) {
+	return m.client.Dial(ctx, func(client mieruclient.Client) (net.Conn, error) {
 		if m.option.Transport == "TCP" {
 			c, err := dialMieruSession(ctx, func(ctx context.Context) (net.Conn, error) {
 				return client.DialContext(ctx, addr)
 			})
 			if err == nil && m.option.HandshakeMode == mierupb.HandshakeMode_HANDSHAKE_NO_WAIT.String() {
-				c = &mieruEarlyConn{Conn: c}
+				c = newMieruEarlyConn(c)
 			}
 			return c, err
 		}

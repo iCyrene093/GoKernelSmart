@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -130,7 +131,7 @@ func stall(s *sharedClient[*testClient]) {
 func TestSharedClientReplacesStalled(t *testing.T) {
 	s, clients := newTestSharedClient(t)
 	dial := func() net.Conn {
-		conn, err := s.Dial((*testClient).dial)
+		conn, err := s.Dial(context.Background(), (*testClient).dial)
 		require.NoError(t, err)
 		return conn
 	}
@@ -160,7 +161,7 @@ func TestSharedClientReplacesUnanswered(t *testing.T) {
 	for _, answered := range []bool{false, true} {
 		s, clients := newTestSharedClient(t)
 		dial := func() *leasedConn {
-			conn, err := s.DialForPackets(func(c *testClient) (net.Conn, error) {
+			conn, err := s.DialForPackets(context.Background(), func(c *testClient) (net.Conn, error) {
 				left, right := net.Pipe()
 				go func() { _, _ = io.Copy(io.Discard, right) }()
 				c.watch.progress.CompareAndSwap(0, 1)
@@ -191,7 +192,7 @@ func TestSharedClientLimit(t *testing.T) {
 	s, clients := newTestSharedClient(t)
 	for i := 0; i < 2*maxRetiredClients; i++ {
 		for j := 0; j < 2; j++ {
-			_, err := s.Dial((*testClient).dial)
+			_, err := s.Dial(context.Background(), (*testClient).dial)
 			require.NoError(t, err)
 		}
 		stall(s)
@@ -202,7 +203,7 @@ func TestSharedClientLimit(t *testing.T) {
 	for _, c := range *clients {
 		assert.Equal(t, 1, c.closed)
 	}
-	_, err := s.Dial((*testClient).dial)
+	_, err := s.Dial(context.Background(), (*testClient).dial)
 	assert.ErrorIs(t, err, net.ErrClosed)
 }
 
@@ -211,7 +212,7 @@ func TestSharedClientReplacesExhausted(t *testing.T) {
 	s, clients := newTestSharedClient(t)
 	defer s.Close()
 	dial := func() *leasedConn {
-		conn, err := s.Dial((*testClient).dial)
+		conn, err := s.Dial(context.Background(), (*testClient).dial)
 		require.NoError(t, err)
 		s.current.watch.progress.Add(1) // the path works
 		return conn.(*leasedConn)
@@ -252,9 +253,9 @@ func TestSharedClientReplacesExhausted(t *testing.T) {
 func TestSharedClientFailedDial(t *testing.T) {
 	s, _ := newTestSharedClient(t)
 	failed := errors.New("failed")
-	_, err := s.Dial(func(*testClient) (net.Conn, error) { return nil, failed })
+	_, err := s.Dial(context.Background(), func(*testClient) (net.Conn, error) { return nil, failed })
 	assert.ErrorIs(t, err, failed)
-	_, err = s.ListenPacket(func(*testClient) (net.PacketConn, error) { return nil, failed })
+	_, err = s.ListenPacket(context.Background(), func(*testClient) (net.PacketConn, error) { return nil, failed })
 	assert.ErrorIs(t, err, failed)
 	assert.Zero(t, s.current.refs)
 }
@@ -267,7 +268,7 @@ func TestSharedClientConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 200; j++ {
-				conn, err := s.Dial((*testClient).dial)
+				conn, err := s.Dial(context.Background(), (*testClient).dial)
 				if err != nil {
 					t.Error(err)
 					return
@@ -307,16 +308,16 @@ func TestWatchedConnUpstream(t *testing.T) {
 func TestSharedClientReplacedAfterNetworkChange(t *testing.T) {
 	s, clients := newTestSharedClient(t)
 	iface.NotifyChange()
-	a, err := s.Dial((*testClient).dial)
+	a, err := s.Dial(context.Background(), (*testClient).dial)
 	require.NoError(t, err)
 	require.Len(t, *clients, 1, "had no connection yet")
-	b, err := s.Dial((*testClient).dial)
+	b, err := s.Dial(context.Background(), (*testClient).dial)
 	require.NoError(t, err)
 	require.Len(t, *clients, 1)
 	time.Sleep(time.Millisecond)
 	iface.NotifyChange()
 	for i := 0; i < 2; i++ {
-		c, err := s.Dial((*testClient).dial)
+		c, err := s.Dial(context.Background(), (*testClient).dial)
 		require.NoError(t, err)
 		defer c.Close()
 		require.Len(t, *clients, 2, "once for each change")
@@ -331,7 +332,7 @@ func TestSharedClientReplacesIdleAtLimit(t *testing.T) {
 	s, clients := newTestSharedClient(t)
 	defer s.Close()
 	dial := func() net.Conn {
-		conn, err := s.Dial((*testClient).dial)
+		conn, err := s.Dial(context.Background(), (*testClient).dial)
 		require.NoError(t, err)
 		return conn
 	}
@@ -410,7 +411,7 @@ func TestLeasedConnCountsReads(t *testing.T) {
 			received.Add(10000) // acknowledgements and UDP
 			now = now.Add(time.Second)
 			starved = starved || watch.starving(now)
-			conn, err := shared.Dial(func(int) (net.Conn, error) {
+			conn, err := shared.Dial(context.Background(), func(int) (net.Conn, error) {
 				local, remote := net.Pipe()
 				go remote.Write([]byte("x"))
 				return local, nil
@@ -436,7 +437,7 @@ func TestSharedClientStreamLimit(t *testing.T) {
 	refused := 0
 	dial := func() (net.Conn, *testClient) {
 		var client *testClient
-		conn, err := s.Dial(func(c *testClient) (net.Conn, error) {
+		conn, err := s.Dial(context.Background(), func(c *testClient) (net.Conn, error) {
 			if open[c] == limit {
 				refused++
 				return nil, N.ErrStreamLimit
@@ -501,7 +502,7 @@ func TestSharedClientStreamLimit(t *testing.T) {
 func TestSharedClientLowStreamLimit(t *testing.T) {
 	s, clients := newTestSharedClient(t)
 	dials := 0
-	_, err := s.Dial(func(c *testClient) (net.Conn, error) {
+	_, err := s.Dial(context.Background(), func(c *testClient) (net.Conn, error) {
 		dials++
 		return nil, &quic.StreamLimitReachedError{}
 	})
@@ -509,9 +510,9 @@ func TestSharedClientLowStreamLimit(t *testing.T) {
 	require.Equal(t, 1, dials)
 	require.Len(t, *clients, 1)
 
-	_, err = s.Dial((*testClient).dial)
+	_, err = s.Dial(context.Background(), (*testClient).dial)
 	require.NoError(t, err)
-	_, err = s.Dial(func(c *testClient) (net.Conn, error) {
+	_, err = s.Dial(context.Background(), func(c *testClient) (net.Conn, error) {
 		if c == (*clients)[0] {
 			return nil, &quic.StreamLimitReachedError{}
 		}

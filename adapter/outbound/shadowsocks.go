@@ -213,7 +213,7 @@ func (ss *ShadowSocks) StreamConnContext(ctx context.Context, c net.Conn, metada
 
 func (ss *ShadowSocks) dialContext(ctx context.Context) (c net.Conn, err error) {
 	if ss.kcptunClient != nil {
-		return ss.kcptunClient.Dial(func(client *kcptun.Client) (net.Conn, error) {
+		return ss.kcptunClient.Dial(ctx, func(client *kcptun.Client) (net.Conn, error) {
 			stream, err := client.OpenStream(ctx, ss.listenKcpTun)
 			if err != nil { // not a nil *smux.Stream
 				return nil, err

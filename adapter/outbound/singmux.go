@@ -41,7 +41,7 @@ type BrutalOption struct {
 }
 
 func (s *SingMux) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := s.client.Dial(func(client *mux.Client) (net.Conn, error) {
+	c, err := s.client.Dial(ctx, func(client *mux.Client) (net.Conn, error) {
 		return client.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	})
 	if err != nil {
@@ -57,7 +57,7 @@ func (s *SingMux) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 	if err = s.ProxyAdapter.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := s.client.ListenPacket(func(client *mux.Client) (net.PacketConn, error) {
+	pc, err := s.client.ListenPacket(ctx, func(client *mux.Client) (net.PacketConn, error) {
 		pc, err := client.ListenPacket(ctx, M.SocksaddrFromNet(metadata.UDPAddr()))
 		if err != nil {
 			return nil, err

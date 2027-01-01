@@ -52,23 +52,49 @@ func closeMieruSession(session net.Conn) {
 }
 
 // mieruEarlyConn is a session without a handshake in its dial. The first write sends the
-// request and waits for the answer, for 10 seconds.
+// request and waits for the answer, for 10 seconds or until Close.
 type mieruEarlyConn struct {
 	net.Conn
 	first    sync.Mutex // held by the first write
 	answered atomic.Bool
 	failed   atomic.Bool
-	closed   atomic.Bool
+	once     sync.Once
+	closed   chan struct{}
+}
+
+func newMieruEarlyConn(conn net.Conn) *mieruEarlyConn {
+	return &mieruEarlyConn{Conn: conn, closed: make(chan struct{})}
 }
 
 func (c *mieruEarlyConn) Write(b []byte) (int, error) {
 	if c.answered.Load() {
 		return c.Conn.Write(b)
 	}
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	data := append([]byte(nil), b...) // may be in use after Close
+	go func() {
+		n, err := c.write(data)
+		done <- result{n, err}
+	}()
+	select {
+	case r := <-done:
+		return r.n, r.err
+	case <-c.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *mieruEarlyConn) write(b []byte) (int, error) {
 	c.first.Lock()
 	defer c.first.Unlock()
-	if c.closed.Load() {
+	select {
+	case <-c.closed:
 		return 0, net.ErrClosed
+	default:
 	}
 	n, err := c.Conn.Write(b)
 	if err != nil {
@@ -85,23 +111,24 @@ func (c *mieruEarlyConn) NeedHandshake() bool {
 }
 
 // Close doesn't wait for the first write, which the Close of the client does.
-func (c *mieruEarlyConn) Close() error {
-	if c.closed.Swap(true) {
-		return nil
-	}
-	if c.answered.Load() {
-		return c.Conn.Close()
-	}
-	go func() {
-		c.first.Lock()
-		defer c.first.Unlock()
-		if c.failed.Load() {
-			closeMieruSession(mieruSessionOf(c.Conn))
-		} else {
-			_ = c.Conn.Close()
+func (c *mieruEarlyConn) Close() (err error) {
+	c.once.Do(func() {
+		close(c.closed)
+		if c.answered.Load() {
+			err = c.Conn.Close()
+			return
 		}
-	}()
-	return nil
+		go func() {
+			c.first.Lock()
+			defer c.first.Unlock()
+			if c.failed.Load() {
+				closeMieruSession(mieruSessionOf(c.Conn))
+			} else {
+				_ = c.Conn.Close()
+			}
+		}()
+	})
+	return err
 }
 
 // mieruSessionOf returns the session in a connection of the client that refuses to read

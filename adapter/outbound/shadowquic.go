@@ -52,7 +52,7 @@ type ShadowQuicOption struct {
 }
 
 func (s *ShadowQuic) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	conn, err := s.client.Dial(func(client *shadowquic.Client) (net.Conn, error) {
+	conn, err := s.client.Dial(ctx, func(client *shadowquic.Client) (net.Conn, error) {
 		return client.DialContext(ctx, metadata)
 	})
 	if err != nil {
@@ -65,7 +65,7 @@ func (s *ShadowQuic) ListenPacketContext(ctx context.Context, metadata *C.Metada
 	if err := s.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := s.client.ListenPacket(func(client *shadowquic.Client) (net.PacketConn, error) {
+	pc, err := s.client.ListenPacket(ctx, func(client *shadowquic.Client) (net.PacketConn, error) {
 		return client.ListenPacket(ctx, metadata)
 	})
 	if err != nil {

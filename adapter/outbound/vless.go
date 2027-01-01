@@ -343,9 +343,9 @@ func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 	switch v.option.Network {
 	case "grpc": // gun transport
-		return v.gunClient.Dial((*gun.Client).Dial)
+		return v.gunClient.Dial(ctx, (*gun.Client).Dial)
 	case "xhttp":
-		return v.xhttpClient.Dial(func(client *xhttp.Client) (net.Conn, error) {
+		return v.xhttpClient.Dial(ctx, func(client *xhttp.Client) (net.Conn, error) {
 			return client.Dial(ctx)
 		})
 	default:

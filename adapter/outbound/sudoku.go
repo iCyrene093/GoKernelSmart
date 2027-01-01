@@ -398,7 +398,7 @@ func (s *Sudoku) dialMultiplex(ctx context.Context, targetAddress string) (net.C
 	if s == nil || s.muxDialer == nil {
 		return nil, fmt.Errorf("multiplex dialer is unavailable")
 	}
-	return s.muxDialer.Dial(func(client *sudoku.MultiplexDialer) (net.Conn, error) {
+	return s.muxDialer.Dial(ctx, func(client *sudoku.MultiplexDialer) (net.Conn, error) {
 		return client.Dial(ctx, targetAddress)
 	})
 }
@@ -462,9 +462,9 @@ func (s *Sudoku) dialV2(ctx context.Context, metadata *C.Metadata) (_ C.Conn, er
 	}
 	var c net.Conn
 	if s.tcpQUIC {
-		c, err = s.quicClient.Dial(func(client *sudokuV2Client) (net.Conn, error) { return client.DialQUICTCP(ctx, addr) })
+		c, err = s.quicClient.Dial(ctx, func(client *sudokuV2Client) (net.Conn, error) { return client.DialQUICTCP(ctx, addr) })
 	} else {
-		c, err = s.client.Dial(func(client *sudokuV2Client) (net.Conn, error) { return client.DialTCP(ctx, addr) })
+		c, err = s.client.Dial(ctx, func(client *sudokuV2Client) (net.Conn, error) { return client.DialTCP(ctx, addr) })
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %w", s.addr, err)
@@ -475,7 +475,7 @@ func (s *Sudoku) dialV2(ctx context.Context, metadata *C.Metadata) (_ C.Conn, er
 func (s *Sudoku) listenPacketV2(ctx context.Context) (_ C.PacketConn, err error) {
 	var pc net.PacketConn
 	if s.udpQUIC {
-		pc, err = s.quicClient.ListenPacket(func(client *sudokuV2Client) (net.PacketConn, error) {
+		pc, err = s.quicClient.ListenPacket(ctx, func(client *sudokuV2Client) (net.PacketConn, error) {
 			d, err := client.ListenQUICUDP(ctx)
 			if err != nil {
 				return nil, err
@@ -483,7 +483,7 @@ func (s *Sudoku) listenPacketV2(ctx context.Context) (_ C.PacketConn, err error)
 			return tsudoku.NewPacketConn(d), nil
 		})
 	} else {
-		pc, err = s.client.ListenPacket(func(client *sudokuV2Client) (net.PacketConn, error) {
+		pc, err = s.client.ListenPacket(ctx, func(client *sudokuV2Client) (net.PacketConn, error) {
 			d, err := client.ListenUDP(ctx)
 			if err != nil {
 				return nil, err

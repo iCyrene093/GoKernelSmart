@@ -1,7 +1,9 @@
 package outbound
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -29,6 +31,9 @@ const (
 	minMaxStreams = 50
 	// maxDialAttempts is how many clients a dial tries that find theirs full.
 	maxDialAttempts = 4
+	// overrunTimeout is how long a dial whose context is done, or the end of a stream, may
+	// take before it goes on in the background.
+	overrunTimeout = 200 * time.Millisecond
 )
 
 // sharedClient hands out a client that carries many streams on few connections.
@@ -243,21 +248,17 @@ func (s *sharedClient[T]) Close() error {
 }
 
 // Dial opens a stream with dial. The client is in use until the stream is closed.
-func (s *sharedClient[T]) Dial(dial func(client T) (net.Conn, error)) (net.Conn, error) {
-	return s.dial(false, dial)
+func (s *sharedClient[T]) Dial(ctx context.Context, dial func(client T) (net.Conn, error)) (net.Conn, error) {
+	return s.dial(ctx, false, dial)
 }
 
 // DialForPackets is Dial for a stream that carries packets.
-func (s *sharedClient[T]) DialForPackets(dial func(client T) (net.Conn, error)) (net.Conn, error) {
-	return s.dial(true, dial)
+func (s *sharedClient[T]) DialForPackets(ctx context.Context, dial func(client T) (net.Conn, error)) (net.Conn, error) {
+	return s.dial(ctx, true, dial)
 }
 
-func (s *sharedClient[T]) dial(packets bool, dial func(client T) (net.Conn, error)) (net.Conn, error) {
-	var conn net.Conn
-	lease, err := s.open(packets, func(client T) (err error) {
-		conn, err = dial(client)
-		return err
-	})
+func (s *sharedClient[T]) dial(ctx context.Context, packets bool, dial func(client T) (net.Conn, error)) (net.Conn, error) {
+	conn, lease, err := openInTime(ctx, s, packets, dial)
 	if err != nil {
 		return nil, err
 	}
@@ -271,34 +272,85 @@ func (s *sharedClient[T]) dial(packets bool, dial func(client T) (net.Conn, erro
 }
 
 // ListenPacket is Dial for packets.
-func (s *sharedClient[T]) ListenPacket(listen func(client T) (net.PacketConn, error)) (net.PacketConn, error) {
-	var conn net.PacketConn
-	lease, err := s.open(true, func(client T) (err error) {
-		conn, err = listen(client)
-		return err
-	})
+func (s *sharedClient[T]) ListenPacket(ctx context.Context, listen func(client T) (net.PacketConn, error)) (net.PacketConn, error) {
+	conn, lease, err := openInTime(ctx, s, true, listen)
 	if err != nil {
 		return nil, err
 	}
 	return &leasedPacketConn{EnhancePacketConn: N.NewEnhancePacketConn(conn), silence: silence{watch: &lease.watch}, release: func() { s.release(lease) }}, nil
 }
 
-// open calls open with a client, and again with another one when the peer allows no more
-// streams on the first.
-func (s *sharedClient[T]) open(packets bool, open func(client T) error) (*clientLease[T], error) {
+// openInTime is openLeased, but returns when ctx is done. Many clients don't: a dial may wait for
+// the lock that another one holds while it connects, or for a connection that takes no
+// more data as its path is dead. A group could not tell by then that the node failed, and
+// the application would wait much longer than for any other node.
+func openInTime[T any, S io.Closer](ctx context.Context, s *sharedClient[T], packets bool, open func(client T) (S, error)) (stream S, lease *clientLease[T], err error) {
+	type result struct {
+		stream S
+		lease  *clientLease[T]
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		stream, lease, err := openLeased(ctx, s, packets, open)
+		done <- result{stream, lease, err}
+	}()
+	select {
+	case r := <-done:
+		return r.stream, r.lease, r.err
+	case <-ctx.Done():
+	}
+	timer := time.NewTimer(overrunTimeout) // its own error tells more
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.stream, r.lease, r.err
+	case <-timer.C:
+	}
+	go func() {
+		if r := <-done; r.err == nil {
+			_ = r.stream.Close()
+			s.release(r.lease)
+		}
+	}()
+	return stream, nil, ctx.Err()
+}
+
+// openLeased calls open with a client, and again with another one when the peer allows no
+// more streams on the first.
+func openLeased[T any, S io.Closer](ctx context.Context, s *sharedClient[T], packets bool, open func(client T) (S, error)) (stream S, lease *clientLease[T], err error) {
 	for attempt := 1; ; attempt++ {
-		lease, err := s.acquire(packets)
+		lease, err = s.acquire(packets)
 		if err != nil {
-			return nil, err
+			return stream, nil, err
 		}
-		if err = open(lease.client); err == nil {
-			return lease, nil
+		if stream, err = open(lease.client); err == nil {
+			return stream, lease, nil
 		}
-		again := attempt < maxDialAttempts && isStreamLimit(err) && s.limited(lease)
+		again := attempt < maxDialAttempts && ctx.Err() == nil && isStreamLimit(err) && s.limited(lease)
 		s.release(lease)
 		if !again {
-			return nil, err
+			return stream, nil, err
 		}
+	}
+}
+
+// closeInTime ends a stream. That sends something, and it may take long on a connection whose
+// path is dead. What waits for it, like a test of the node, must not take as long.
+func closeInTime(stream io.Closer, release func()) error {
+	done := make(chan error, 1)
+	go func() {
+		err := stream.Close()
+		release()
+		done <- err
+	}()
+	timer := time.NewTimer(overrunTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -388,13 +440,13 @@ func (c *leasedConn) WriteBuffer(buffer *buf.Buffer) error {
 	return c.ExtendedConn.WriteBuffer(buffer)
 }
 
-func (c *leasedConn) Close() error {
-	defer c.once.Do(func() {
+func (c *leasedConn) Close() (err error) {
+	c.once.Do(func() {
 		c.silence.closed()
 		c.use.Remove()
-		c.release()
+		err = closeInTime(c.ExtendedConn, c.release)
 	})
-	return c.ExtendedConn.Close()
+	return err
 }
 
 // LocalAddr tells from which address of this host the stream leaves, also for streams that
@@ -425,12 +477,12 @@ func (c *leasedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return c.EnhancePacketConn.WriteTo(b, addr)
 }
 
-func (c *leasedPacketConn) Close() error {
-	defer c.once.Do(func() {
+func (c *leasedPacketConn) Close() (err error) {
+	c.once.Do(func() {
 		c.silence.closed()
-		c.release()
+		err = closeInTime(c.EnhancePacketConn, c.release)
 	})
-	return c.EnhancePacketConn.Close()
+	return err
 }
 
 func (c *leasedPacketConn) Upstream() any           { return c.EnhancePacketConn }

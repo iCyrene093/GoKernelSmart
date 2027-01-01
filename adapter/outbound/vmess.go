@@ -383,9 +383,9 @@ func (v *Vmess) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 func (v *Vmess) dialContext(ctx context.Context) (c net.Conn, err error) {
 	switch v.option.Network {
 	case "grpc": // gun transport
-		return v.gunClient.Dial((*gun.Client).Dial)
+		return v.gunClient.Dial(ctx, (*gun.Client).Dial)
 	case "mekya":
-		return v.mekyaClient.Dial(func(client *mekya.Client) (net.Conn, error) {
+		return v.mekyaClient.Dial(ctx, func(client *mekya.Client) (net.Conn, error) {
 			return client.Dial(ctx)
 		})
 	case "mkcp", "kcp":

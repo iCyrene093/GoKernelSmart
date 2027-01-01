@@ -123,7 +123,7 @@ func TestMieruEarlySessionKeptForItsAnswer(t *testing.T) {
 	for _, failed := range []bool{false, true} {
 		session, server := newMieruTestSession()
 		early := &mieruTestEarly{Conn: session, result: make(chan error, 1), written: make(chan struct{})}
-		conn := &mieruEarlyConn{Conn: early}
+		conn := newMieruEarlyConn(early)
 		require.True(t, CN.NeedHandshake(&leasedConn{ExtendedConn: CN.NewExtendedConn(conn)}))
 		write := make(chan error, 1)
 		go func() {
@@ -133,16 +133,16 @@ func TestMieruEarlySessionKeptForItsAnswer(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		start := time.Now()
 		require.NoError(t, conn.Close())
+		require.ErrorIs(t, <-write, net.ErrClosed)
 		require.Less(t, time.Since(start), time.Second, "must not wait")
 		session.requireOpen(t)
 		if failed {
 			early.result <- io.ErrNoProgress
-			require.ErrorIs(t, <-write, io.ErrNoProgress)
+			<-early.written
 			session.requireOpen(t)
 			_, _ = server.Write([]byte("x"))
 		} else {
 			early.result <- nil
-			require.NoError(t, <-write)
 		}
 		session.requireClosed(t)
 		require.False(t, conn.NeedHandshake())

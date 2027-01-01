@@ -514,7 +514,7 @@ type masqueL4Dialer struct {
 }
 
 func (d masqueL4Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	return d.client.Dial(func(client *masque.L4Client) (net.Conn, error) {
+	return d.client.Dial(ctx, func(client *masque.L4Client) (net.Conn, error) {
 		return client.DialContext(ctx, network, address)
 	})
 }

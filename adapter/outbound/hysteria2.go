@@ -92,7 +92,7 @@ type Hysteria2RealmOption struct {
 }
 
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := h.client.Dial(func(client *hysteria2.Client) (net.Conn, error) {
+	c, err := h.client.Dial(ctx, func(client *hysteria2.Client) (net.Conn, error) {
 		return client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	})
 	if err != nil {
@@ -105,7 +105,7 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if err = h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := h.client.ListenPacket(func(client *hysteria2.Client) (net.PacketConn, error) {
+	pc, err := h.client.ListenPacket(ctx, func(client *hysteria2.Client) (net.PacketConn, error) {
 		pc, err := client.ListenPacket(ctx)
 		if err != nil {
 			return nil, err

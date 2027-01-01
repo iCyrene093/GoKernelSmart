@@ -82,7 +82,7 @@ type SshOption struct {
 }
 
 func (s *Ssh) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := s.client.Dial(func(client *sshClient) (net.Conn, error) {
+	c, err := s.client.Dial(ctx, func(client *sshClient) (net.Conn, error) {
 		return client.dial(ctx, metadata.RemoteAddress())
 	})
 	if err != nil {
