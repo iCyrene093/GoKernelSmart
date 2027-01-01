@@ -135,3 +135,32 @@ func TestPoolHandoverDuringDial(t *testing.T) {
 		require.NoError(t, p.Close())
 	}
 }
+
+// A stream that nobody reads keeps a part of the window that all streams share.
+func TestPoolClientAvoidsExhausted(t *testing.T) {
+	t.Parallel()
+	stuck := map[Client]int{}
+	var clients []*pooledClient
+	for i := 0; i < maxExhausted; i++ {
+		client := &pooledClient{Client: &streamClient{fakeClient{received: 1, streams: 1}}, network: iface.LastChange()}
+		for j := 0; j < 2+(i+2)%maxExhausted; j++ { // the last but one has the fewest
+			client.streams.Add().EndRead(true)
+			stuck[client]++
+		}
+		clients = append(clients, client)
+	}
+	time.Sleep(stallTimeout + 10*time.Millisecond)
+	for _, n := range []int{maxExhausted - 1, maxExhausted} {
+		pool := NewPoolClientV5(&ClientOptionV5{}, nil)
+		for _, client := range clients[:n] {
+			pool.tcpClients.PushBack(client)
+		}
+		got, err := pool.getClient(false)
+		require.NoError(t, err)
+		if n < maxExhausted {
+			require.Zero(t, stuck[got], "a new one")
+		} else {
+			require.Equal(t, 2, stuck[got], "no more connections than that")
+		}
+	}
+}

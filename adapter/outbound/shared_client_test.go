@@ -159,7 +159,7 @@ func TestSharedClientReplacesUnanswered(t *testing.T) {
 	for _, answered := range []bool{false, true} {
 		s, clients := newTestSharedClient(t)
 		dial := func() *leasedConn {
-			conn, err := s.Dial(func(c *testClient) (net.Conn, error) {
+			conn, err := s.DialForPackets(func(c *testClient) (net.Conn, error) {
 				left, right := net.Pipe()
 				go func() { _, _ = io.Copy(io.Discard, right) }()
 				c.watch.progress.CompareAndSwap(0, 1)
@@ -203,6 +203,49 @@ func TestSharedClientLimit(t *testing.T) {
 	}
 	_, err := s.Dial((*testClient).dial)
 	assert.ErrorIs(t, err, net.ErrClosed)
+}
+
+// A stream that nobody reads keeps a part of the window that all streams share.
+func TestSharedClientReplacesExhausted(t *testing.T) {
+	s, clients := newTestSharedClient(t)
+	defer s.Close()
+	dial := func() *leasedConn {
+		conn, err := s.Dial((*testClient).dial)
+		require.NoError(t, err)
+		s.current.watch.progress.Add(1) // the path works
+		return conn.(*leasedConn)
+	}
+	old := s.current
+	block := func(conn *leasedConn) {
+		go conn.Write([]byte("x"))
+		require.Eventually(t, func() bool { return s.current.streams.Stuck(time.Millisecond) > 0 }, 5*time.Second, time.Millisecond)
+	}
+	blocked := dial()
+	block(blocked)
+	require.Same(t, old, func() any { dial(); return s.current }(), "not for long enough")
+
+	// From here on, they are stuck for long.
+	s.avoidAfter, s.giveUpAfter = time.Millisecond, time.Millisecond
+	for i := 0; i < maxRetiredClients-1; i++ {
+		block(dial())
+	}
+	require.Len(t, *clients, maxRetiredClients)
+	require.Len(t, s.retired, maxRetiredClients-1)
+	block(dial())
+	require.Len(t, s.retired, maxRetiredClients)
+	for _, c := range *clients {
+		require.Zero(t, c.closed, "streams that are stuck may go on")
+	}
+
+	// The first client still has a stream that isn't stuck, unlike the others.
+	dial()
+	closed := 0
+	for _, c := range *clients {
+		closed += c.closed
+	}
+	require.Equal(t, 1, closed)
+	require.Zero(t, (*clients)[0].closed)
+	require.Len(t, s.retired, maxRetiredClients)
 }
 
 func TestSharedClientFailedDial(t *testing.T) {
@@ -372,7 +415,7 @@ func TestLeasedConnCountsReads(t *testing.T) {
 				return local, nil
 			})
 			require.NoError(t, err)
-			require.False(t, conn.(*leasedConn).ReaderReplaceable(), "a relay would hide the reads")
+			require.Same(t, conn, N.UnwrapReader(conn), "a relay would hide the reads")
 			if read {
 				_, err = conn.Read(make([]byte, 1))
 				require.NoError(t, err)

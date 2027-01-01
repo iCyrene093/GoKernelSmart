@@ -27,8 +27,17 @@ type Ssh struct {
 	option *SshOption
 
 	config *ssh.ClientConfig
+	client *sharedClient[*sshClient]
+}
+
+// sshClient connects for the first stream, and again once that connection broke.
+type sshClient struct {
+	ssh   *Ssh
+	watch *pathWatch
+
+	mu     sync.Mutex
 	client *ssh.Client
-	cMutex sync.Mutex
+	closed bool
 
 	probing atomic.Bool
 }
@@ -47,45 +56,67 @@ type SshOption struct {
 }
 
 func (s *Ssh) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	client, err := s.connect(ctx, s.addr)
+	c, err := s.client.Dial(func(client *sshClient) (net.Conn, error) {
+		return client.dial(ctx, metadata.RemoteAddress())
+	})
 	if err != nil {
 		return nil, err
 	}
-	c, err := client.DialContext(ctx, "tcp", metadata.RemoteAddress())
-	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			s.probeClient(client)
-		}
-		return nil, err
-	}
-
 	return NewConn(c, s), nil
 }
 
-// probeClient tells a slow destination from a dead connection to the server.
+func (s *sshClient) dial(ctx context.Context, address string) (net.Conn, error) {
+	client, err := s.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c, err := client.DialContext(ctx, "tcp", address)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			s.probe(client)
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+// probe tells a slow destination from a dead connection to the server.
 // Without it the shared client stays in use until TCP gives up on a path that
-// silently drops packets, which takes many minutes. Closing the client makes
-// the goroutine started by connect discard it.
-func (s *Ssh) probeClient(client *ssh.Client) {
+// silently drops packets, which takes many minutes.
+func (s *sshClient) probe(client *ssh.Client) {
 	if !s.probing.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
 		defer s.probing.Store(false)
-		timer := time.AfterFunc(C.DefaultTCPTimeout, func() { _ = client.Close() })
+		timer := time.AfterFunc(C.DefaultTCPTimeout, func() {
+			s.discard(client) // without waiting for the client to notice
+			_ = client.Close()
+		})
 		defer timer.Stop()
 		// Any reply will do, a server that does not know the request rejects it.
 		_, _, _ = client.SendRequest("keepalive@openssh.com", true, nil)
 	}()
 }
 
-func (s *Ssh) connect(ctx context.Context, addr string) (client *ssh.Client, err error) {
-	s.cMutex.Lock()
-	defer s.cMutex.Unlock()
+func (s *sshClient) discard(client *ssh.Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client == client {
+		s.client = nil
+	}
+}
+
+func (s *sshClient) connect(ctx context.Context) (client *ssh.Client, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, net.ErrClosed
+	}
 	if s.client != nil {
 		return s.client, nil
 	}
-	c, err := s.dialer.DialContext(ctx, "tcp", addr)
+	c, err := s.ssh.dialer.DialContext(ctx, "tcp", s.ssh.addr)
 	if err != nil {
 		return nil, err
 	}
@@ -104,9 +135,9 @@ func (s *Ssh) connect(ctx context.Context, addr string) (client *ssh.Client, err
 	// which can leave the shared client permanently unusable while Wait remains
 	// blocked. Closing the connection lets the read and mux loops exit so the
 	// cached client can be discarded and replaced.
-	c = closeOnWriteErrorConn{Conn: c}
+	c = closeOnWriteErrorConn{Conn: s.watch.watchConn(c)}
 
-	clientConn, chans, reqs, err := ssh.NewClientConn(c, addr, s.config)
+	clientConn, chans, reqs, err := ssh.NewClientConn(c, s.ssh.addr, s.ssh.config)
 	if err != nil {
 		return nil, err
 	}
@@ -117,14 +148,20 @@ func (s *Ssh) connect(ctx context.Context, addr string) (client *ssh.Client, err
 	go func() {
 		_ = client.Wait() // wait shutdown
 		_ = client.Close()
-		s.cMutex.Lock()
-		defer s.cMutex.Unlock()
-		if s.client == client {
-			s.client = nil
-		}
+		s.discard(client)
 	}()
 
 	return client, nil
+}
+
+func (s *sshClient) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	if s.client != nil {
+		return s.client.Close()
+	}
+	return nil
 }
 
 type closeOnWriteErrorConn struct {
@@ -148,12 +185,7 @@ func (s *Ssh) ProxyInfo() C.ProxyInfo {
 
 // Close implements C.ProxyAdapter
 func (s *Ssh) Close() error {
-	s.cMutex.Lock()
-	defer s.cMutex.Unlock()
-	if s.client != nil {
-		return s.client.Close()
-	}
-	return nil
+	return s.client.Close()
 }
 
 func NewSsh(option SshOption) (*Ssh, error) {
@@ -242,5 +274,12 @@ func NewSsh(option SshOption) (*Ssh, error) {
 		config: &config,
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
+	client, err := newSharedClient(func(watch *pathWatch) (*sshClient, error) {
+		return &sshClient{ssh: outbound, watch: watch}, nil
+	}, (*sshClient).Close)
+	if err != nil {
+		return nil, err
+	}
+	outbound.client = client
 	return outbound, nil
 }

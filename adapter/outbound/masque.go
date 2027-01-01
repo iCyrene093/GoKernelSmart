@@ -38,7 +38,7 @@ type Masque struct {
 	resolver    resolver.Resolver
 	uri         string
 	h2Transport *http.Transport
-	l4Client    *masque.L4Client
+	l4Client    *sharedClient[*masque.L4Client]
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
@@ -229,7 +229,19 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 
 	var has6 bool
 	if l4proxy {
-		outbound.l4Client = masque.NewL4Client(outbound.runCtx, outbound.dialQuic)
+		var err error
+		outbound.l4Client, err = newSharedClient(func(watch *pathWatch) (*masque.L4Client, error) {
+			return masque.NewL4Client(outbound.runCtx, func(ctx context.Context) (net.PacketConn, *quic.Conn, error) {
+				pc, quicConn, err := outbound.dialQuic(ctx)
+				if err == nil {
+					watch.watchQUIC(quicConn)
+				}
+				return pc, quicConn, err
+			}), nil
+		}, (*masque.L4Client).Close)
+		if err != nil {
+			return nil, err
+		}
 		if outbound.udp {
 			log.Warnln("[Masque](%s) L4 proxy mode is not supported for UDP", outbound.name)
 			outbound.udp = false
@@ -499,8 +511,19 @@ func (w *Masque) Close() error {
 	return nil
 }
 
+type masqueL4Dialer struct {
+	client *sharedClient[*masque.L4Client]
+}
+
+func (d masqueL4Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d.client.Dial(func(client *masque.L4Client) (net.Conn, error) {
+		return client.DialContext(ctx, network, address)
+	})
+}
+
 func (w *Masque) dialContextL4(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	var conn net.Conn
+	l4Dialer := masqueL4Dialer{w.l4Client}
 	if !metadata.Resolved() || w.resolver != nil {
 		r := resolver.DefaultResolver
 		if w.resolver != nil {
@@ -508,10 +531,10 @@ func (w *Masque) dialContextL4(ctx context.Context, metadata *C.Metadata) (_ C.C
 		}
 		options := w.DialOptions()
 		options = append(options, dialer.WithResolver(r))
-		options = append(options, dialer.WithNetDialer(w.l4Client))
+		options = append(options, dialer.WithNetDialer(l4Dialer))
 		conn, err = dialer.NewDialer(options...).DialContext(ctx, "tcp", metadata.RemoteAddress())
 	} else {
-		conn, err = w.l4Client.DialContext(ctx, "tcp", metadata.AddrPort().String())
+		conn, err = l4Dialer.DialContext(ctx, "tcp", metadata.AddrPort().String())
 	}
 	if err != nil {
 		return nil, err

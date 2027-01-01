@@ -20,6 +20,9 @@ const (
 	// maxRetiredClients bounds the connections that slow destinations, which look
 	// the same as a dead path over TCP, can cause.
 	maxRetiredClients = 4
+	// stuckTimeout is how long all streams of a retired client must have been stuck before
+	// it makes room for another one.
+	stuckTimeout = time.Minute
 )
 
 // sharedClient hands out a client that carries many streams on few connections.
@@ -29,11 +32,16 @@ const (
 // to notice, and all new streams fail until then although a new connection would
 // work. So once a client stalled, new streams go to a new one. The old one is only
 // retired: its streams go on if the path recovers, and it is closed after the last.
+//
+// The same goes for a client with streams that nobody reads, see N.StreamWatch.
 type sharedClient[T any] struct {
 	make  func(watch *pathWatch) (T, error)
 	close func(T) error
 
 	starved N.StarvedLimit
+
+	// how long streams must have been stuck to avoid a client, and to give up a retired one
+	avoidAfter, giveUpAfter time.Duration
 
 	mu      sync.Mutex
 	current *clientLease[T]
@@ -42,8 +50,9 @@ type sharedClient[T any] struct {
 }
 
 type clientLease[T any] struct {
-	client T
-	watch  pathWatch
+	client  T
+	watch   pathWatch
+	streams N.StreamWatch
 
 	// guarded by sharedClient.mu
 	refs    int
@@ -53,7 +62,13 @@ type clientLease[T any] struct {
 // newSharedClient makes the first client at once, to report a wrong config. make
 // must have the connections of the client counted by watch.
 func newSharedClient[T any](make func(watch *pathWatch) (T, error), close func(T) error) (*sharedClient[T], error) {
-	s := &sharedClient[T]{make: make, close: close, retired: map[*clientLease[T]]struct{}{}}
+	s := &sharedClient[T]{
+		make:        make,
+		close:       close,
+		avoidAfter:  stallTimeout,
+		giveUpAfter: stuckTimeout,
+		retired:     map[*clientLease[T]]struct{}{},
+	}
 	lease, err := s.newLease()
 	if err != nil {
 		return nil, err
@@ -74,10 +89,10 @@ func (s *sharedClient[T]) newLease() (*clientLease[T], error) {
 }
 
 func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
-	var unused *clientLease[T]
+	var unused []*clientLease[T]
 	defer func() {
-		if unused != nil {
-			_ = s.close(unused.client)
+		for _, lease := range unused {
+			_ = s.close(lease.client)
 		}
 	}()
 
@@ -91,6 +106,7 @@ func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
 	if !packets && s.current.watch.starving(now) { // one of a few packets is fine with little
 		stalled = true
 	}
+	exhausted := s.current.streams.Exhausted(s.avoidAfter)
 	// Its connections may be bound to an interface that isn't connected anymore.
 	changed := false
 	if change := iface.LastChange(); !change.Equal(s.current.network) {
@@ -102,7 +118,18 @@ func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
 	}
 	// Limit speculative replacements only. A network change requires a
 	// fresh client even when every slot is busy. Old streams still drain.
-	if changed || (stalled && (s.current.refs == 0 || len(s.retired) < maxRetiredClients)) {
+	room := s.current.refs == 0 || len(s.retired) < maxRetiredClients
+	if exhausted && !stalled && !room { // while the path works, its streams would not recover with it
+		for lease := range s.retired {
+			if lease.streams.Stuck(s.giveUpAfter) == lease.refs {
+				delete(s.retired, lease)
+				unused = append(unused, lease)
+				room = true
+				break
+			}
+		}
+	}
+	if changed || (stalled || exhausted) && room {
 		lease, err := s.newLease()
 		if err != nil {
 			return nil, err
@@ -110,7 +137,7 @@ func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
 		if s.current.refs > 0 {
 			s.retired[s.current] = struct{}{}
 		} else {
-			unused = s.current
+			unused = append(unused, s.current)
 		}
 		s.current = lease
 	}
@@ -171,6 +198,7 @@ func (s *sharedClient[T]) dial(packets bool, dial func(client T) (net.Conn, erro
 	return &leasedConn{
 		ExtendedConn: N.NewExtendedConn(conn),
 		silence:      silence{watch: &lease.watch},
+		use:          lease.streams.Add(),
 		release:      func() { s.release(lease) },
 		packets:      packets,
 	}, nil
@@ -227,13 +255,16 @@ func (s *silence) closed() {
 type leasedConn struct {
 	N.ExtendedConn
 	silence silence
+	use     *N.StreamUse
 	once    sync.Once
 	release func()
 	packets bool
 }
 
 func (c *leasedConn) Read(b []byte) (int, error) {
+	c.use.BeginRead()
 	n, err := c.ExtendedConn.Read(b)
+	c.use.EndRead(err == nil)
 	if n > 0 && !c.packets {
 		c.silence.watch.starved.Read()
 	}
@@ -241,27 +272,37 @@ func (c *leasedConn) Read(b []byte) (int, error) {
 }
 
 func (c *leasedConn) ReadBuffer(buffer *buf.Buffer) error {
+	c.use.BeginRead()
 	err := c.ExtendedConn.ReadBuffer(buffer)
+	c.use.EndRead(err == nil)
 	if err == nil && !c.packets {
 		c.silence.watch.starved.Read()
 	}
 	return err
 }
 
-// Write is not called by a relay that replaces the writer, only packets need it.
 func (c *leasedConn) Write(b []byte) (int, error) {
-	c.silence.sent()
+	if c.packets { // a destination can take its time to answer over TCP
+		c.silence.sent()
+	}
+	c.use.BeginWrite()
+	defer c.use.EndWrite()
 	return c.ExtendedConn.Write(b)
 }
 
 func (c *leasedConn) WriteBuffer(buffer *buf.Buffer) error {
-	c.silence.sent()
+	if c.packets { // a destination can take its time to answer over TCP
+		c.silence.sent()
+	}
+	c.use.BeginWrite()
+	defer c.use.EndWrite()
 	return c.ExtendedConn.WriteBuffer(buffer)
 }
 
 func (c *leasedConn) Close() error {
 	defer c.once.Do(func() {
 		c.silence.closed()
+		c.use.Remove()
 		c.release()
 	})
 	return c.ExtendedConn.Close()
@@ -279,9 +320,9 @@ func (c *leasedConn) LocalAddr() net.Addr {
 	return addr
 }
 
-func (c *leasedConn) Upstream() any           { return c.ExtendedConn }
-func (c *leasedConn) WriterReplaceable() bool { return true }
-func (c *leasedConn) ReaderReplaceable() bool { return c.packets || !c.silence.watch.canStarve() }
+// Upstream has no ReaderReplaceable and WriterReplaceable with it: a relay that reads and
+// writes past the conn would not be seen.
+func (c *leasedConn) Upstream() any { return c.ExtendedConn }
 
 type leasedPacketConn struct {
 	N.EnhancePacketConn
@@ -410,13 +451,6 @@ func (w *pathWatch) watchBytes(received func() uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.bytes = received
-}
-
-// canStarve tells whether the reads of streams matter.
-func (w *pathWatch) canStarve() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.bytes != nil
 }
 
 // starving is called for each new stream that is not for packets.

@@ -19,6 +19,9 @@ import (
 // opened on it, before it is taken as stalled.
 const stallTimeout = 5 * time.Second
 
+// maxExhausted bounds the connections that streams nobody reads can cause.
+const maxExhausted = 5
+
 type pooledClient struct {
 	Client
 	seen  uint64    // packets received at since
@@ -28,6 +31,7 @@ type pooledClient struct {
 
 	watch   N.StarvedWatch
 	starved bool // new streams avoid it from now on
+	streams N.StreamWatch
 }
 
 // use is called for each new stream.
@@ -52,16 +56,21 @@ func (c *pooledClient) dial(ctx context.Context, metadata *C.Metadata) (net.Conn
 	if err != nil {
 		return nil, err
 	}
-	return &watchedStream{ExtendedConn: N.NewExtendedConn(conn), watch: &c.watch}, nil
+	return &watchedStream{ExtendedConn: N.NewExtendedConn(conn), watch: &c.watch, use: c.streams.Add()}, nil
 }
 
+// watchedStream has no ReaderReplaceable and WriterReplaceable: a relay that reads and
+// writes past it would not be seen.
 type watchedStream struct {
 	N.ExtendedConn
 	watch *N.StarvedWatch
+	use   *N.StreamUse
 }
 
 func (s *watchedStream) Read(b []byte) (int, error) {
+	s.use.BeginRead()
 	n, err := s.ExtendedConn.Read(b)
+	s.use.EndRead(err == nil)
 	if n > 0 {
 		s.watch.Read()
 	}
@@ -69,16 +78,33 @@ func (s *watchedStream) Read(b []byte) (int, error) {
 }
 
 func (s *watchedStream) ReadBuffer(buffer *buf.Buffer) error {
+	s.use.BeginRead()
 	err := s.ExtendedConn.ReadBuffer(buffer)
+	s.use.EndRead(err == nil)
 	if err == nil {
 		s.watch.Read()
 	}
 	return err
 }
 
-func (s *watchedStream) Upstream() any           { return s.ExtendedConn }
-func (s *watchedStream) ReaderReplaceable() bool { return false }
-func (s *watchedStream) WriterReplaceable() bool { return true }
+func (s *watchedStream) Write(b []byte) (int, error) {
+	s.use.BeginWrite()
+	defer s.use.EndWrite()
+	return s.ExtendedConn.Write(b)
+}
+
+func (s *watchedStream) WriteBuffer(buffer *buf.Buffer) error {
+	s.use.BeginWrite()
+	defer s.use.EndWrite()
+	return s.ExtendedConn.WriteBuffer(buffer)
+}
+
+func (s *watchedStream) Close() error {
+	s.use.Remove()
+	return s.ExtendedConn.Close()
+}
+
+func (s *watchedStream) Upstream() any { return s.ExtendedConn }
 
 // outdated tells whether the network changed since the connection was made. It may be bound
 // to an interface that isn't connected anymore.
@@ -189,6 +215,7 @@ func (t *PoolClient) getClient(udp bool) (*pooledClient, error) {
 		clientsMutex = &t.udpClientsMutex
 	}
 	var bestClient *pooledClient
+	var exhausted []*pooledClient // working, but see N.StreamWatch
 
 	func() {
 		clientsMutex.Lock()
@@ -205,10 +232,22 @@ func (t *PoolClient) getClient(udp bool) (*pooledClient, error) {
 			if bestClient == nil || client.OpenStreams() < bestClient.OpenStreams() {
 				// its streams go on if the path recovers, only new ones avoid it
 				if !client.stalled(now) {
-					bestClient = client
+					if client.streams.Exhausted(stallTimeout) {
+						exhausted = append(exhausted, client)
+					} else {
+						bestClient = client
+					}
 				}
 			}
 			it = it.Next()
+		}
+		if bestClient == nil && len(exhausted) >= maxExhausted {
+			fewest := 0
+			for _, client := range exhausted {
+				if stuck := client.streams.Stuck(stallTimeout); bestClient == nil || stuck < fewest {
+					bestClient, fewest = client, stuck
+				}
+			}
 		}
 		for it := clients.Front(); it != nil; {
 			client := it.Value
