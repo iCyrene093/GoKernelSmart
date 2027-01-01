@@ -17,6 +17,11 @@ import (
 	M "github.com/metacubex/sing/common/metadata"
 )
 
+// yamuxMaxStreams stays below the 1000 streams that a server with the yamux of this kernel takes
+// on a connection. It resets the ones beyond, and the client doesn't tell them from streams
+// whose destination can't be reached. Some of those that ended may still count for the server.
+const yamuxMaxStreams = 800
+
 type SingMux struct {
 	ProxyAdapter
 	client  *sharedClient[*mux.Client]
@@ -119,6 +124,18 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 		timeout = 24 * time.Hour
 	}
 
+	maxStreams := 0 // on all connections of a client
+	if option.Protocol == "yamux" {
+		switch {
+		case option.BrutalOpts.Enabled: // has a single connection
+			maxStreams = yamuxMaxStreams
+		case option.MaxConnections > 0:
+			maxStreams = yamuxMaxStreams * option.MaxConnections
+		case option.MaxStreams > yamuxMaxStreams:
+			option.MaxStreams = yamuxMaxStreams
+		}
+	}
+
 	client, err := newSharedClient(func(watch *pathWatch) (*mux.Client, error) {
 		var dialer C.Dialer = peerTimeoutDialer{proxydialer.New(proxy, option.Statistic), watch}
 		if option.Protocol == "yamux" {
@@ -143,6 +160,7 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 	if err != nil {
 		return nil, err
 	}
+	client.maxStreams = maxStreams
 	outbound := &SingMux{
 		ProxyAdapter: proxy,
 		client:       client,

@@ -4,9 +4,16 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	C "github.com/metacubex/mihomo/constant"
+
+	mux "github.com/metacubex/sing-mux"
+	"github.com/metacubex/sing/common/logger"
+	M "github.com/metacubex/sing/common/metadata"
+	"github.com/metacubex/sing/common/network"
 	"github.com/metacubex/yamux"
 	"github.com/stretchr/testify/require"
 )
@@ -69,4 +76,73 @@ func TestYamuxConnHalfClose(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "world", string(download))
 	require.NoError(t, client.Close())
+}
+
+type muxServer struct{}
+
+func (muxServer) NewConnection(_ context.Context, conn net.Conn, _ M.Metadata) error {
+	_, err := io.Copy(conn, conn)
+	return err
+}
+
+func (muxServer) NewPacketConnection(context.Context, network.PacketConn, M.Metadata) error {
+	return net.ErrClosed
+}
+
+func (muxServer) NewError(context.Context, error) {}
+
+// muxProxy connects to a mux server.
+type muxProxy struct {
+	ProxyAdapter
+	service *mux.Service
+	conns   atomic.Int32
+}
+
+func (p *muxProxy) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
+	p.conns.Add(1)
+	client, server := net.Pipe()
+	go func() {
+		_ = p.service.NewConnection(context.Background(), server, M.Metadata{Destination: mux.Destination})
+		_ = server.Close()
+	}()
+	return NewConn(client, p), nil
+}
+
+func TestYamuxManyStreams(t *testing.T) {
+	service, err := mux.NewService(mux.ServiceOptions{
+		NewStreamContext: func(ctx context.Context, _ net.Conn) context.Context { return ctx },
+		Logger:           logger.NOP(),
+		Handler:          muxServer{},
+	})
+	require.NoError(t, err)
+	const streams = 1200
+	for _, test := range []struct {
+		option SingMuxOption
+		conns  int32
+	}{
+		{SingMuxOption{MaxConnections: 1}, 2},
+		{SingMuxOption{MaxConnections: 2}, 2},
+		{SingMuxOption{MaxStreams: 5000}, 2},
+		{SingMuxOption{MaxStreams: 600}, 2},
+	} {
+		test.option.Protocol = "yamux"
+		direct := NewDirect()
+		proxy := &muxProxy{ProxyAdapter: direct, service: service}
+		outbound, err := NewSingMux(test.option, proxy)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		for i := 0; i < streams; i++ {
+			conn, err := outbound.DialContext(ctx, &C.Metadata{NetWork: C.TCP, Host: "a.test", DstPort: 80})
+			require.NoError(t, err)
+			_, err = conn.Write([]byte("hello"))
+			require.NoError(t, err)
+			got := make([]byte, 5)
+			_, err = io.ReadFull(conn, got)
+			require.NoError(t, err, "stream %d", i)
+			defer conn.Close()
+		}
+		require.Equal(t, test.conns, proxy.conns.Load())
+		cancel()
+		require.NoError(t, outbound.Close())
+	}
 }
