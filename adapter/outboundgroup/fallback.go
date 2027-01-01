@@ -36,7 +36,7 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 	if err == nil {
 		c.AppendToChains(f)
 	} else {
-		f.memberFailed(proxy, err, f.healthCheck)
+		f.memberFailed(proxy, err, f.testUrl, f.expectedStatus, f.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
@@ -45,7 +45,7 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 				f.lastResort.dialWorked(proxy.Name())
 				f.onDialSuccess()
 			} else {
-				f.memberFailed(proxy, err, f.healthCheck)
+				f.memberFailed(proxy, err, f.testUrl, f.expectedStatus, f.healthCheck)
 			}
 		})
 	} else if err == nil {
@@ -64,7 +64,7 @@ func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 		pc.AppendToChains(f)
 		pc = f.watchUDPSilence(pc, proxy, f.testUrl, f.expectedStatus, f.healthCheck)
 	} else {
-		f.memberFailed(proxy, err, f.healthCheck)
+		f.memberFailed(proxy, err, f.testUrl, f.expectedStatus, f.healthCheck)
 	}
 
 	return pc, err

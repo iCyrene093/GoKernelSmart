@@ -126,7 +126,7 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
 	if err == nil {
 		c.AppendToChains(lb)
 	} else {
-		lb.memberFailed(proxy, err, lb.healthCheck)
+		lb.memberFailed(proxy, err, lb.testUrl, lb.expectedStatus, lb.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
@@ -135,7 +135,7 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
 				lb.lastResort.dialWorked(proxy.Name())
 				lb.onDialSuccess()
 			} else {
-				lb.memberFailed(proxy, err, lb.healthCheck)
+				lb.memberFailed(proxy, err, lb.testUrl, lb.expectedStatus, lb.healthCheck)
 			}
 		})
 	} else if err == nil {
@@ -154,7 +154,7 @@ func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Meta
 		pc.AppendToChains(lb)
 		pc = lb.watchUDPSilence(pc, proxy, lb.testUrl, lb.expectedStatus, lb.healthCheck)
 	} else {
-		lb.memberFailed(proxy, err, lb.healthCheck)
+		lb.memberFailed(proxy, err, lb.testUrl, lb.expectedStatus, lb.healthCheck)
 	}
 	return
 }

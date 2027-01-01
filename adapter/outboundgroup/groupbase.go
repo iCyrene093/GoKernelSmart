@@ -37,6 +37,7 @@ type GroupBase struct {
 	emptyFallback     C.Proxy
 	udpSilenceTests   udpSilenceTests
 	lastResort        lastResort
+	memberTests       sync.Map // C.Proxy -> struct{}, the running ones
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
@@ -293,9 +294,28 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 }
 
 // memberFailed is onDialFailed for a group that uses the member that lastResort chooses.
-func (gb *GroupBase) memberFailed(proxy C.Proxy, err error, fn func()) {
+// A health check can take long to get to this member, and as long as it counts as alive
+// the group may stay with it. So it also gets a test of its own.
+func (gb *GroupBase) memberFailed(proxy C.Proxy, err error, testUrl, expectedStatus string, healthCheck func()) {
 	gb.lastResort.dialFailed(proxy.Name(), err, time.Now())
-	gb.onDialFailed(proxy.Type(), err, fn)
+	gb.onDialFailed(proxy.Type(), err, func() {
+		go gb.testMember(proxy, testUrl, expectedStatus)
+		healthCheck()
+	})
+}
+
+func (gb *GroupBase) testMember(proxy C.Proxy, testUrl, expectedStatus string) {
+	if testUrl == "" || !proxy.AliveForTestUrl(testUrl) {
+		return
+	}
+	if _, running := gb.memberTests.LoadOrStore(proxy, struct{}{}); running {
+		return
+	}
+	defer gb.memberTests.Delete(proxy)
+	expected, _ := utils.NewUnsignedRanges[uint16](expectedStatus)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(gb.testTimeout)*time.Millisecond)
+	defer cancel()
+	_, _ = proxy.URLTest(ctx, testUrl, expected)
 }
 
 func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func()) {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 
@@ -48,6 +49,11 @@ func (p memberProvider) Version() uint32    { return 1 }
 func (p memberProvider) Proxies() []C.Proxy { return p.proxies }
 func (p memberProvider) Touch()             {}
 func (p memberProvider) HealthCheck()       {}
+
+func (m *member) URLTest(context.Context, string, utils.IntRanges[uint16]) (uint16, error) {
+	m.alive.Store(m.works.Load())
+	return 0, nil
+}
 
 // The test URL may be what doesn't work, so without any member that passes the health check
 // one that works must be found by the dials.
@@ -137,4 +143,31 @@ func TestLastResortReturnsToWorkingMember(t *testing.T) {
 	require.Equal(t, []string{"good", "x", "good", "y", "good", "z", "good"}, used)
 	require.Equal(t, "x", r.choose(proxies, now).Name(), "failed longest ago")
 	require.Equal(t, "y", r.choose(proxies[1:2], now).Name())
+}
+
+// The health check of a long list may take a while to get to the member in use.
+func TestGroupTestsFailedMember(t *testing.T) {
+	for name, newGroup := range map[string]func(option GroupCommonOption, pd []P.ProxyProvider) (C.ProxyAdapter, error){
+		"url-test": func(option GroupCommonOption, pd []P.ProxyProvider) (C.ProxyAdapter, error) {
+			return NewURLTest(option, URLTestOption{}, compatibleProxy{}, pd)
+		},
+		"fallback": func(option GroupCommonOption, pd []P.ProxyProvider) (C.ProxyAdapter, error) {
+			return NewFallback(option, FallbackOption{}, compatibleProxy{}, pd)
+		},
+	} {
+		newGroup := newGroup
+		t.Run(name, func(t *testing.T) {
+			dead, good := &member{name: "dead", kind: C.Vless}, &member{name: "good", kind: C.Vless}
+			dead.alive.Store(true)
+			good.alive.Store(true)
+			good.works.Store(true)
+			group, err := newGroup(GroupCommonOption{Name: "group", URL: "http://test"}, []P.ProxyProvider{memberProvider{proxies: []C.Proxy{dead, good}}})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				_, err := group.DialContext(context.Background(), &C.Metadata{})
+				return err == nil
+			}, 3*time.Second, 10*time.Millisecond)
+			require.False(t, dead.alive.Load())
+		})
+	}
 }

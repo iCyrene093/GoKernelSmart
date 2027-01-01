@@ -64,7 +64,7 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 	if err == nil {
 		c.AppendToChains(u)
 	} else {
-		u.memberFailed(proxy, err, u.healthCheck)
+		u.memberFailed(proxy, err, u.testUrl, u.expectedStatus, u.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
@@ -73,7 +73,7 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 				u.lastResort.dialWorked(proxy.Name())
 				u.onDialSuccess()
 			} else {
-				u.memberFailed(proxy, err, u.healthCheck)
+				u.memberFailed(proxy, err, u.testUrl, u.expectedStatus, u.healthCheck)
 			}
 		})
 	} else if err == nil {
@@ -92,7 +92,7 @@ func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 		pc.AppendToChains(u)
 		pc = u.watchUDPSilence(pc, proxy, u.testUrl, u.expectedStatus, u.healthCheck)
 	} else {
-		u.memberFailed(proxy, err, u.healthCheck)
+		u.memberFailed(proxy, err, u.testUrl, u.expectedStatus, u.healthCheck)
 	}
 
 	return pc, err
@@ -125,7 +125,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 	// even when the new member has the same display name.
 	proxies, membership := u.proxySnapshot(false)
 	now := time.Now()
-	if u.fastMembership == membership && now.Before(u.fastUntil) {
+	if u.fastMembership == membership && now.Before(u.fastUntil) && u.fastNode.AliveForTestUrl(u.testUrl) {
 		return u.fastNode
 	}
 	u.fastMembership = membership
