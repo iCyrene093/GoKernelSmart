@@ -61,8 +61,8 @@ const (
 	tunnelHeaderReadTimeout = 15 * time.Second
 	// pullWriteTimeout is how long a downlink write may block. What the connection
 	// had taken before is lost with it, which breaks the session, so this has to
-	// outlast short outages. A new pull doesn't wait for it.
-	pullWriteTimeout = 30 * time.Second
+	// outlast short outages and slow paths. A new pull doesn't wait for it.
+	pullWriteTimeout = 2 * time.Minute
 	minReapInterval  = 50 * time.Millisecond
 )
 
@@ -993,7 +993,9 @@ const (
 )
 
 // readUpload reads up to limit bytes of r into a pooled buffer. length is the declared body size, or -1 when
-// unknown. The caller returns the buffer with pool.Put once the bytes are consumed, also when err is not nil.
+// unknown. A body that is shorter than declared is an error: its request broke off, and as part of a batch it must
+// not pass for the whole, which the client is going to send again. The caller returns the buffer with pool.Put once
+// the bytes are consumed, also when err is not nil.
 func readUpload(r io.Reader, length int64, limit int) ([]byte, error) {
 	size := 4096
 	if length >= 0 {
@@ -1021,6 +1023,9 @@ func readUpload(r io.Reader, length int64, limit int) ([]byte, error) {
 		if err != nil {
 			if err == io.EOF {
 				err = nil
+				if int64(len(buf)) < length {
+					err = io.ErrUnexpectedEOF
+				}
 			}
 			return buf, err
 		}
@@ -1084,6 +1089,9 @@ func (s *TunnelServer) push(rawConn net.Conn, token string, sequence uint64, bod
 	defer func() { _ = pool.Put(payload) }()
 	if errors.Is(err, errUploadTooLarge) {
 		return replyDone(rawConn, http.StatusRequestEntityTooLarge, "too large")
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return replyDone(rawConn, http.StatusRequestTimeout, "incomplete") // a status to retry after
 	}
 	if err != nil {
 		return replyDone(rawConn, http.StatusBadRequest, "bad request")

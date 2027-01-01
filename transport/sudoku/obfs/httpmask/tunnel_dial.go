@@ -231,7 +231,7 @@ func newHTTPClient(serverAddress string, tlsEnabled bool, hostOverride string, d
 		MaxIdleConns:          maxIdleConns,
 		MaxIdleConnsPerHost:   maxIdleConns,
 		IdleConnTimeout:       30 * time.Second,
-		ResponseHeaderTimeout: 20 * time.Second,
+		ResponseHeaderTimeout: splitMaxRequestTimeout, // most requests have their own
 		TLSHandshakeTimeout:   tunnelTLSHandshakeTimeout,
 		DialContext:           dialer.dialContext,
 	}

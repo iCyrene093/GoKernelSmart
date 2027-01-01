@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -17,11 +18,14 @@ import (
 	"github.com/metacubex/mihomo/common/pool"
 )
 
+var splitRequestTimeout = 20 * time.Second
+
 const (
-	splitRequestTimeout = 20 * time.Second
-	splitFlushInterval  = 5 * time.Millisecond
-	splitMinBackoff     = 10 * time.Millisecond
-	splitMaxBackoff     = 250 * time.Millisecond
+	splitMaxRequestTimeout = time.Minute
+
+	splitFlushInterval = 5 * time.Millisecond
+	splitMinBackoff    = 10 * time.Millisecond
+	splitMaxBackoff    = 250 * time.Millisecond
 
 	streamMaxBatchBytes  = 256 * 1024
 	streamPullChunkBytes = 32 * 1024
@@ -32,11 +36,19 @@ const (
 
 	pollMaxBatchBytes = 64 * 1024
 	pollMaxLineBytes  = 16 * 1024
+
+	// A batch is sent as a whole before the next one. On a slow path, large ones would
+	// hold up everything else for long, or time out and start all over.
+	splitMinBatchBytes  = 16 * 1024
+	splitFirstBatch     = 64 * 1024
+	splitSlowUploadTime = 2 * time.Second
+	splitFastUploadTime = splitSlowUploadTime / 4
 )
 
 // pullIdleTimeout is how long nothing may arrive on a pull. The server ends an idle one after
 // 10 seconds, so the path is dead by then. As a pull sends nothing, TCP wouldn't notice.
-var pullIdleTimeout = 30 * time.Second
+// What was on the way is lost with a pull, so this must not happen on a path that is only slow.
+var pullIdleTimeout = time.Minute
 
 // idleReader calls stop when a single read takes too long, but not when its user does.
 type idleReader struct {
@@ -152,6 +164,7 @@ func readPollPull(body io.Reader, deliver func([]byte) bool) (readAny bool, err 
 // arrives on a long-running GET, and queuedConn bridges both to a net.Conn.
 type splitConn struct {
 	queuedConn
+	quota     writeQuota
 	codec     *splitCodec
 	readiness *tunnelReadiness
 
@@ -205,6 +218,7 @@ func newSplitConn(info *sessionDialInfo, opts TunnelDialOptions, codec *splitCod
 	connCtx, cancel := context.WithCancel(context.Background())
 	c := &splitConn{
 		queuedConn: newQueuedConn(),
+		quota:      writeQuota{limit: splitFirstBatch},
 		codec:      codec,
 		readiness:  newTunnelReadiness(),
 		ctx:        connCtx,
@@ -243,6 +257,17 @@ func newSplitConn(info *sessionDialInfo, opts TunnelDialOptions, codec *splitCod
 		}
 	}
 	return wrapReadyTunnelConn(outConn, c.waitReady), nil
+}
+
+func (c *splitConn) Write(b []byte) (int, error) {
+	if !c.quota.take(len(b), c.closed) {
+		return 0, c.closedErr()
+	}
+	n, err := c.queuedConn.Write(b)
+	if n < len(b) { // nothing was queued
+		c.quota.give(len(b))
+	}
+	return n, err
 }
 
 func (c *splitConn) Close() error {
@@ -326,7 +351,14 @@ func (c *splitConn) pullOnce() (outcome pullOutcome, readAny bool) {
 	req.Host = c.headerHost
 	applyTunnelHeaders(req.Header, c.headerHost, mode)
 
+	answer := time.AfterFunc(splitRequestTimeout, cancel)
 	resp, err := c.client.Do(req)
+	if !answer.Stop() && c.ctx.Err() == nil { // also when it arrived just now, its body can't be read
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		err = os.ErrDeadlineExceeded
+	}
 	if err != nil {
 		if isDialError(err) || isRetryableHTTPTransportError(err) {
 			closeIdleConnections(c.client)
@@ -377,8 +409,8 @@ func (c *splitConn) pullOnce() (outcome pullOutcome, readAny bool) {
 }
 
 // postUpload sends one encoded batch; the caller retries it until it succeeds or the conn closes.
-func (c *splitConn) postUpload(requestURL string, payload []byte) error {
-	reqCtx, cancel := context.WithTimeout(c.ctx, splitRequestTimeout)
+func (c *splitConn) postUpload(requestURL string, payload []byte, timeout time.Duration) error {
+	reqCtx, cancel := context.WithTimeout(c.ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, requestURL, bytes.NewReader(payload))
 	if err != nil {
@@ -391,6 +423,9 @@ func (c *splitConn) postUpload(requestURL string, payload []byte) error {
 	resp, err := c.client.Do(req)
 	if err != nil {
 		closeIdleConnections(c.client)
+		if reqCtx.Err() != nil && c.ctx.Err() == nil {
+			return os.ErrDeadlineExceeded // can be retried, the server skips a batch it already has
+		}
 		return err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4*1024))
@@ -405,6 +440,21 @@ func (c *splitConn) postUpload(requestURL string, payload []byte) error {
 	return nil
 }
 
+// nextBatchLimit returns the limit for batches after an upload of sent bytes that took so long.
+func nextBatchLimit(limit, max, sent int, took time.Duration) int {
+	switch {
+	case took > splitSlowUploadTime:
+		if limit /= 2; limit < splitMinBatchBytes {
+			limit = splitMinBatchBytes
+		}
+	case took < splitFastUploadTime && sent > limit/2: // else there is no need for more
+		if limit *= 2; limit > max {
+			limit = max
+		}
+	}
+	return limit
+}
+
 func (c *splitConn) pushLoop() {
 	codec := c.codec
 	var (
@@ -413,6 +463,7 @@ func (c *splitConn) pushLoop() {
 		timer      = time.NewTimer(splitFlushInterval)
 		timerArmed bool
 		writeErr   error
+		maxBatch   = splitFirstBatch
 	)
 	// The timer runs only while a batch is buffered, so idle sessions never wake up.
 	timer.Stop()
@@ -431,12 +482,20 @@ func (c *splitConn) pushLoop() {
 		}
 		requestURL := uploadURL(c.pushURL, c.uploadSeq.Add(1))
 		attempts := 0
+		start := time.Now()
 		if err := retryPersistent(c.closed, c.closedErr, splitMinBackoff, splitMaxBackoff, func() error {
 			attempts++
-			return c.postUpload(requestURL, buf)
+			// A slow path may need longer for a batch, which starts all over on a retry.
+			timeout := splitRequestTimeout * time.Duration(attempts)
+			if timeout > splitMaxRequestTimeout {
+				timeout = splitMaxRequestTimeout
+			}
+			return c.postUpload(requestURL, buf, timeout)
 		}); err != nil {
 			return err
 		}
+		maxBatch = nextBatchLimit(maxBatch, codec.maxBatchBytes, pendingRaw, time.Since(start))
+		c.quota.setLimit(maxBatch)
 		if attempts == 1 {
 			buf = buf[:0]
 		} else {
@@ -451,13 +510,14 @@ func (c *splitConn) pushLoop() {
 	}
 
 	enqueue := func(b []byte) error {
+		defer c.quota.give(len(b))
 		for len(b) > 0 {
 			line := b
 			if len(line) > codec.maxLineBytes {
 				line = b[:codec.maxLineBytes]
 			}
 			b = b[len(line):]
-			if pendingRaw+len(line) > codec.maxBatchBytes || len(buf)+codec.encodedLen(len(line)) > 2*codec.maxBatchBytes {
+			if pendingRaw+len(line) > maxBatch || len(buf)+codec.encodedLen(len(line)) > 2*codec.maxBatchBytes {
 				if err := flush(); err != nil {
 					return err
 				}
@@ -478,7 +538,7 @@ func (c *splitConn) pushLoop() {
 				failFlush(err)
 				return
 			}
-			if pendingRaw >= codec.maxBatchBytes {
+			if pendingRaw >= maxBatch {
 				if err := flush(); err != nil {
 					failFlush(err)
 					return

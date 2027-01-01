@@ -617,3 +617,172 @@ func TestPullOnDeadPathIsRetried(t *testing.T) {
 		t.Fatal("the pull was not retried")
 	}
 }
+
+// An upload that takes too long is sent again, the session goes on.
+func TestSlowUploadIsRetried(t *testing.T) {
+	old := splitRequestTimeout
+	splitRequestTimeout = 50 * time.Millisecond
+	defer func() { splitRequestTimeout = old }()
+
+	uploads := make(chan string, 10)
+	var pushes atomic.Int32
+	client := &mhttp.Client{Transport: roundTripFunc(func(req *mhttp.Request) (*mhttp.Response, error) {
+		resp := &mhttp.Response{StatusCode: mhttp.StatusOK, Status: "200 OK", Header: make(mhttp.Header), Body: io.NopCloser(strings.NewReader("OK"))}
+		switch {
+		case req.Method == mhttp.MethodGet:
+			body, w := io.Pipe()
+			go func() {
+				<-req.Context().Done()
+				_ = w.CloseWithError(req.Context().Err())
+			}()
+			resp.Body = body
+		case strings.Contains(req.URL.Path, "push"):
+			data, _ := io.ReadAll(req.Body)
+			if pushes.Add(1) <= 2 {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			uploads <- req.URL.RawQuery + " " + string(data)
+		}
+		return resp, nil
+	})}
+	conn, err := newSplitConn(&sessionDialInfo{
+		client:  client,
+		pushURL: "http://example/push", pullURL: "http://example/pull", finURL: "http://example/fin", closeURL: "http://example/close",
+		headerHost: "example",
+	}, TunnelDialOptions{}, &splitStreamCodec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, data := range []string{"first", "second"} {
+		if _, err = conn.Write([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-uploads:
+			if !strings.HasSuffix(got, " "+data) {
+				t.Fatalf("got %q, want %q", got, data)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the upload was not retried")
+		}
+	}
+}
+
+func TestNextBatchLimit(t *testing.T) {
+	limit := streamMaxBatchBytes
+	for i := 0; i < 10; i++ {
+		limit = nextBatchLimit(limit, streamMaxBatchBytes, limit, splitSlowUploadTime+1)
+	}
+	if limit != splitMinBatchBytes {
+		t.Fatalf("slow path: %d", limit)
+	}
+	if limit = nextBatchLimit(limit, streamMaxBatchBytes, limit, splitFastUploadTime); limit != splitMinBatchBytes {
+		t.Fatalf("neither slow nor fast: %d", limit)
+	}
+	if limit = nextBatchLimit(limit, streamMaxBatchBytes, limit/2, splitFastUploadTime-1); limit != splitMinBatchBytes {
+		t.Fatalf("small batch: %d", limit)
+	}
+	for i := 0; i < 10; i++ {
+		limit = nextBatchLimit(limit, streamMaxBatchBytes, limit, splitFastUploadTime-1)
+	}
+	if limit != streamMaxBatchBytes {
+		t.Fatalf("fast path: %d", limit)
+	}
+}
+
+func TestWriteQuota(t *testing.T) {
+	q := writeQuota{limit: 10}
+	closed := make(chan struct{})
+	if !q.take(20, closed) { // nothing else is queued
+		t.Fatal("must not wait")
+	}
+	taken := make(chan bool)
+	take := func(n int) { taken <- q.take(n, closed) }
+	waits := func() {
+		t.Helper()
+		select {
+		case <-taken:
+			t.Fatal("must wait")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	gets := func(want bool) {
+		t.Helper()
+		select {
+		case got := <-taken:
+			if got != want {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("still waits")
+		}
+	}
+	go take(5)
+	waits()
+	q.give(14) // 6 left
+	waits()
+	q.give(1)
+	gets(true) // 10 left
+	go take(5)
+	waits()
+	q.setLimit(15)
+	gets(true)
+	go take(1)
+	waits()
+	close(closed)
+	gets(false)
+}
+
+// The server must not take the part of a batch that arrived for all of it: the client sends
+// the batch again, which would then pass for a duplicate.
+func TestTruncatedUploadIsNotTaken(t *testing.T) {
+	const token = "truncated"
+	appConn, sessionConn := newHalfPipe()
+	defer appConn.Close()
+	defer sessionConn.Close()
+	server := NewTunnelServer(TunnelServerOptions{Mode: "auto"})
+	server.sessionAdd(token, sessionConn)
+
+	received := make(chan string, 1)
+	go func() {
+		got := make([]byte, 10)
+		_, _ = io.ReadFull(appConn, got)
+		received <- string(got)
+	}()
+
+	upload := func(declared int, payload string) int {
+		clientConn, serverConn := newHalfPipe()
+		defer clientConn.Close()
+		go func() {
+			defer serverConn.Close()
+			_, _, _ = server.HandleConn(serverConn)
+		}()
+		go func() {
+			_, _ = fmt.Fprintf(clientConn, "POST /api/v1/upload?token=%s&seq=1 HTTP/1.1\r\n"+
+				"Host: example.com\r\nX-Sudoku-Tunnel: stream\r\nContent-Length: %d\r\n\r\n%s", token, declared, payload)
+			_ = tryCloseWrite(clientConn)
+		}()
+		resp, err := http.ReadResponse(bufio.NewReader(clientConn), &http.Request{Method: http.MethodPost})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := upload(10, "01234"); !isRetryableStatusCode(code) {
+		t.Fatalf("status %d of the truncated upload", code)
+	}
+	if code := upload(10, "0123456789"); code != http.StatusOK {
+		t.Fatalf("status %d of the repeated upload", code)
+	}
+	select {
+	case got := <-received:
+		if got != "0123456789" {
+			t.Fatalf("got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing received")
+	}
+}
