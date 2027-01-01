@@ -25,6 +25,7 @@ type packetSender struct {
 	firstReplyBy time.Time // only accessed by Process
 	unanswered   unansweredPackets
 
+	created time.Time
 	conn    atomic.Pointer[C.PacketConn] // set by Process
 	writing atomic.Int64                 // since when in unix nanoseconds, 0 without a write
 
@@ -81,7 +82,11 @@ func (u *unansweredPackets) sentAfter(change, now time.Time, received int64) boo
 // would be counted as unanswered.
 func (s *packetSender) checkWrite() {
 	since := s.writing.Load()
-	if since == 0 || time.Now().UnixNano()-since < int64(unansweredTimeout) {
+	if since == 0 {
+		return
+	}
+	stuck := time.Duration(time.Now().UnixNano() - since)
+	if stuck < unansweredAfterChange || (stuck < unansweredTimeout && !iface.LastChange().After(s.created)) {
 		return
 	}
 	if conn := s.conn.Load(); conn != nil && s.writing.CompareAndSwap(since, 0) {
@@ -113,6 +118,8 @@ func newPacketSender() C.PacketSender {
 		ctx:    ctx,
 		cancel: cancel,
 		ch:     ch,
+
+		created: time.Now(),
 
 		originToTarget: make(map[string]netip.Addr),
 		targetToOrigin: make(map[netip.Addr]netip.Addr),
@@ -284,9 +291,12 @@ func (s *packetSender) handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, ad
 func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort) {
 	defer func() {
 		sender.Close()
-		_ = pc.Close()
 		closeAllLocalCoon(key)
 		natTable.Delete(key)
+		// Last, as it may block for long: closing a stream waits for its turn to write on a
+		// connection that a dead path has filled up. Until the session has left the table,
+		// all further packets from this source are dropped.
+		_ = pc.Close()
 	}()
 
 	for {

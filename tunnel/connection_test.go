@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/iface"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/stretchr/testify/require"
@@ -92,6 +93,30 @@ func TestStuckWriteEndsSession(t *testing.T) {
 	}
 }
 
+func TestStuckWriteAfterNetworkChange(t *testing.T) {
+	conn := &stuckPacketConn{writing: make(chan struct{}), ended: make(chan struct{})}
+	sender := newPacketSender().(*packetSender)
+	defer sender.Close()
+	go sender.Process(conn, nil)
+	packet := &testPacket{metadata: C.Metadata{NetWork: C.UDP, DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 1}}
+	sender.Send(packet)
+	<-conn.writing
+	sender.writing.Store(time.Now().Add(-unansweredAfterChange).UnixNano())
+	sender.Send(packet)
+	select {
+	case <-conn.ended:
+		t.Fatal("ended too early")
+	case <-time.After(50 * time.Millisecond):
+	}
+	iface.NotifyChange()
+	sender.Send(packet)
+	select {
+	case <-conn.ended:
+	case <-time.After(time.Second):
+		t.Fatal("not ended")
+	}
+}
+
 func TestUnansweredAfterNetworkChange(t *testing.T) {
 	// send returns how long after the change the session is renewed, 0 for not at all
 	send := func(interval time.Duration, received func(at time.Duration) int64) time.Duration {
@@ -122,4 +147,34 @@ func TestUnansweredAfterNetworkChange(t *testing.T) {
 		}
 		return int64(at)
 	}), "path died")
+}
+
+// A PacketConn on a shared connection that can't send anymore takes long to close.
+type slowClosePacketConn struct {
+	C.PacketConn
+	closing, closed chan struct{}
+}
+
+func (c *slowClosePacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
+	return nil, nil, nil, net.ErrClosed
+}
+
+func (c *slowClosePacketConn) Close() error {
+	close(c.closing)
+	<-c.closed
+	return nil
+}
+
+func TestSlowCloseDoesNotKeepSession(t *testing.T) {
+	const key = "TestSlowCloseDoesNotKeepSession"
+	conn := &slowClosePacketConn{closing: make(chan struct{}), closed: make(chan struct{})}
+	defer close(conn.closed)
+	sender, loaded := natTable.GetOrCreate(key, newPacketSender)
+	require.False(t, loaded)
+	go handleUDPToLocal(nil, conn, sender, key, netip.AddrPort{})
+	<-conn.closing
+	next, loaded := natTable.GetOrCreate(key, newPacketSender)
+	require.False(t, loaded, "the next packet has to start a new session")
+	next.Close()
+	natTable.Delete(key)
 }
