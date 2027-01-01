@@ -558,3 +558,62 @@ func TestTunnelServerDownlinkHalfCloseKeepsUplink(t *testing.T) {
 		})
 	}
 }
+
+// A pull whose path died neither fails nor ends. Another one has to take over.
+func TestPullOnDeadPathIsRetried(t *testing.T) {
+	old := pullIdleTimeout
+	pullIdleTimeout = 50 * time.Millisecond
+	defer func() { pullIdleTimeout = old }()
+
+	var pulls atomic.Int32
+	client := &mhttp.Client{Transport: roundTripFunc(func(req *mhttp.Request) (*mhttp.Response, error) {
+		resp := &mhttp.Response{StatusCode: mhttp.StatusOK, Status: "200 OK", Header: make(mhttp.Header), Trailer: make(mhttp.Header)}
+		if req.Method != mhttp.MethodGet {
+			resp.Body = io.NopCloser(strings.NewReader("OK"))
+			return resp, nil
+		}
+		body, w := io.Pipe()
+		resp.Body = body
+		if pulls.Add(1) == 1 {
+			go func() {
+				_, _ = w.Write([]byte("first"))
+				<-req.Context().Done()
+				_ = w.CloseWithError(req.Context().Err())
+			}()
+		} else {
+			go func() {
+				_, _ = w.Write([]byte("second"))
+				resp.Trailer.Set(tunnelStreamEOFHeader, "1")
+				_ = w.Close()
+			}()
+		}
+		return resp, nil
+	})}
+	conn, err := newSplitConn(&sessionDialInfo{
+		client:  client,
+		pushURL: "http://example/push", pullURL: "http://example/pull", finURL: "http://example/fin", closeURL: "http://example/close",
+		headerHost: "example",
+	}, TunnelDialOptions{}, &splitStreamCodec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	got := make([]byte, 5)
+	if _, err = io.ReadFull(conn, got); err != nil || string(got) != "first" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	rest := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(conn)
+		rest <- string(data)
+	}()
+	select {
+	case data := <-rest:
+		if data != "second" {
+			t.Fatalf("got %q", data)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pull was not retried")
+	}
+}

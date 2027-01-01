@@ -34,6 +34,28 @@ const (
 	pollMaxLineBytes  = 16 * 1024
 )
 
+// pullIdleTimeout is how long nothing may arrive on a pull. The server ends an idle one after
+// 10 seconds, so the path is dead by then. As a pull sends nothing, TCP wouldn't notice.
+var pullIdleTimeout = 30 * time.Second
+
+// idleReader calls stop when a single read takes too long, but not when its user does.
+type idleReader struct {
+	io.Reader
+	timer *time.Timer
+}
+
+func newIdleReader(r io.Reader, stop func()) *idleReader {
+	timer := time.AfterFunc(pullIdleTimeout, stop)
+	timer.Stop()
+	return &idleReader{Reader: r, timer: timer}
+}
+
+func (r *idleReader) Read(b []byte) (int, error) {
+	r.timer.Reset(pullIdleTimeout)
+	defer r.timer.Stop()
+	return r.Reader.Read(b)
+}
+
 var errSplitClosed = errors.New("split tunnel closed")
 
 // splitCodec holds what differs between stream (raw octet bodies) and poll (base64 text lines).
@@ -327,11 +349,18 @@ func (c *splitConn) pullOnce() (outcome pullOutcome, readAny bool) {
 	}
 	c.readiness.markPullReady()
 
-	readAny, err = c.codec.readPull(resp.Body, c.deliver)
+	var idle atomic.Bool
+	readAny, err = c.codec.readPull(newIdleReader(resp.Body, func() {
+		idle.Store(true)
+		cancel()
+	}), c.deliver)
 	_ = resp.Body.Close()
 	switch {
 	case errors.Is(err, errSplitClosed):
 		return pullStop, readAny
+	case err != nil && idle.Load():
+		closeIdleConnections(c.client)
+		return pullRetry, readAny
 	case err == nil:
 		if resp.Trailer.Get(tunnelStreamEOFHeader) == "1" {
 			c.markReadEOF()

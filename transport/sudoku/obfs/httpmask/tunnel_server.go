@@ -59,7 +59,11 @@ type TunnelServer struct {
 
 const (
 	tunnelHeaderReadTimeout = 15 * time.Second
-	minReapInterval         = 50 * time.Millisecond
+	// pullWriteTimeout is how long a downlink write may block. What the connection
+	// had taken before is lost with it, which breaks the session, so this has to
+	// outlast short outages. A new pull doesn't wait for it.
+	pullWriteTimeout = 30 * time.Second
+	minReapInterval  = 50 * time.Millisecond
 )
 
 type tunnelSession struct {
@@ -1184,7 +1188,7 @@ func (s *TunnelServer) pull(rawConn net.Conn, token string, codec sessionCodec) 
 				return HandleDone, nil, nil
 			}
 			frame := codec.appendPullFrame(pool.Get(codec.pullFrameSize(len(payload)))[:0], payload)
-			_ = rawConn.SetWriteDeadline(time.Now().Add(s.pullReadTimeout))
+			_ = rawConn.SetWriteDeadline(time.Now().Add(pullWriteTimeout))
 			err := writeFull(rawConn, frame)
 			_ = pool.Put(frame)
 			if err != nil {
