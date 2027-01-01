@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -22,6 +23,14 @@ const stallTimeout = 5 * time.Second
 // maxExhausted bounds the connections that streams nobody reads can cause.
 const maxExhausted = 5
 
+const (
+	// maxOpenAttempts is how many connections a stream tries that the server takes no more on,
+	// before it gets one of its own.
+	maxOpenAttempts = 3
+	// limitLifetime is for how long a connection gets no more streams than the server took.
+	limitLifetime = time.Minute
+)
+
 type pooledClient struct {
 	Client
 	seen  uint64    // packets received at since
@@ -32,6 +41,29 @@ type pooledClient struct {
 	watch   N.StarvedWatch
 	starved bool // new streams avoid it from now on
 	streams N.StreamWatch
+
+	pending    atomic.Int64 // streams that don't count as open yet, as they wait for the connection
+	limit      int64        // of streams, by the server
+	limitUntil time.Time
+}
+
+func (c *pooledClient) load() int64 {
+	return c.OpenStreams() + c.pending.Load()
+}
+
+func (c *pooledClient) hasRoom(maxStreams int64, now time.Time) bool {
+	if c.limit > 0 && now.Before(c.limitUntil) && (c.limit < maxStreams || maxStreams <= 0) {
+		maxStreams = c.limit
+	}
+	return maxStreams <= 0 || c.load() < maxStreams
+}
+
+// refused is called when the server took no more streams.
+func (c *pooledClient) refused(now time.Time) {
+	if open := c.OpenStreams(); open > 0 && (c.limit == 0 || open < c.limit || !now.Before(c.limitUntil)) {
+		c.limit = open
+	}
+	c.limitUntil = now.Add(limitLifetime)
 }
 
 // use is called for each new stream.
@@ -143,18 +175,9 @@ func (t *PoolClient) Close() error {
 }
 
 func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
-	client, err := t.getClient(false)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := client.dial(ctx, metadata)
-	if errors.Is(err, TooManyOpenStreams) {
-		client, err = t.newClient(false)
-		if err != nil {
-			return nil, err
-		}
-		conn, err = client.dial(ctx, metadata)
-	}
+	conn, err := openStream(t, false, func(client *pooledClient) (net.Conn, error) {
+		return client.dial(ctx, metadata)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -162,35 +185,61 @@ func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net
 }
 
 func (t *PoolClient) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error) {
-	client, err := t.getClient(true)
-	if err != nil {
-		return nil, err
-	}
-	pc, err := client.ListenPacket(ctx, metadata)
-	if errors.Is(err, TooManyOpenStreams) {
-		client, err = t.newClient(true)
-		if err != nil {
-			return nil, err
-		}
-		pc, err = client.ListenPacket(ctx, metadata)
-	}
+	pc, err := openStream(t, true, func(client *pooledClient) (net.PacketConn, error) {
+		return client.ListenPacket(ctx, metadata)
+	})
 	if err != nil {
 		return nil, err
 	}
 	return N.NewRefPacketConn(pc, t), nil
 }
 
-func (t *PoolClient) newClient(udp bool) (*pooledClient, error) {
-	clients := &t.tcpClients
-	clientsMutex := &t.tcpClientsMutex
-	if udp {
-		clients = &t.udpClients
-		clientsMutex = &t.udpClientsMutex
+func openStream[T any](t *PoolClient, udp bool, open func(client *pooledClient) (T, error)) (stream T, err error) {
+	for attempt := 1; ; attempt++ {
+		var client *pooledClient
+		if attempt <= maxOpenAttempts {
+			client, err = t.getClient(udp)
+		} else {
+			client, err = t.newClient(udp)
+		}
+		if err != nil {
+			return
+		}
+		stream, err = open(client)
+		client.pending.Add(-1)
+		if attempt > maxOpenAttempts || !errors.Is(err, TooManyOpenStreams) {
+			return
+		}
+		_, clientsMutex := t.clients(udp)
+		clientsMutex.Lock()
+		client.refused(time.Now())
+		clientsMutex.Unlock()
 	}
+}
 
+func (t *PoolClient) clients(udp bool) (*list.List[*pooledClient], *sync.Mutex) {
+	if udp {
+		return &t.udpClients, &t.udpClientsMutex
+	}
+	return &t.tcpClients, &t.tcpClientsMutex
+}
+
+func (t *PoolClient) maxStreams() int64 {
+	if t.newClientOptionV4 != nil {
+		return t.newClientOptionV4.MaxOpenStreams
+	}
+	return t.newClientOptionV5.MaxOpenStreams
+}
+
+// newClient and getClient return a client that has the stream to be opened pending.
+func (t *PoolClient) newClient(udp bool) (*pooledClient, error) {
+	_, clientsMutex := t.clients(udp)
 	clientsMutex.Lock()
 	defer clientsMutex.Unlock()
+	return t.newClientLocked(udp)
+}
 
+func (t *PoolClient) newClientLocked(udp bool) (*pooledClient, error) {
 	if t.closed {
 		return nil, net.ErrClosed
 	}
@@ -203,81 +252,76 @@ func (t *PoolClient) newClient(udp bool) (*pooledClient, error) {
 
 	pooled := &pooledClient{Client: client, network: iface.LastChange(), watch: t.starvedLimit.Watch()}
 	pooled.use(time.Now())
+	pooled.pending.Add(1)
+	clients, _ := t.clients(udp)
 	clients.PushFront(pooled)
 	return pooled, nil
 }
 
 func (t *PoolClient) getClient(udp bool) (*pooledClient, error) {
-	clients := &t.tcpClients
-	clientsMutex := &t.tcpClientsMutex
-	if udp {
-		clients = &t.udpClients
-		clientsMutex = &t.udpClientsMutex
-	}
+	clients, clientsMutex := t.clients(udp)
+	clientsMutex.Lock()
+	defer clientsMutex.Unlock()
 	var bestClient *pooledClient
 	var exhausted []*pooledClient // working, but see N.StreamWatch
 
-	func() {
-		clientsMutex.Lock()
-		defer clientsMutex.Unlock()
-		now := time.Now()
-		for it := clients.Front(); it != nil; {
-			client := it.Value
-			if client == nil {
-				next := it.Next()
-				clients.Remove(it)
-				it = next
-				continue
-			}
-			if bestClient == nil || client.OpenStreams() < bestClient.OpenStreams() {
-				// its streams go on if the path recovers, only new ones avoid it
-				if !client.stalled(now) {
-					if client.streams.Exhausted(stallTimeout) {
-						exhausted = append(exhausted, client)
-					} else {
-						bestClient = client
-					}
-				}
-			}
-			it = it.Next()
+	now := time.Now()
+	maxStreams := t.maxStreams()
+	for it := clients.Front(); it != nil; {
+		client := it.Value
+		if client == nil {
+			next := it.Next()
+			clients.Remove(it)
+			it = next
+			continue
 		}
-		if bestClient == nil && len(exhausted) >= maxExhausted {
-			fewest := 0
-			for _, client := range exhausted {
-				if stuck := client.streams.Stuck(stallTimeout); bestClient == nil || stuck < fewest {
-					bestClient, fewest = client, stuck
+		// Look for room here and not when the stream is opened: many can wait for the same
+		// connection, and each one beyond its limit would make another connection for itself.
+		if client.hasRoom(maxStreams, now) && (bestClient == nil || client.load() < bestClient.load()) {
+			// its streams go on if the path recovers, only new ones avoid it
+			if !client.stalled(now) {
+				if client.streams.Exhausted(stallTimeout) {
+					exhausted = append(exhausted, client)
+				} else {
+					bestClient = client
 				}
 			}
 		}
-		for it := clients.Front(); it != nil; {
-			client := it.Value
-			idle := 30 * time.Minute
-			if client.starved || client.outdated() { // never used again
-				idle = time.Minute
-			}
-			if client != bestClient && client.OpenStreams() == 0 && now.Sub(client.LastVisited()) > idle {
-				client.Close()
-				next := it.Next()
-				clients.Remove(it)
-				it = next
-				continue
-			}
-			it = it.Next()
-		}
-		if bestClient != nil && !udp && bestClient.watch.Open(now, bestClient.BytesReceived()) {
-			bestClient.starved = true
-			bestClient = nil
-		}
-		if bestClient != nil {
-			bestClient.use(now)
-		}
-	}()
-
-	if bestClient == nil {
-		return t.newClient(udp)
-	} else {
-		return bestClient, nil
+		it = it.Next()
 	}
+	if bestClient == nil && len(exhausted) >= maxExhausted {
+		fewest := 0
+		for _, client := range exhausted {
+			if stuck := client.streams.Stuck(stallTimeout); bestClient == nil || stuck < fewest {
+				bestClient, fewest = client, stuck
+			}
+		}
+	}
+	for it := clients.Front(); it != nil; {
+		client := it.Value
+		idle := 30 * time.Minute
+		if client.starved || client.outdated() { // never used again
+			idle = time.Minute
+		}
+		if client != bestClient && client.OpenStreams() == 0 && now.Sub(client.LastVisited()) > idle {
+			client.Close()
+			next := it.Next()
+			clients.Remove(it)
+			it = next
+			continue
+		}
+		it = it.Next()
+	}
+	if bestClient != nil && !udp && bestClient.watch.Open(now, bestClient.BytesReceived()) {
+		bestClient.starved = true
+		bestClient = nil
+	}
+	if bestClient == nil {
+		return t.newClientLocked(udp)
+	}
+	bestClient.use(now)
+	bestClient.pending.Add(1)
+	return bestClient, nil
 }
 
 func NewPoolClientV4(clientOption *ClientOptionV4, dialFn DialFunc) *PoolClient {

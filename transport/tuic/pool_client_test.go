@@ -164,3 +164,69 @@ func TestPoolClientAvoidsExhausted(t *testing.T) {
 		}
 	}
 }
+
+// Each of many streams that wait for a connection made one for itself once that was full.
+func TestPoolClientSharesNewConnections(t *testing.T) {
+	const maxStreams, count = 10, 95
+	for _, udp := range []bool{false, true} {
+		p := NewPoolClientV5(&ClientOptionV5{MaxOpenStreams: maxStreams}, nil)
+		used := map[*pooledClient]int{}
+		for i := 0; i < count; i++ {
+			client, err := p.getClient(udp)
+			require.NoError(t, err)
+			used[client]++
+		}
+		require.Len(t, used, 10)
+		for client, streams := range used {
+			require.LessOrEqual(t, streams, maxStreams)
+			client.pending.Store(0) // they failed
+		}
+		client, err := p.getClient(udp)
+		require.NoError(t, err)
+		require.Contains(t, used, client)
+		require.NoError(t, p.Close())
+	}
+}
+
+// limitedClient is the connection to a server that takes fewer streams than configured.
+type limitedClient struct {
+	fakeClient
+	limit int
+}
+
+func (c *limitedClient) DialContext(context.Context, *C.Metadata) (net.Conn, error) {
+	if c.streams >= c.limit {
+		return nil, TooManyOpenStreams
+	}
+	c.streams++
+	conn, _ := net.Pipe()
+	return conn, nil
+}
+
+func TestPoolClientServerLimit(t *testing.T) {
+	p := NewPoolClientV5(&ClientOptionV5{MaxOpenStreams: 90}, nil)
+	first, second := &limitedClient{limit: 3}, &limitedClient{limit: 3}
+	first.streams = 2
+	pooled := &pooledClient{network: iface.LastChange(), Client: first}
+	p.tcpClients.PushBack(pooled)
+	p.tcpClients.PushBack(&pooledClient{network: iface.LastChange(), Client: second})
+	for i := 0; i < 4; i++ {
+		_, err := p.DialContext(context.Background(), &C.Metadata{})
+		require.NoError(t, err)
+	}
+	require.Equal(t, 3, first.streams)
+	require.Equal(t, 3, second.streams)
+	_, err := p.getClient(false)
+	require.NoError(t, err)
+	require.Equal(t, 2, p.tcpClients.Len(), "the limit isn't known before a stream is refused")
+	pooled.pending.Store(0)
+	pooled.refused(time.Now())
+	first.streams = 2
+	got, err := p.getClient(false)
+	require.NoError(t, err)
+	require.Same(t, pooled, got)
+	first.streams = 3
+	got.pending.Store(0)
+	require.False(t, got.hasRoom(90, time.Now()))
+	require.True(t, got.hasRoom(90, time.Now().Add(limitLifetime)))
+}
