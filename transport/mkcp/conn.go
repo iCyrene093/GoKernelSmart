@@ -57,6 +57,10 @@ type Conn struct {
 	firstUnacked  uint32
 	remoteRecvWin uint32
 
+	peerNext        uint32 // the most the peer said it received
+	peerBehind      bool   // it says that it received less now
+	peerBehindSince uint32
+
 	totalInFlightSize      uint32
 	controlWindow          uint32
 	firstUnackedWasUpdated bool
@@ -326,6 +330,11 @@ func (c *Conn) Input(segments []segment) {
 		switch s := seg.(type) {
 		case *dataSegment:
 			c.handleOptionLocked(s.option)
+			if c.unknownToUsLocked(s.sendingNext) {
+				c.setStateLocked(stateTerminating)
+				wakeFlush = true
+				return
+			}
 			c.processSendingNextLocked(s.sendingNext)
 			idx := s.number - c.recvNext
 			if idx < c.cfg.receivingInFlightSize() {
@@ -341,6 +350,11 @@ func (c *Conn) Input(segments []segment) {
 			c.handleOptionLocked(s.option)
 			if s.receivingWindow > c.remoteRecvWin {
 				c.remoteRecvWin = s.receivingWindow
+			}
+			if c.unknownToPeerLocked(s.receivingNext, current) {
+				c.setStateLocked(stateTerminating)
+				wakeFlush = true
+				return
 			}
 			c.processReceivingNextLocked(s.receivingNext)
 			if len(s.numberList) == 0 {
@@ -374,6 +388,10 @@ func (c *Conn) Input(segments []segment) {
 					c.setStateLocked(stateTerminated)
 					terminate = true
 				}
+			} else if c.unknownToUsLocked(s.sendingNext) || c.unknownToPeerLocked(s.receivingNext, current) {
+				c.setStateLocked(stateTerminating)
+				wakeFlush = true
+				return
 			}
 			c.processReceivingNextLocked(s.receivingNext)
 			c.processSendingNextLocked(s.sendingNext)
@@ -384,6 +402,31 @@ func (c *Conn) Input(segments []segment) {
 			}
 		}
 	}
+}
+
+// A side that was restarted takes the next packet of an old conversation for a new one.
+// It can't make anything of the data, but its pings keep the conversation alive, so that
+// neither side would ever notice: both look for it.
+
+// unknownToUsLocked reports that the peer goes on with a conversation from before we were
+// restarted: next is the first number it has no acknowledgement for, yet we miss an earlier one.
+func (c *Conn) unknownToUsLocked(next uint32) bool {
+	return c.state == stateActive && int32(next-c.recvNext) > 0 && c.recvCache[c.recvNext] == nil
+}
+
+// unknownToPeerLocked reports that the peer was restarted: what it says to have received
+// went back, and that is not just a packet that was overtaken by later ones.
+func (c *Conn) unknownToPeerLocked(next uint32, current uint32) bool {
+	if int32(next-c.peerNext) >= 0 {
+		c.peerNext = next
+		c.peerBehind = false
+		return false
+	}
+	if !c.peerBehind {
+		c.peerBehind = true
+		c.peerBehindSince = current
+	}
+	return c.state == stateActive && current-c.peerBehindSince >= 5000
 }
 
 func (c *Conn) handleOptionLocked(opt segmentOption) {
@@ -544,6 +587,9 @@ func (c *Conn) flush() {
 
 	if c.state == stateActive && current-c.lastIncoming >= 30000 {
 		c.setStateLocked(stateReadyToClose)
+	}
+	if c.state == statePeerClosed && current-c.lastIncoming >= 30000 { // it never got to say that it is done
+		c.setStateLocked(stateTerminating)
 	}
 	if c.state == stateReadyToClose && len(c.sendWindow) == 0 {
 		c.setStateLocked(stateTerminating)
