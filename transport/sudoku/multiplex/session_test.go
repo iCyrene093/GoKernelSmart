@@ -380,3 +380,55 @@ func TestSessionAnswersPingWithPong(t *testing.T) {
 		t.Fatal("session closed by ping")
 	}
 }
+
+// A reader that is slower than the peer slows the peer down instead of losing its stream.
+func TestSessionSlowReaderKeepsStream(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	clientSession, err := NewClientSession(clientConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverSession, err := NewServerSession(serverConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+	})
+
+	conn, err := clientSession.OpenStream(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 5 * maxQueuedBytesPerStream
+	go func() {
+		payload := make([]byte, 32*1024)
+		for sent := 0; sent < size; sent += len(payload) {
+			if _, err := conn.Write(payload); err != nil {
+				return
+			}
+		}
+		_ = conn.(*stream).CloseWrite()
+	}()
+
+	server, _, err := serverSession.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	received, buf := 0, make([]byte, 256*1024)
+	for {
+		n, err := server.Read(buf)
+		received += n
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("after %d bytes: %v", received, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if received != size {
+		t.Fatalf("received %d of %d bytes", received, size)
+	}
+}

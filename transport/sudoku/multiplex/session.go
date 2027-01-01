@@ -26,8 +26,13 @@ const (
 const (
 	headerSize = 1 + 4 + 4
 	// maxQueuedBytesPerStream bounds unread payload retained by a single logical stream.
-	// A stream that exceeds the limit is reset so it cannot block the shared demux loop.
+	// The protocol has no flow control, so the shared demux loop waits for the reader of a
+	// stream that reached the limit, which slows down the peer. A reader that stops, or
+	// stays below 512 KB/s, would hold up the other streams for too long: once it used up
+	// readPatience, its stream is reset.
 	maxQueuedBytesPerStream = 4 * 1024 * 1024
+	readPatience            = time.Second
+	readPatiencePerByte     = 2 * time.Microsecond // that a reader earns back
 	maxFrameSize            = 256 * 1024
 	maxDataPayload          = 128 * 1024
 	keepaliveInterval       = 15 * time.Second
@@ -553,6 +558,8 @@ type stream struct {
 	queue             [][]byte
 	// queuedBytes includes unread bytes in readBuf and queue.
 	queuedBytes int
+	// patience is how long the demux loop still waits for this stream.
+	patience time.Duration
 }
 
 // streamAddr is the placeholder address every stream reports; streams have no network
@@ -560,7 +567,7 @@ type stream struct {
 var streamAddr net.Addr = &net.TCPAddr{}
 
 func newStream(session *Session, id uint32) *stream {
-	st := &stream{session: session, id: id}
+	st := &stream{session: session, id: id, patience: readPatience}
 	st.cond.L = &st.mu
 	return st
 }
@@ -646,6 +653,9 @@ func (c *stream) Read(p []byte) (int, error) {
 	c.queuedBytes -= n
 	if c.queuedBytes < 0 {
 		c.queuedBytes = 0
+	}
+	if c.patience += time.Duration(n) * readPatiencePerByte; c.patience > readPatience {
+		c.patience = readPatience
 	}
 	c.cond.Broadcast()
 	return n, nil
@@ -780,11 +790,25 @@ func (c *stream) enqueue(payload []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.closed || c.localReadClosed || c.remoteWriteClosed {
-		return nil
-	}
-	if c.queuedBytes+len(payload) > maxQueuedBytesPerStream {
-		return errMuxReceiveQueueFull
+	for {
+		if c.closed || c.localReadClosed || c.remoteWriteClosed {
+			return nil
+		}
+		if c.queuedBytes+len(payload) <= maxQueuedBytesPerStream {
+			break
+		}
+		if c.patience <= 0 {
+			return errMuxReceiveQueueFull
+		}
+		start := time.Now()
+		timer := time.AfterFunc(c.patience, func() {
+			c.mu.Lock()
+			c.cond.Broadcast()
+			c.mu.Unlock()
+		})
+		c.cond.Wait()
+		timer.Stop()
+		c.patience -= time.Since(start)
 	}
 	c.queuedBytes += len(payload)
 	if len(c.readBuf) == 0 && len(c.queue) == 0 {
