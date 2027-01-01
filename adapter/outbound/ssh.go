@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/common/contextutils"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
@@ -36,11 +37,35 @@ type sshClient struct {
 	ssh   *Ssh
 	watch *pathWatch
 
-	mu     sync.Mutex
-	client *ssh.Client
-	closed bool
+	mu         sync.Mutex
+	client     *ssh.Client
+	connecting *sshConnecting // nil unless a handshake is under way
+	closed     bool
 
 	probing atomic.Bool
+}
+
+const (
+	// sshHandshakeTimeout is longer than a stream waits. The handshake takes about eight round
+	// trips, and some servers look up the name of the client first, or are slow to check a
+	// password. It goes on for the next stream.
+	sshHandshakeTimeout = 20 * time.Second
+	// maxSshHandshakes is how many go on at a time. Another one starts when there is no
+	// result after C.DefaultTCPTimeout, as the path may have died meanwhile.
+	maxSshHandshakes = 3
+)
+
+// sshConnecting is what the streams wait for that need a connection.
+type sshConnecting struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{} // closed once client or err is set
+	client *ssh.Client
+	err    error
+
+	// guarded by sshClient.mu
+	handshakes int
+	latest     time.Time // when the last of them started
 }
 
 type SshOption struct {
@@ -108,68 +133,133 @@ func (s *sshClient) discard(client *ssh.Client) {
 	}
 }
 
-func (s *sshClient) connect(ctx context.Context) (client *ssh.Client, err error) {
+func (s *sshClient) connect(ctx context.Context) (*ssh.Client, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, net.ErrClosed
 	}
 	if s.client != nil {
+		defer s.mu.Unlock()
 		return s.client, nil
 	}
-	c, err := s.ssh.dialer.DialContext(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), "tcp", s.ssh.addr)
+	c := s.connecting
+	if c == nil {
+		c = &sshConnecting{done: make(chan struct{})}
+		c.ctx, c.cancel = context.WithCancel(contextutils.WithoutCancel(ctx))
+		s.connecting = c
+	}
+	if c.handshakes == 0 || c.handshakes < maxSshHandshakes && time.Since(c.latest) >= C.DefaultTCPTimeout {
+		c.handshakes++
+		c.latest = time.Now()
+		go s.handshakeFor(c)
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-c.done:
+		return c.client, c.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *sshClient) handshakeFor(c *sshConnecting) {
+	ctx, cancel := context.WithTimeout(c.ctx, sshHandshakeTimeout)
+	defer cancel()
+	client, err := s.handshake(ctx)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.handshakes--
+	switch {
+	case s.connecting != c: // closed, or another one was faster
+		if err == nil {
+			go client.Close()
+		}
+	case err == nil:
+		s.client, c.client = client, client
+		s.connectedLocked()
+		go func() {
+			_ = client.Wait() // wait shutdown
+			_ = client.Close()
+			s.discard(client)
+		}()
+	case c.handshakes == 0:
+		c.err = err
+		s.connectedLocked()
+	}
+}
+
+// connectedLocked ends the wait for a connection.
+func (s *sshClient) connectedLocked() {
+	c := s.connecting
+	s.connecting = nil
+	close(c.done)
+	c.cancel()
+}
+
+func (s *sshClient) handshake(ctx context.Context) (client *ssh.Client, err error) {
+	dialCtx, cancel := context.WithTimeout(ctx, C.DefaultTCPTimeout)
+	defer cancel()
+	c, err := s.ssh.dialer.DialContext(dialer.WithPeerTimeout(dialCtx, sharedPeerTimeout), "tcp", s.ssh.addr)
 	if err != nil {
 		return nil, err
 	}
 
-	defer func(c net.Conn) {
+	defer func() {
 		safeConnClose(c, err)
-	}(c)
-
-	if ctx.Done() != nil {
-		done := N.SetupContextForConn(ctx, c)
-		defer done(&err)
-	}
-
-	// Force the SSH transport to shut down when the underlying connection write
-	// fails. handshakeTransport caches this error without closing the transport,
-	// which can leave the shared client permanently unusable while Wait remains
-	// blocked. Closing the connection lets the read and mux loops exit so the
-	// cached client can be discarded and replaced.
-	c = closeOnWriteErrorConn{Conn: s.watch.watchConn(c)}
-
-	clientConn, chans, reqs, err := ssh.NewClientConn(c, s.ssh.addr, s.ssh.config)
-	if err != nil {
-		return nil, err
-	}
-	client = ssh.NewClient(clientConn, chans, reqs)
-
-	s.client = client
-
-	go func() {
-		_ = client.Wait() // wait shutdown
-		_ = client.Close()
-		s.discard(client)
 	}()
 
-	return client, nil
+	done := N.SetupContextForConn(ctx, c)
+	defer done(&err)
+
+	conn := &sshConn{Conn: c, watch: s.watch}
+	clientConn, chans, reqs, err := ssh.NewClientConn(conn, s.ssh.addr, s.ssh.config)
+	if err != nil {
+		return nil, err
+	}
+	s.watch.watchConn(c)
+	conn.ready.Store(true)
+	return ssh.NewClient(clientConn, chans, reqs), nil
 }
 
 func (s *sshClient) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
+	if s.connecting != nil {
+		s.connecting.err = net.ErrClosed
+		s.connectedLocked()
+	}
 	if s.client != nil {
 		return s.client.Close()
 	}
 	return nil
 }
 
-type closeOnWriteErrorConn struct {
+// sshConn is watched only after the handshake, which a server may take its time for: that
+// it is silent then doesn't mean that the path died.
+//
+// It also forces the SSH transport to shut down when a write fails. handshakeTransport caches
+// this error without closing the transport, which can leave the shared client permanently
+// unusable while Wait remains blocked. Closing the connection lets the read and mux loops exit
+// so the cached client can be discarded and replaced.
+type sshConn struct {
 	net.Conn
+	watch *pathWatch
+	ready atomic.Bool
 }
 
-func (c closeOnWriteErrorConn) Write(p []byte) (int, error) {
+func (c *sshConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.ready.Load() {
+		c.watch.progress.Add(1)
+	}
+	return n, err
+}
+
+func (c *sshConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	if err != nil {
 		_ = c.Conn.Close()

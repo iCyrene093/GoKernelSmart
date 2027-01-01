@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -102,4 +104,111 @@ func TestSshReplacesDeadConnection(t *testing.T) {
 		require.Less(t, time.Since(start), 3*stallTimeout)
 	}
 	require.EqualValues(t, 2, conns.Load())
+}
+
+// gatedConn lets the server read nothing before open is closed.
+type gatedConn struct {
+	net.Conn
+	open chan struct{}
+}
+
+func (c gatedConn) Read(b []byte) (int, error) {
+	<-c.open
+	return c.Conn.Read(b)
+}
+
+// A handshake that takes longer than a stream waits must go on for the next one, or the
+// server could never be used.
+func TestSshSlowHandshake(t *testing.T) {
+	t.Parallel()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(key)
+	require.NoError(t, err)
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	var conns atomic.Int32
+	open := make(chan struct{})
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func() {
+				_, channels, requests, err := ssh.NewServerConn(gatedConn{conn, open}, config)
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+				go ssh.DiscardRequests(requests)
+				for c := range channels {
+					if _, requests, err := c.Accept(); err == nil {
+						go ssh.DiscardRequests(requests)
+					}
+				}
+			}()
+		}
+	}()
+
+	_, port, _ := net.SplitHostPort(l.Addr().String())
+	portNumber, _ := strconv.Atoi(port)
+	s, err := NewSsh(SshOption{Name: "ssh", Server: "127.0.0.1", Port: portNumber, UserName: "user"})
+	require.NoError(t, err)
+	defer s.Close()
+	dial := func(timeout time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		conn, err := s.DialContext(ctx, &C.Metadata{NetWork: C.TCP, Host: "example.com", DstPort: 80})
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err
+	}
+	for i := 0; i < 3; i++ {
+		start := time.Now()
+		require.ErrorIs(t, dial(100*time.Millisecond), context.DeadlineExceeded)
+		require.Less(t, time.Since(start), time.Second)
+	}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		close(open)
+	}()
+	require.NoError(t, dial(5*time.Second))
+	require.NoError(t, dial(5*time.Second))
+	require.EqualValues(t, 1, conns.Load())
+}
+
+// Close must end a handshake, and whoever waits for it.
+func TestSshCloseWhileConnecting(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	_, port, _ := net.SplitHostPort(l.Addr().String())
+	portNumber, _ := strconv.Atoi(port)
+	s, err := NewSsh(SshOption{Name: "ssh", Server: "127.0.0.1", Port: portNumber, UserName: "user"})
+	require.NoError(t, err)
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.DialContext(context.Background(), &C.Metadata{NetWork: C.TCP, Host: "example.com", DstPort: 80})
+		result <- err
+	}()
+	conn, err := l.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, s.Close())
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, net.ErrClosed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting")
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.Copy(io.Discard, conn) // the version, then the end
+	require.False(t, errors.Is(err, os.ErrDeadlineExceeded))
 }
