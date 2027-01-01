@@ -42,7 +42,7 @@ const (
 	// hold up everything else for long, or time out and start all over.
 	splitMinBatchBytes  = 16 * 1024
 	splitFirstBatch     = 64 * 1024
-	splitSlowUploadTime = 2 * time.Second
+	splitSlowUploadTime = time.Second
 	splitFastUploadTime = splitSlowUploadTime / 4
 )
 
