@@ -3,6 +3,7 @@ package gun
 import (
 	"context"
 	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -47,4 +48,29 @@ func TestConnCloseEndsRequest(t *testing.T) {
 			require.Fail(t, "still open")
 		}
 	}
+}
+
+// A dial ends by closing the conn, while its request may still wait for a connection.
+func TestConnCloseEndsWrite(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	_, writer := io.Pipe()
+	conn := &Conn{
+		initFn: func(*httputils.NetAddr) (io.ReadCloser, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		writer: writer,
+		cancel: cancel,
+	}
+	go conn.Init()
+	<-started
+	time.AfterFunc(50*time.Millisecond, func() { _ = conn.Close() })
+	start := time.Now()
+	_, err := conn.Write([]byte("x"))
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.Less(t, time.Since(start), closeTimeout/2)
 }

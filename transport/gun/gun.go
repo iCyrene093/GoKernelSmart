@@ -146,9 +146,7 @@ func (g *Conn) Write(b []byte) (n int, err error) {
 
 	_, err = g.writer.Write(buf)
 	if err == io.ErrClosedPipe {
-		if initErr := g.Init(); initErr != nil {
-			err = initErr
-		}
+		err = g.writeErr()
 	}
 
 	if flusher, ok := g.writer.(http.Flusher); ok {
@@ -156,6 +154,20 @@ func (g *Conn) Write(b []byte) (n int, err error) {
 	}
 
 	return len(b), err
+}
+
+// writeErr is for after the request body was closed.
+func (g *Conn) writeErr() error {
+	g.closeMutex.Lock()
+	closed := g.closed
+	g.closeMutex.Unlock()
+	if closed { // the request may still wait for a connection to the server, and Init for it
+		return net.ErrClosed
+	}
+	if initErr := g.Init(); initErr != nil {
+		return initErr
+	}
+	return io.ErrClosedPipe
 }
 
 func (g *Conn) WriteBuffer(buffer *buf.Buffer) error {
@@ -171,9 +183,7 @@ func (g *Conn) WriteBuffer(buffer *buf.Buffer) error {
 	_, err := g.writer.Write(buffer.Bytes())
 
 	if err == io.ErrClosedPipe {
-		if initErr := g.Init(); initErr != nil {
-			err = initErr
-		}
+		err = g.writeErr()
 	}
 
 	if flusher, ok := g.writer.(http.Flusher); ok {
