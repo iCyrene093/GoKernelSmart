@@ -12,3 +12,5 @@ var outageErrors = [...]error{
 	windows.WSAEHOSTUNREACH,
 	windows.WSAENOBUFS,
 }
+
+const errMessageTooLong = windows.WSAEMSGSIZE

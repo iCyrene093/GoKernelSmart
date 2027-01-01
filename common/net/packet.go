@@ -13,6 +13,7 @@ var NewThreadSafePacketConn = packet.NewThreadSafePacketConn
 var NewRefPacketConn = packet.NewRefPacketConn
 var NewLenientPacketConn = packet.NewLenientPacketConn
 var NewLenientConn = packet.NewLenientConn
+var IsPacketLost = packet.IsPacketLost
 
 var NewDeadlineNetPacketConn = deadline.NewNetPacketConn
 var NewDeadlineEnhancePacketConn = deadline.NewEnhancePacketConn

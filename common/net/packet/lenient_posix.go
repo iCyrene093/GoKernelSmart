@@ -13,3 +13,5 @@ var outageErrors = [...]error{
 	syscall.ENOBUFS,
 	syscall.EPERM, // from the firewall of Linux, for example while its table is full
 }
+
+const errMessageTooLong = syscall.EMSGSIZE

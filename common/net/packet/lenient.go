@@ -37,6 +37,21 @@ func NewLenientConn(conn net.Conn) net.Conn {
 	return &lenientConn{Conn: conn}
 }
 
+// IsPacketLost reports whether err means that a socket couldn't send this packet, but may
+// send later ones.
+func IsPacketLost(err error) bool {
+	return errors.Is(err, errMessageTooLong) || isOutage(err)
+}
+
+func isOutage(err error) bool {
+	for _, errno := range outageErrors {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
 type outage struct {
 	used  atomic.Bool
 	since atomic.Int64 // first failure after the last packet that was sent, or 0
@@ -53,17 +68,7 @@ func (o *outage) hides(err error, now time.Duration) bool {
 		}
 		return false
 	}
-	if !o.used.Load() {
-		return false
-	}
-	found := false
-	for _, errno := range outageErrors {
-		if errors.Is(err, errno) {
-			found = true
-			break
-		}
-	}
-	if !found {
+	if !o.used.Load() || !isOutage(err) {
 		return false
 	}
 	o.since.CompareAndSwap(0, int64(now))

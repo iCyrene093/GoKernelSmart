@@ -3,7 +3,9 @@ package tunnel
 import (
 	"net"
 	"net/netip"
+	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -177,4 +179,49 @@ func TestSlowCloseDoesNotKeepSession(t *testing.T) {
 	require.False(t, loaded, "the next packet has to start a new session")
 	next.Close()
 	natTable.Delete(key)
+}
+
+// A PacketConn with a fixed number of packets to read.
+type countedPacketConn struct {
+	C.PacketConn
+	packets   int
+	deadlines int
+}
+
+func (c *countedPacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
+	if c.packets == 0 {
+		return nil, nil, nil, net.ErrClosed
+	}
+	c.packets--
+	return []byte{0}, nil, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1}, nil
+}
+
+func (c *countedPacketConn) SetReadDeadline(time.Time) error {
+	c.deadlines++
+	return nil
+}
+
+func (c *countedPacketConn) Close() error { return nil }
+
+type writeBackFunc func() error
+
+func (f writeBackFunc) WriteBack([]byte, net.Addr) (int, error) { return 0, f() }
+
+func TestWriteBackErrors(t *testing.T) {
+	run := func(errs ...error) (written, deadlines int) {
+		conn := &countedPacketConn{packets: len(errs)}
+		handleUDPToLocal(writeBackFunc(func() error {
+			written++
+			return errs[written-1]
+		}), conn, newPacketSender(), "TestWriteBackErrors", netip.AddrPort{})
+		return written, conn.deadlines
+	}
+	down := &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendto", syscall.ENETUNREACH)}
+
+	written, deadlines := run(nil, down, down, nil, nil)
+	require.Equal(t, 5, written, "the session has to outlast a moment without the interface")
+	require.Equal(t, 3, deadlines, "a client that stays away must not keep its session")
+
+	written, _ = run(nil, net.ErrClosed, nil)
+	require.Equal(t, 2, written, "the client is gone")
 }

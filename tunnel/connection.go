@@ -299,6 +299,7 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 		_ = pc.Close()
 	}()
 
+	reached := true // whether the last packet got to the client
 	for {
 		data, put, from, err := pc.WaitReadFrom()
 		if err != nil {
@@ -307,7 +308,9 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 			}
 			return
 		}
-		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
+		if reached {
+			_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
+		}
 
 		fromUDPAddr, isUDPAddr := from.(*net.UDPAddr)
 		if !isUDPAddr {
@@ -330,7 +333,10 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 		if put != nil {
 			put()
 		}
-		if err != nil {
+		reached = err == nil
+		// The interface towards the client may be down for a moment. A client that only
+		// receives would never notice that its session is gone.
+		if !reached && !N.IsPacketLost(err) {
 			return
 		}
 	}
