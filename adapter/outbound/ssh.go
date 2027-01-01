@@ -15,6 +15,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/randv2"
@@ -116,7 +117,7 @@ func (s *sshClient) connect(ctx context.Context) (client *ssh.Client, err error)
 	if s.client != nil {
 		return s.client, nil
 	}
-	c, err := s.ssh.dialer.DialContext(ctx, "tcp", s.ssh.addr)
+	c, err := s.ssh.dialer.DialContext(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), "tcp", s.ssh.addr)
 	if err != nil {
 		return nil, err
 	}
