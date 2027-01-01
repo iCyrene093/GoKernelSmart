@@ -41,6 +41,7 @@ func TestSharedWireGuardTakesOverTunnel(t *testing.T) {
 	defer server.Close()
 	require.NoError(t, server.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\nallowed_ip=10.9.0.2/32\n", hex.EncodeToString(serverKey), port, hex.EncodeToString(clientPublic))))
 	require.NoError(t, tunDevice.Start())
+	require.NoError(t, server.Up()) // the start does it too, but later: the first handshake would be lost
 	listener, err := stack.ListenTCP(context.Background(), "tcp", netip.MustParseAddrPort("10.9.0.1:80"))
 	require.NoError(t, err)
 	go func() {
