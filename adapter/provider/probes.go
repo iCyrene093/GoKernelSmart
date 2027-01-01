@@ -1,11 +1,18 @@
 package provider
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/metacubex/mihomo/common/atomic"
+)
 
 const (
 	minProbes = 10
-	maxProbes = 80
+	// maxMoreProbes is for all running checks together, every group can have its own.
+	maxMoreProbes = 70
 )
+
+var moreProbes atomic.Int32
 
 type probeResult int
 
@@ -23,11 +30,11 @@ type probes struct {
 	mu      sync.Mutex
 	free    sync.Cond
 	running int
-	limit   int
+	more    int32 // part of moreProbes
 }
 
 func newProbes() *probes {
-	p := &probes{limit: minProbes}
+	p := &probes{}
 	p.free.L = &p.mu
 	return p
 }
@@ -35,7 +42,7 @@ func newProbes() *probes {
 // Go runs fn in a goroutine as soon as there is room for it.
 func (p *probes) Go(fn func() probeResult) {
 	p.mu.Lock()
-	for p.running >= p.limit {
+	for p.running >= minProbes+int(p.more) {
 		p.free.Wait()
 	}
 	p.running++
@@ -54,20 +61,28 @@ func (p *probes) done(result probeResult) {
 	p.running--
 	switch result {
 	case probeAnswered:
-		p.limit = minProbes
+		p.release()
 	case probeTimeout:
-		if p.limit < maxProbes {
-			p.limit++
+		if moreProbes.Add(1) <= maxMoreProbes {
+			p.more++
+		} else {
+			moreProbes.Add(-1)
 		}
 	}
 	p.free.Broadcast()
 }
 
-// Wait returns when everything passed to Go has ended.
+func (p *probes) release() {
+	moreProbes.Add(-p.more)
+	p.more = 0
+}
+
+// Wait returns when everything passed to Go has ended. There must be no Go after it.
 func (p *probes) Wait() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for p.running > 0 {
 		p.free.Wait()
 	}
+	p.release()
 }
