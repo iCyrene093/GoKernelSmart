@@ -57,17 +57,18 @@ func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, sn
 		return nil
 	}
 
-	cert, err := GenerateCert(privKey)
-	if err != nil {
+	if _, err := GenerateCert(privKey); err != nil {
 		return nil, fmt.Errorf("failed to generate cert: %v", err)
 	}
 
 	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{
-			{
-				Certificate: cert,
-				PrivateKey:  privKey,
-			},
+		// It is only valid for a day, and the tunnel may have to reconnect after that.
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := GenerateCert(privKey)
+			if err != nil {
+				return nil, err
+			}
+			return &tls.Certificate{Certificate: cert, PrivateKey: privKey}, nil
 		},
 		ServerName: sni,
 		NextProtos: []string{http3.NextProtoH3},
