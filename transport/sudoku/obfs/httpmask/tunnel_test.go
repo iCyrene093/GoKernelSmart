@@ -81,6 +81,9 @@ func TestTunnelHalfClosePreservesResponse(t *testing.T) {
 
 			tunnel := <-tunnels
 			defer tunnel.Close()
+			if local, ok := conn.LocalAddr().(*net.TCPAddr); !ok || !local.IP.IsLoopback() {
+				t.Fatalf("local address %v, the conn can't be closed when the host loses it", conn.LocalAddr())
+			}
 
 			request := []byte("request body")
 			response := []byte("response after request EOF")

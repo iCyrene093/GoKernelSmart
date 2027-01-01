@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/http/httptrace"
 	"github.com/metacubex/mihomo/common/pool"
 )
 
@@ -172,6 +173,7 @@ type splitConn struct {
 	cancel context.CancelFunc
 
 	client     *http.Client
+	dialer     *preconnectDialer
 	owner      *tunnelHTTPTransport
 	pushURL    string
 	pullURL    string
@@ -179,6 +181,7 @@ type splitConn struct {
 	closeURL   string
 	headerHost string
 	uploadSeq  atomic.Uint64
+	local      atomic.Value // the connAddr of the connection that the last pull took
 }
 
 func dialStream(ctx context.Context, serverAddress string, opts TunnelDialOptions) (net.Conn, error) {
@@ -224,6 +227,7 @@ func newSplitConn(info *sessionDialInfo, opts TunnelDialOptions, codec *splitCod
 		ctx:        connCtx,
 		cancel:     cancel,
 		client:     info.client,
+		dialer:     info.dialer,
 		owner:      info.owner,
 		pushURL:    info.pushURL,
 		pullURL:    info.pullURL,
@@ -268,6 +272,21 @@ func (c *splitConn) Write(b []byte) (int, error) {
 		c.quota.give(len(b))
 	}
 	return n, err
+}
+
+// LocalAddr returns the address of the connection that carries the downlink. Without it
+// the conn would not be closed when the host loses that address, but wait for the pull,
+// which nothing can answer anymore, to time out. Over HTTP/2 there is but one connection.
+func (c *splitConn) LocalAddr() net.Addr {
+	if local, ok := c.local.Load().(connAddr); ok && local.Addr != nil {
+		return local.Addr
+	}
+	if c.dialer != nil {
+		if local, ok := c.dialer.local.Load().(connAddr); ok && local.Addr != nil {
+			return local.Addr
+		}
+	}
+	return c.queuedConn.LocalAddr()
 }
 
 func (c *splitConn) Close() error {
@@ -343,7 +362,10 @@ func (c *splitConn) pullOnce() (outcome pullOutcome, readAny bool) {
 	reqCtx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.pullURL, nil)
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { // not called over HTTP/2
+		c.local.Store(connAddr{info.Conn.LocalAddr()})
+	}}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, trace), http.MethodGet, c.pullURL, nil)
 	if err != nil {
 		_ = c.closeWithError(err)
 		return pullStop, false

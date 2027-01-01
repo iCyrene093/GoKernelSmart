@@ -297,7 +297,7 @@ type pathWatch struct {
 	bytes        func() uint64 // received by the same connection
 	starved      N.StarvedWatch
 	conns        map[*connActivity]struct{} // see watchMuxConn
-	local        net.Addr                   // of the latest connection from watchConn
+	latest       net.Conn                   // from watchConn
 }
 
 // connActivity is for a client that has several connections at a time and picks one of
@@ -400,7 +400,7 @@ func (w *pathWatch) starving(now time.Time) bool {
 func (w *pathWatch) watchConn(conn net.Conn) net.Conn {
 	w.progress.Add(1)
 	w.mu.Lock()
-	w.local = conn.LocalAddr()
+	w.latest = conn // not its address, a tunnel over HTTP moves from one connection to another
 	w.mu.Unlock()
 	return &watchedConn{Conn: conn, watch: w}
 }
@@ -426,7 +426,10 @@ func (w *pathWatch) watchMuxPacketConn(conn net.PacketConn) net.PacketConn {
 func (w *pathWatch) localAddr() net.Addr {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	local := w.local
+	var local net.Addr
+	if w.latest != nil {
+		local = w.latest.LocalAddr()
+	}
 	for conn := range w.conns {
 		if !hasIP(conn.local) || local != nil && !tcpIP(local).Equal(tcpIP(conn.local)) {
 			return nil

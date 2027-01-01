@@ -333,8 +333,11 @@ func TestLeasedConnLocalAddr(t *testing.T) {
 	require.NoError(t, other.Close())
 	require.Equal(t, stream.LocalAddr(), leased.LocalAddr())
 
-	conn = w.watchConn(dial())
-	require.Equal(t, conn.LocalAddr(), leased.LocalAddr())
+	tunnel := &addrConn{Conn: dial(), local: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1}}
+	_ = w.watchConn(tunnel)
+	require.Equal(t, tunnel.local, leased.LocalAddr())
+	tunnel.local = &net.TCPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 1}
+	require.Equal(t, tunnel.local, leased.LocalAddr(), "it took another connection")
 
 	direct := dial()
 	leased.ExtendedConn = N.NewExtendedConn(direct)

@@ -134,6 +134,7 @@ func parseEarlyDataQuery(query url.Values) ([]byte, error) {
 
 type sessionDialInfo struct {
 	client     *http.Client
+	dialer     *preconnectDialer
 	owner      *tunnelHTTPTransport
 	pushURL    string
 	pullURL    string
@@ -351,6 +352,7 @@ func dialSessionWithClient(ctx context.Context, client *http.Client, dialer *pre
 	closeURL := (&url.URL{Scheme: scheme, Host: urlHost, Path: joinPathRoot(opts.PathRoot, "/api/v1/upload"), RawQuery: "token=" + url.QueryEscape(token) + "&close=1"}).String()
 	return &sessionDialInfo{
 		client:     client,
+		dialer:     dialer,
 		pushURL:    pushURL,
 		pullURL:    pullURL,
 		finURL:     finURL,

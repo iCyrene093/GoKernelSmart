@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/tls"
@@ -269,7 +270,10 @@ type preconnectDialer struct {
 	tlsConfig  *tls.Config
 	dial       func(context.Context, string, string) (net.Conn, error)
 	pool       *preparedConnPool
+	local      atomic.Value // the connAddr of the last connection
 }
+
+type connAddr struct{ net.Addr }
 
 func newPreconnectDialer(
 	urlHost, dialAddr, serverName string,
@@ -335,7 +339,11 @@ func (d *preconnectDialer) dialFresh(ctx context.Context, network, addr string) 
 	if addr == d.urlHost {
 		addr = d.dialAddr
 	}
-	return d.dial(ctx, network, addr)
+	conn, err := d.dial(ctx, network, addr)
+	if err == nil {
+		d.local.Store(connAddr{conn.LocalAddr()})
+	}
+	return conn, err
 }
 
 func (d *preconnectDialer) dialTLSFresh(ctx context.Context, network, addr string) (net.Conn, error) {
