@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/transport/sudoku/tsudoku/mux"
 	"github.com/metacubex/mihomo/transport/tuic/common"
@@ -198,7 +199,7 @@ func (c *Client) DialQUICTCP(ctx context.Context, addr []byte) (net.Conn, error)
 
 // openQUIC opens a stream that starts with h, on the QUIC connection it
 // dials when there is none (live). Like a mux open, it does not wait for
-// the server. It waits for the server to allow another stream, though.
+// the server. When the server allows no more streams, it is N.ErrStreamLimit.
 func (c *Client) openQUIC(ctx context.Context, h []byte) (*quic.Stream, *quicConn, error) {
 	qc, err := c.quicConn(ctx)
 	if err != nil {
@@ -206,7 +207,7 @@ func (c *Client) openQUIC(ctx context.Context, h []byte) (*quic.Stream, *quicCon
 	}
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
-	st, err := qc.OpenStreamSync(ctx)
+	st, err := N.OpenStream(ctx, qc.OpenStreamSync)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/jls-quic-go"
@@ -103,7 +104,7 @@ func (c *Client) DialContext(ctx context.Context, metadata *C.Metadata) (net.Con
 	if err != nil {
 		return nil, err
 	}
-	stream, err := state.quicConn.OpenStreamSync(ctx)
+	stream, err := N.OpenStream(ctx, state.quicConn.OpenStreamSync)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +121,7 @@ func (c *Client) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.Pa
 	if err != nil {
 		return nil, err
 	}
-	stream, err := state.quicConn.OpenStreamSync(ctx)
+	stream, err := N.OpenStream(ctx, state.quicConn.OpenStreamSync)
 	if err != nil {
 		return nil, err
 	}

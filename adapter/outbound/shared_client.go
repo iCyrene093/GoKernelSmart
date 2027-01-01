@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,11 @@ const (
 	// stuckTimeout is how long all streams of a retired client must have been stuck before
 	// it makes room for another one.
 	stuckTimeout = time.Minute
+	// minMaxStreams keeps a peer that is slow to forget closed streams from making every
+	// client look full with only a few.
+	minMaxStreams = 50
+	// maxDialAttempts is how many clients a dial tries that find theirs full.
+	maxDialAttempts = 4
 )
 
 // sharedClient hands out a client that carries many streams on few connections.
@@ -34,6 +40,9 @@ const (
 // retired: its streams go on if the path recovers, and it is closed after the last.
 //
 // The same goes for a client with streams that nobody reads, see N.StreamWatch.
+//
+// A peer also limits how many streams a connection has at a time, and more would wait until
+// others end. Further streams then get another client beside the full one.
 type sharedClient[T any] struct {
 	make  func(watch *pathWatch) (T, error)
 	close func(T) error
@@ -43,10 +52,12 @@ type sharedClient[T any] struct {
 	// how long streams must have been stuck to avoid a client, and to give up a retired one
 	avoidAfter, giveUpAfter time.Duration
 
-	mu      sync.Mutex
-	current *clientLease[T]
-	retired map[*clientLease[T]]struct{}
-	closed  bool
+	mu         sync.Mutex
+	current    *clientLease[T]
+	retired    map[*clientLease[T]]struct{}
+	full       map[*clientLease[T]]struct{} // in use again once enough streams ended
+	maxStreams int                          // of a client, 0 until the peer refused one
+	closed     bool
 }
 
 type clientLease[T any] struct {
@@ -57,6 +68,8 @@ type clientLease[T any] struct {
 	// guarded by sharedClient.mu
 	refs    int
 	network time.Time // the last change of the network before the client was in use
+	limit   int       // of refs, when it was full
+	suspect bool      // the path may be dead, so only its streams go on
 }
 
 // newSharedClient makes the first client at once, to report a wrong config. make
@@ -68,6 +81,7 @@ func newSharedClient[T any](make func(watch *pathWatch) (T, error), close func(T
 		avoidAfter:  stallTimeout,
 		giveUpAfter: stuckTimeout,
 		retired:     map[*clientLease[T]]struct{}{},
+		full:        map[*clientLease[T]]struct{}{},
 	}
 	lease, err := s.newLease()
 	if err != nil {
@@ -100,6 +114,11 @@ func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, net.ErrClosed
+	}
+	if s.maxStreams > 0 && s.current.refs >= s.maxStreams {
+		if err := s.replaceFull(s.maxStreams); err != nil {
+			return nil, err
+		}
 	}
 	now := time.Now()
 	stalled := s.current.watch.stalled(now)
@@ -140,18 +159,64 @@ func (s *sharedClient[T]) acquire(packets bool) (*clientLease[T], error) {
 			unused = append(unused, s.current)
 		}
 		s.current = lease
+		if changed || stalled {
+			for lease := range s.full {
+				lease.suspect = true
+			}
+		}
 	}
 	s.current.refs++
 	return s.current, nil
+}
+
+// replaceFull puts a client with room in use instead of the current one, that the peer allows
+// limit streams. It must be called with s.mu held.
+func (s *sharedClient[T]) replaceFull(limit int) error {
+	var next *clientLease[T]
+	for lease := range s.full {
+		// The one with the most streams, so that the others can end.
+		if !lease.suspect && lease.refs*4 <= lease.limit*3 && (next == nil || lease.refs > next.refs) {
+			next = lease
+		}
+	}
+	if next == nil {
+		lease, err := s.newLease()
+		if err != nil {
+			return err
+		}
+		next = lease
+	}
+	delete(s.full, next)
+	s.current.limit = limit
+	s.full[s.current] = struct{}{}
+	s.current = next
+	return nil
+}
+
+// limited is called when the peer allowed no more streams on the client, and tells whether
+// another client may do better.
+func (s *sharedClient[T]) limited(lease *clientLease[T]) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	limit := lease.refs - 1 // without the refused one
+	if s.closed || limit == 0 {
+		return false
+	}
+	if limit >= minMaxStreams && (s.maxStreams == 0 || limit < s.maxStreams) {
+		s.maxStreams = limit
+	}
+	return s.current != lease || s.replaceFull(limit) == nil
 }
 
 func (s *sharedClient[T]) release(lease *clientLease[T]) {
 	s.mu.Lock()
 	lease.refs--
 	_, retired := s.retired[lease]
-	last := retired && lease.refs == 0
+	_, full := s.full[lease]
+	last := (retired || full) && lease.refs == 0
 	if last {
 		delete(s.retired, lease)
+		delete(s.full, lease)
 	}
 	s.mu.Unlock()
 	if last {
@@ -166,11 +231,13 @@ func (s *sharedClient[T]) Close() error {
 		return nil
 	}
 	s.closed = true
-	retired := s.retired
-	s.retired = nil
+	retired, full := s.retired, s.full
+	s.retired, s.full = nil, nil
 	s.mu.Unlock()
-	for lease := range retired {
-		_ = s.close(lease.client)
+	for _, leases := range []map[*clientLease[T]]struct{}{retired, full} {
+		for lease := range leases {
+			_ = s.close(lease.client)
+		}
 	}
 	return s.close(s.current.client)
 }
@@ -186,13 +253,12 @@ func (s *sharedClient[T]) DialForPackets(dial func(client T) (net.Conn, error)) 
 }
 
 func (s *sharedClient[T]) dial(packets bool, dial func(client T) (net.Conn, error)) (net.Conn, error) {
-	lease, err := s.acquire(packets)
+	var conn net.Conn
+	lease, err := s.open(packets, func(client T) (err error) {
+		conn, err = dial(client)
+		return err
+	})
 	if err != nil {
-		return nil, err
-	}
-	conn, err := dial(lease.client)
-	if err != nil {
-		s.release(lease)
 		return nil, err
 	}
 	return &leasedConn{
@@ -206,16 +272,39 @@ func (s *sharedClient[T]) dial(packets bool, dial func(client T) (net.Conn, erro
 
 // ListenPacket is Dial for packets.
 func (s *sharedClient[T]) ListenPacket(listen func(client T) (net.PacketConn, error)) (net.PacketConn, error) {
-	lease, err := s.acquire(true)
+	var conn net.PacketConn
+	lease, err := s.open(true, func(client T) (err error) {
+		conn, err = listen(client)
+		return err
+	})
 	if err != nil {
-		return nil, err
-	}
-	conn, err := listen(lease.client)
-	if err != nil {
-		s.release(lease)
 		return nil, err
 	}
 	return &leasedPacketConn{EnhancePacketConn: N.NewEnhancePacketConn(conn), silence: silence{watch: &lease.watch}, release: func() { s.release(lease) }}, nil
+}
+
+// open calls open with a client, and again with another one when the peer allows no more
+// streams on the first.
+func (s *sharedClient[T]) open(packets bool, open func(client T) error) (*clientLease[T], error) {
+	for attempt := 1; ; attempt++ {
+		lease, err := s.acquire(packets)
+		if err != nil {
+			return nil, err
+		}
+		if err = open(lease.client); err == nil {
+			return lease, nil
+		}
+		again := attempt < maxDialAttempts && isStreamLimit(err) && s.limited(lease)
+		s.release(lease)
+		if !again {
+			return nil, err
+		}
+	}
+}
+
+func isStreamLimit(err error) bool {
+	var limitReached *quic.StreamLimitReachedError
+	return errors.Is(err, N.ErrStreamLimit) || errors.As(err, &limitReached)
 }
 
 // silence finds out that nothing arrived on the client since a stream sent something. It

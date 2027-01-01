@@ -2,12 +2,14 @@ package masque
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/common/contextutils"
+	N "github.com/metacubex/mihomo/common/net"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
@@ -39,17 +41,9 @@ func NewL4Client(runCtx context.Context, dialFn DialQuicFn) *L4Client {
 // Close closes the client.
 // The caller should cancel runCtx before calling Close
 func (c *L4Client) Close() error {
-	return c.closeConn(nil)
-}
-
-func (c *L4Client) closeConn(clientConn *http3.ClientConn) error {
 	_ = c.runLock.Acquire(context.Background(), 1) // background context never returns error
-	if clientConn == nil {
-		clientConn = c.clientConn
-	}
-	if c.clientConn == clientConn {
-		c.clientConn = nil
-	}
+	clientConn := c.clientConn
+	c.clientConn = nil
 	c.runLock.Release(1)
 
 	if clientConn != nil {
@@ -87,14 +81,42 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, error) {
 	return clientConn, nil
 }
 
-func (c *L4Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	clientConn, err := c.dialConn(ctx)
-	if err != nil {
-		return nil, err
+func (c *L4Client) openStream(ctx context.Context) (*http3.ClientConn, *http3.RequestStream, error) {
+	for again := true; ; again = false {
+		clientConn, err := c.dialConn(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		stream, err := N.OpenStream(ctx, clientConn.OpenRequestStream)
+		if err == nil {
+			return clientConn, stream, nil
+		}
+		if ctx.Err() != nil || errors.Is(err, N.ErrStreamLimit) {
+			return nil, nil, err // the connection is fine
+		}
+		c.forgetConn(clientConn)
+		if !again {
+			return nil, nil, err
+		}
 	}
-	stream, err := clientConn.OpenRequestStream(ctx)
+}
+
+// forgetConn lets new streams use another connection. Those of clientConn may still go on
+// when the server only asked to open no more, and it is closed after the last then.
+func (c *L4Client) forgetConn(clientConn *http3.ClientConn) {
+	_ = c.runLock.Acquire(context.Background(), 1) // background context never returns error
+	defer c.runLock.Release(1)
+	if c.clientConn != clientConn {
+		return
+	}
+	c.clientConn = nil
+	stop := contextutils.AfterFunc(c.runCtx, func() { _ = clientConn.CloseWithError(0, "client closed") })
+	contextutils.AfterFunc(clientConn.Context(), func() { stop() })
+}
+
+func (c *L4Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	clientConn, stream, err := c.openStream(ctx)
 	if err != nil {
-		_ = c.closeConn(clientConn) // close underlay connection if we failed to open a stream
 		return nil, err
 	}
 	// The stream keeps a slot of the connection until both directions are ended.

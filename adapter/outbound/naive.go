@@ -22,6 +22,10 @@ import (
 	"github.com/metacubex/sing/common/uot"
 )
 
+// naiveMaxStreams is what hardly any server is below. The client doesn't tell that a stream
+// waits for others to end, and some of those that ended may still count for the server.
+const naiveMaxStreams = 90
+
 type Naive struct {
 	*Base
 	client      *sharedClient[*naiveproxy.Client]
@@ -125,6 +129,9 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 	}, (*naiveproxy.Client).Close)
 	if err != nil {
 		return nil, err
+	}
+	if option.Protocol != "http" {
+		client.maxStreams = naiveMaxStreams
 	}
 	return &Naive{
 		Base:        base,

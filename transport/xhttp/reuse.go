@@ -8,10 +8,17 @@ import (
 	"github.com/metacubex/mihomo/common/httputils"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/quic-go/http3"
 )
 
+// h3MaxConcurrency is for HTTP/3 without a limit in the config. All requests share one
+// connection then, the server usually allows 100 streams on it, and more would wait until
+// others end. HTTP/2 makes another connection itself. A Conn can need two streams or more.
+const h3MaxConcurrency = 40
+
 type reuseEntry struct {
-	transport http.RoundTripper
+	transport      http.RoundTripper
+	maxConcurrency int
 
 	openUsage     atomic.Int32
 	leftRequests  atomic.Int32
@@ -154,7 +161,7 @@ func (m *ReuseManager) pickLocked(now time.Time) *reuseEntry {
 		if !entry.unreusableAt.IsZero() && now.After(entry.unreusableAt) {
 			continue
 		}
-		if m.maxConcurrency > 0 && int(entry.openUsage.Load()) >= m.maxConcurrency {
+		if entry.maxConcurrency > 0 && int(entry.openUsage.Load()) >= entry.maxConcurrency {
 			continue
 		}
 		if best == nil || entry.openUsage.Load() < best.openUsage.Load() {
@@ -175,7 +182,10 @@ func (m *ReuseManager) shouldCreateLocked() bool {
 }
 
 func (m *ReuseManager) newEntryLocked(transport http.RoundTripper, now time.Time) *reuseEntry {
-	entry := &reuseEntry{transport: transport}
+	entry := &reuseEntry{transport: transport, maxConcurrency: m.maxConcurrency}
+	if _, ok := transport.(*http3.Transport); ok && entry.maxConcurrency == 0 {
+		entry.maxConcurrency = h3MaxConcurrency
+	}
 
 	if m.hMaxRequestTimes.Max > 0 {
 		entry.leftRequests.Store(int32(m.hMaxRequestTimes.Rand()))

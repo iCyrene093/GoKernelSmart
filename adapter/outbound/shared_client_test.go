@@ -13,6 +13,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/iface"
 
+	"github.com/metacubex/quic-go"
 	"github.com/metacubex/sing/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -425,4 +426,98 @@ func TestLeasedConnCountsReads(t *testing.T) {
 		require.Equal(t, !read, starved)
 		require.NoError(t, shared.Close())
 	}
+}
+
+// The peer allows a few streams on each connection.
+func TestSharedClientStreamLimit(t *testing.T) {
+	const limit = minMaxStreams + 10
+	s, clients := newTestSharedClient(t)
+	open := map[*testClient]int{}
+	refused := 0
+	dial := func() (net.Conn, *testClient) {
+		var client *testClient
+		conn, err := s.Dial(func(c *testClient) (net.Conn, error) {
+			if open[c] == limit {
+				refused++
+				return nil, N.ErrStreamLimit
+			}
+			open[c]++
+			client = c
+			return c.dial()
+		})
+		require.NoError(t, err)
+		return conn, client
+	}
+	var conns []net.Conn
+	for i := 0; i < 10*limit; i++ {
+		conn, _ := dial()
+		conns = append(conns, conn)
+	}
+	require.Len(t, *clients, 10)
+	require.Equal(t, 1, refused, "the limit is known after the first time")
+	require.Len(t, s.full, 9)
+
+	// Streams of a full client ended, it is used again.
+	for _, conn := range conns[limit : 2*limit-5] {
+		require.NoError(t, conn.Close())
+		open[(*clients)[1]]--
+	}
+	conn, client := dial()
+	require.Same(t, (*clients)[1], client)
+	conns = append(conns, conn)
+	require.Len(t, *clients, 10)
+
+	// Not when its path may be dead like that of the current one.
+	for i := 0; i < limit; i++ {
+		conn, _ := dial()
+		conns = append(conns, conn)
+	}
+	require.Len(t, *clients, 11)
+	for _, conn := range conns[:limit-5] {
+		require.NoError(t, conn.Close())
+		open[(*clients)[0]]--
+	}
+	dial()
+	stall(s)
+	dial()
+	require.Len(t, *clients, 12)
+	for i := 0; i < limit; i++ {
+		_, client := dial()
+		require.NotSame(t, (*clients)[0], client)
+	}
+	for _, conn := range conns[limit-5 : limit] {
+		require.Zero(t, (*clients)[0].closed)
+		require.NoError(t, conn.Close())
+	}
+	require.Equal(t, 1, (*clients)[0].closed)
+
+	require.NoError(t, s.Close())
+	for _, c := range *clients {
+		require.Equal(t, 1, c.closed)
+	}
+}
+
+// Another connection is no help for the first stream, and a few streams don't tell the limit.
+func TestSharedClientLowStreamLimit(t *testing.T) {
+	s, clients := newTestSharedClient(t)
+	dials := 0
+	_, err := s.Dial(func(c *testClient) (net.Conn, error) {
+		dials++
+		return nil, &quic.StreamLimitReachedError{}
+	})
+	require.Error(t, err)
+	require.Equal(t, 1, dials)
+	require.Len(t, *clients, 1)
+
+	_, err = s.Dial((*testClient).dial)
+	require.NoError(t, err)
+	_, err = s.Dial(func(c *testClient) (net.Conn, error) {
+		if c == (*clients)[0] {
+			return nil, &quic.StreamLimitReachedError{}
+		}
+		return c.dial()
+	})
+	require.NoError(t, err)
+	require.Len(t, *clients, 2)
+	require.Zero(t, s.maxStreams)
 }
