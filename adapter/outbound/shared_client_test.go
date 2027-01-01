@@ -307,3 +307,43 @@ func TestSharedClientReplacesIdleAtLimit(t *testing.T) {
 		require.Zero(t, c.closed)
 	}
 }
+
+// Streams of some multiplexers don't know their address.
+func TestLeasedConnLocalAddr(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	dial := func() net.Conn {
+		conn, err := net.Dial("tcp", l.Addr().String())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	stream, _ := net.Pipe()
+	w := &pathWatch{}
+	leased := &leasedConn{ExtendedConn: N.NewExtendedConn(stream), silence: silence{watch: w}, release: func() {}}
+	require.Equal(t, stream.LocalAddr(), leased.LocalAddr())
+
+	conn := w.watchMuxConn(dial())
+	require.Equal(t, conn.LocalAddr(), leased.LocalAddr())
+	other := w.watchMuxConn(&addrConn{Conn: dial(), local: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1}})
+	require.Equal(t, stream.LocalAddr(), leased.LocalAddr(), "on which of them is not known")
+	require.NoError(t, conn.Close())
+	require.Equal(t, other.LocalAddr(), leased.LocalAddr())
+	require.NoError(t, other.Close())
+	require.Equal(t, stream.LocalAddr(), leased.LocalAddr())
+
+	conn = w.watchConn(dial())
+	require.Equal(t, conn.LocalAddr(), leased.LocalAddr())
+
+	direct := dial()
+	leased.ExtendedConn = N.NewExtendedConn(direct)
+	require.Equal(t, direct.LocalAddr(), leased.LocalAddr())
+}
+
+type addrConn struct {
+	net.Conn
+	local net.Addr
+}
+
+func (c *addrConn) LocalAddr() net.Addr { return c.local }

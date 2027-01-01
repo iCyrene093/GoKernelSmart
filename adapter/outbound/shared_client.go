@@ -245,6 +245,18 @@ func (c *leasedConn) Close() error {
 	return c.ExtendedConn.Close()
 }
 
+// LocalAddr tells from which address of this host the stream leaves, also for streams that
+// don't know. Without it, a stream would not be closed when the host loses that address.
+func (c *leasedConn) LocalAddr() net.Addr {
+	addr := c.ExtendedConn.LocalAddr()
+	if !hasIP(addr) {
+		if local := c.silence.watch.localAddr(); local != nil {
+			return local
+		}
+	}
+	return addr
+}
+
 func (c *leasedConn) Upstream() any           { return c.ExtendedConn }
 func (c *leasedConn) ReaderReplaceable() bool { return true }
 func (c *leasedConn) WriterReplaceable() bool { return true }
@@ -285,12 +297,14 @@ type pathWatch struct {
 	bytes        func() uint64 // received by the same connection
 	starved      N.StarvedWatch
 	conns        map[*connActivity]struct{} // see watchMuxConn
+	local        net.Addr                   // of the latest connection from watchConn
 }
 
 // connActivity is for a client that has several connections at a time and picks one of
 // them for a stream: those that work would hide the ones whose path died.
 type connActivity struct {
 	reads, writes atomic.Uint64
+	local         net.Addr
 
 	// guarded by pathWatch.mu
 	seenReads, seenWrites uint64
@@ -385,6 +399,9 @@ func (w *pathWatch) starving(now time.Time) bool {
 
 func (w *pathWatch) watchConn(conn net.Conn) net.Conn {
 	w.progress.Add(1)
+	w.mu.Lock()
+	w.local = conn.LocalAddr()
+	w.mu.Unlock()
 	return &watchedConn{Conn: conn, watch: w}
 }
 
@@ -392,7 +409,7 @@ func (w *pathWatch) watchConn(conn net.Conn) net.Conn {
 // protocols where the peer reacts to every stream on the connection of that stream.
 func (w *pathWatch) watchMuxConn(conn net.Conn) net.Conn {
 	w.progress.Add(1)
-	c := &watchedConn{Conn: conn, watch: w, activity: &connActivity{}}
+	c := &watchedConn{Conn: conn, watch: w, activity: &connActivity{local: conn.LocalAddr()}}
 	w.addActivity(c.activity)
 	return c
 }
@@ -402,6 +419,36 @@ func (w *pathWatch) watchMuxPacketConn(conn net.PacketConn) net.PacketConn {
 	c := &watchedPacketConn{PacketConn: conn, watch: w, activity: &connActivity{}}
 	w.addActivity(c.activity)
 	return c
+}
+
+// localAddr returns an address of this host that all streams of the client leave from, or
+// nil if that isn't known or differs.
+func (w *pathWatch) localAddr() net.Addr {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	local := w.local
+	for conn := range w.conns {
+		if !hasIP(conn.local) || local != nil && !tcpIP(local).Equal(tcpIP(conn.local)) {
+			return nil
+		}
+		local = conn.local
+	}
+	if !hasIP(local) {
+		return nil
+	}
+	return local
+}
+
+func hasIP(addr net.Addr) bool {
+	ip := tcpIP(addr)
+	return len(ip) > 0 && !ip.IsUnspecified()
+}
+
+func tcpIP(addr net.Addr) net.IP {
+	if addr, ok := addr.(*net.TCPAddr); ok && addr != nil {
+		return addr.IP
+	}
+	return nil
 }
 
 func (w *pathWatch) addActivity(a *connActivity) {
