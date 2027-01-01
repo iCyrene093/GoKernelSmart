@@ -103,6 +103,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	log.SetLevel(cfg.General.LogLevel)
 
+	proxyProviders, otherProxyProviders := splitLoaded(cfg.Providers, tunnel.Providers())
+	ruleProviders, otherRuleProviders := splitLoaded(cfg.RuleProviders, tunnel.RuleProviders())
+
 	closeSmart() // may take a while to save its data, the old groups still work meanwhile
 
 	tunnel.OnSuspend()
@@ -132,10 +135,13 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	initInnerTcp()
 	updateProfile(cfg) // the selected proxies must not depend on the providers being loaded in time
-	providersLoaded = runLimited(func() {
-		loadProvider(cfg.Providers)
+	providersLoaded = runLimited(func(ready func()) {
+		loadProvider(proxyProviders)
 		updateProfile(cfg)
-		loadProvider(cfg.RuleProviders)
+		loadProvider(ruleProviders)
+		ready()
+		loadProvider(otherProxyProviders)
+		loadProvider(otherRuleProviders)
 		runtime.GC()
 	}, loadProvidersTimeout)
 	tunnel.OnRunning()
@@ -144,17 +150,40 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	resolver.ResetConnection()
 }
 
-// runLimited runs f and waits for it, but not longer than timeout. The returned
-// channel is closed when f is done.
-func runLimited(f func(), timeout time.Duration) chan struct{} {
-	done := make(chan struct{})
+// splitLoaded separates the providers that the running config already has to do without.
+// Their server likely still can't be reached, and while a config is applied no new
+// connection gets through. So these are loaded after the others, when the tunnel is
+// running again.
+func splitLoaded[T P.Provider](providers, running map[string]T) (loaded, missing map[string]T) {
+	loaded, missing = make(map[string]T), make(map[string]T)
+	for name, pv := range providers {
+		old, ok := running[name]
+		if ok && old.VehicleType() == P.HTTP && neverUpdated(old) {
+			missing[name] = pv
+		} else {
+			loaded[name] = pv
+		}
+	}
+	return
+}
+
+func neverUpdated(pv any) bool {
+	fetcher, ok := pv.(interface{ UpdatedAt() time.Time })
+	return ok && fetcher.UpdatedAt().IsZero()
+}
+
+// runLimited runs f and waits until it calls ready, at most once, or returns, but not longer than
+// timeout. The returned channel is closed when f is done.
+func runLimited(f func(ready func()), timeout time.Duration) chan struct{} {
+	ready, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		f()
+		f(func() { close(ready) })
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
+	case <-ready:
 	case <-done:
 	case <-timer.C:
 		log.Warnln("Providers aren't loaded after %s, start without the missing ones", timeout)
