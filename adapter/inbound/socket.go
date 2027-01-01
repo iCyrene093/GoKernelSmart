@@ -12,6 +12,9 @@ func NewSocket(target socks5.Addr, conn net.Conn, source C.Type, additions ...Ad
 	metadata := parseSocksAddr(target)
 	metadata.NetWork = C.TCP
 	metadata.Type = source
+	if metadata.DstIP.IsValid() { // rules and the sniffer can change it
+		metadata.RawDstAddr = net.TCPAddrFromAddrPort(metadata.AddrPort())
+	}
 	ApplyAdditions(metadata, WithSrcAddr(conn.RemoteAddr()), WithInAddr(conn.LocalAddr()))
 	ApplyAdditions(metadata, additions...)
 	return conn, metadata
