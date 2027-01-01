@@ -105,6 +105,7 @@ func (s *Server) ServeConn(c net.Conn) {
 		return
 	}
 	p.pass()
+	N.LimitUnsent(c)
 	user := s.users[uid]
 	sess := mux.Server(sc)
 	for {

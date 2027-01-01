@@ -368,6 +368,7 @@ func (l *Listener) handleConn(inMux bool, conn net.Conn, tunnel C.Tunnel, additi
 			//log.Warnln("invalid command: %d", command)
 			return
 		}
+		N.LimitUnsent(conn)
 		smuxConfig := smux.DefaultConfig()
 		smuxConfig.KeepAliveDisabled = true
 		session, err := smux.Server(conn, smuxConfig)

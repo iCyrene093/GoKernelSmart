@@ -1,6 +1,10 @@
 package net
 
-import "net"
+import (
+	"net"
+
+	"github.com/metacubex/mihomo/common/sockopt"
+)
 
 type netConn interface {
 	NetConn() net.Conn
@@ -25,4 +29,13 @@ func FindUpstream[T any](value any, accept func(T) bool) (T, bool) {
 	}
 	var zero T
 	return zero, false
+}
+
+// LimitUnsent is sockopt.RawConnLimitUnsent for the TCP connection below conn, if there is one.
+func LimitUnsent(conn net.Conn) {
+	if tcpConn, ok := FindUpstream[*net.TCPConn](conn, nil); ok && tcpConn != nil {
+		if rawConn, err := tcpConn.SyscallConn(); err == nil {
+			_ = sockopt.RawConnLimitUnsent(rawConn) // the connection works without it
+		}
+	}
 }

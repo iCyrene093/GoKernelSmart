@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/transport/mkcp"
 
 	"github.com/metacubex/http"
@@ -47,6 +48,10 @@ func Listen(ctx context.Context, ln net.Listener, cfg Config) (*Listener, error)
 		ReadTimeout:       240 * time.Second,
 		WriteTimeout:      240 * time.Second,
 		IdleTimeout:       240 * time.Second,
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			N.LimitUnsent(conn)
+			return ctx
+		},
 	}
 	l := &Listener{
 		outer:      ln,

@@ -6,6 +6,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -20,6 +21,8 @@ type peerTimeoutKey struct{}
 // Don't use it for connections with a single stream, for them it only means less
 // time to survive an interruption. A peer that doesn't read for that long counts
 // as dead too.
+//
+// It also keeps the system from queueing much data, which all streams would wait for.
 func WithPeerTimeout(ctx context.Context, timeout time.Duration) context.Context {
 	return context.WithValue(ctx, peerTimeoutKey{}, timeout)
 }
@@ -41,6 +44,9 @@ func setPeerTimeout(ctx context.Context, dialer *net.Dialer) {
 		}
 		if err != nil { // the connection works without it
 			log.Debugln("[TCP] set peer timeout error: %s", err)
+		}
+		if err = sockopt.RawConnLimitUnsent(c); err != nil {
+			log.Debugln("[TCP] limit unsent data error: %s", err)
 		}
 		return nil
 	})

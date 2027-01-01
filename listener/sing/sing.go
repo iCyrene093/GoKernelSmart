@@ -109,10 +109,12 @@ func (h *ListenerHandler) IsSpecialFqdn(fqdn string) bool {
 func (h *ListenerHandler) ParseSpecialFqdn(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
 	switch metadata.Destination.Fqdn {
 	case mux.Destination.Fqdn:
+		N.LimitUnsent(conn)
 		// for yamux, which would end the session of a client that is out of reach for a moment
 		conn = N.NewPatientWriteConn(conn, muxWritePatience)
 		return h.muxService.NewConnection(ctx, conn, UpstreamMetadata(metadata))
 	case vmess.MuxDestination.Fqdn:
+		N.LimitUnsent(conn)
 		return vmess.HandleMuxConnection(ctx, conn, metadata, h)
 	case uot.MagicAddress:
 		request, err := uot.ReadRequest(conn)

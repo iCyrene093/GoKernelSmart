@@ -154,6 +154,7 @@ func (l *Listener) handleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 	case sudoku.SessionTypeUoT:
 		l.handleUoTSession(session.Conn, tunnel, additions...)
 	case sudoku.SessionTypeMultiplex:
+		N.LimitUnsent(conn)
 		mux, err := sudoku.AcceptMultiplexServer(session.Conn)
 		if err != nil {
 			_ = session.Conn.Close()

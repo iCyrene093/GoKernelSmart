@@ -570,7 +570,12 @@ func newSudokuV2(option SudokuOption) (*Sudoku, error) {
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
 	dial := func(ctx context.Context) (net.Conn, error) {
-		return outbound.dialer.DialContext(ctx, "tcp", outbound.addr)
+		c, err := outbound.dialer.DialContext(ctx, "tcp", outbound.addr)
+		if err != nil {
+			return nil, err
+		}
+		N.LimitUnsent(c)
+		return c, nil
 	}
 	newHTTP := func() *httpht.Dialer { return nil }
 	if hm := option.HTTPMaskOptions; hm != nil && !hm.Disable {
