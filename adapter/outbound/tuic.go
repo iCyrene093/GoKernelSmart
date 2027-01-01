@@ -118,7 +118,7 @@ func (t *Tuic) dial(ctx context.Context) (quicConn *quic.Conn, err error) {
 			return nil, err
 		}
 	}
-	_, quicConn, err = common.DialQuic(ctx, t.addr, t.DialOptions(), t.dialer, tlsConfig, t.quicConfig, common.DialQuicOption{Early: t.option.ReduceRtt})
+	_, quicConn, err = common.DialQuic(ctx, t.addr, t.DialOptions(), quicDialer{t.dialer}, tlsConfig, t.quicConfig, common.DialQuicOption{Early: t.option.ReduceRtt})
 	if err != nil {
 		return nil, err
 	}

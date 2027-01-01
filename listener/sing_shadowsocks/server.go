@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/sockopt"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
@@ -165,7 +166,7 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 			sl.udpListeners = append(sl.udpListeners, ul)
 
 			if kcptunServer != nil {
-				go kcptunServer.Serve(ul, func(c net.Conn) {
+				go kcptunServer.Serve(N.NewLenientPacketConn(ul), func(c net.Conn) {
 					sl.HandleConn(c, tunnel)
 				})
 

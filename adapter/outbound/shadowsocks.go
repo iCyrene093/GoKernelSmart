@@ -214,7 +214,7 @@ func (ss *ShadowSocks) StreamConnContext(ctx context.Context, c net.Conn, metada
 func (ss *ShadowSocks) dialContext(ctx context.Context) (c net.Conn, err error) {
 	if ss.kcptunClient != nil {
 		return ss.kcptunClient.Dial(func(client *kcptun.Client) (net.Conn, error) {
-			stream, err := client.OpenStream(ctx, ss.listenPacketContext)
+			stream, err := client.OpenStream(ctx, ss.listenKcpTun)
 			if err != nil { // not a nil *smux.Stream
 				return nil, err
 			}
@@ -250,6 +250,14 @@ func (ss *ShadowSocks) listenPacketContext(ctx context.Context) (net.PacketConn,
 		return nil, nil, err
 	}
 	return pc, addr, nil
+}
+
+func (ss *ShadowSocks) listenKcpTun(ctx context.Context) (net.PacketConn, net.Addr, error) {
+	pc, addr, err := ss.listenPacketContext(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return N.NewLenientPacketConn(pc), addr, nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
@@ -175,6 +176,7 @@ func New(config LC.NaiveServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			if err := sockopt.UDPReuseaddr(udpConn); err != nil {
 				log.Warnln("Failed to Reuse UDP Address: %s", err)
 			}
+			udpConn = N.NewLenientPacketConn(udpConn)
 			sl.udpListeners = append(sl.udpListeners, udpConn)
 
 			quicListener, err := quic.Listen(udpConn, http3.ConfigureTLSConfig(tlsConfig), &quic.Config{

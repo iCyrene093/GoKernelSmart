@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
@@ -280,6 +281,9 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 			log.Warnln("Failed to Reuse UDP Address: %s", err)
 		}
 
+		if realmOptions == nil { // needs the socket itself
+			ul = N.NewLenientPacketConn(ul)
+		}
 		if webrtcSecret != "" {
 			ul = webrtcobfs.WrapServerPacketConnWithConfig(ul, webrtcobfs.ServerConfig{
 				Strict:      true,

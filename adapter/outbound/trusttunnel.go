@@ -104,7 +104,7 @@ func NewTrustTunnel(option TrustTunnelOption) (*TrustTunnel, error) {
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
 	tOption := trusttunnel.ClientOptions{
-		Dialer:                outbound.dialer,
+		Dialer:                quicDialer{outbound.dialer},
 		DialOptions:           outbound.DialOptions,
 		Server:                addr,
 		Username:              option.UserName,

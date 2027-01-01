@@ -83,7 +83,7 @@ func (h *Hysteria) genHdc(ctx context.Context) hyUtils.PacketDialer {
 		ctx: context.Background(),
 		hyDialer: func(network string, rAddr net.Addr) (net.PacketConn, error) {
 			rAddrPort, _ := netip.ParseAddrPort(rAddr.String())
-			return h.dialer.ListenPacket(ctx, network, "", rAddrPort)
+			return quicDialer{h.dialer}.ListenPacket(ctx, network, "", rAddrPort)
 		},
 		remoteAddr: func(addr string) (net.Addr, error) {
 			udpAddr, err := resolveUDPAddr(ctx, "udp", addr, h.prefer)

@@ -516,7 +516,7 @@ func (s *Sudoku) listenPacket(ctx context.Context) (net.PacketConn, net.Addr, er
 	if err != nil {
 		return nil, nil, err
 	}
-	pc, err := s.dialer.ListenPacket(ctx, "udp", "", addr.AddrPort())
+	pc, err := quicDialer{s.dialer}.ListenPacket(ctx, "udp", "", addr.AddrPort())
 	if err != nil {
 		return nil, nil, err
 	}

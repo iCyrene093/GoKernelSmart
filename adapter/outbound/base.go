@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"runtime"
 	"sync"
 	"syscall"
@@ -204,6 +205,17 @@ type BasicOption struct {
 	DialerForAPI C.Dialer `proxy:"-"` // the dialer used for API usage has higher priority than all the above configurations.
 	TunnelForAPI C.Tunnel `proxy:"-"`
 	ProviderName string   `proxy:"-"`
+}
+
+// quicDialer opens the sockets of QUIC connections.
+type quicDialer struct{ C.Dialer }
+
+func (d quicDialer) ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
+	pc, err := d.Dialer.ListenPacket(ctx, network, address, rAddrPort)
+	if err != nil {
+		return nil, err
+	}
+	return N.NewLenientPacketConn(pc), nil
 }
 
 func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {

@@ -56,7 +56,7 @@ func (pd mieruPacketDialer) ListenPacket(ctx context.Context, network, laddr, ra
 	if err != nil {
 		return nil, err
 	}
-	return pd.watch.watchMuxPacketConn(pc), nil
+	return pd.watch.watchMuxPacketConn(N.NewLenientPacketConn(pc)), nil
 }
 
 type mieruDNSResolver struct {

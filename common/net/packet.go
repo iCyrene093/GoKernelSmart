@@ -11,6 +11,8 @@ type WaitReadFrom = packet.WaitReadFrom
 var NewEnhancePacketConn = packet.NewEnhancePacketConn
 var NewThreadSafePacketConn = packet.NewThreadSafePacketConn
 var NewRefPacketConn = packet.NewRefPacketConn
+var NewLenientPacketConn = packet.NewLenientPacketConn
+var NewLenientConn = packet.NewLenientConn
 
 var NewDeadlineNetPacketConn = deadline.NewNetPacketConn
 var NewDeadlineEnhancePacketConn = deadline.NewEnhancePacketConn

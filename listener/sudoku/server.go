@@ -429,7 +429,7 @@ func newV2(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, ad
 			return nil, err
 		}
 		sl := &Listener{packet: pc, server: srv, addr: config.Listen}
-		go serveUDP(srv, pc)
+		go serveUDP(srv, N.NewLenientPacketConn(pc))
 		return sl, nil
 	}
 
@@ -449,7 +449,7 @@ func newV2(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, ad
 		go srv.Serve(sl.httpht)
 	}
 	if pc != nil {
-		go serveUDP(srv, pc)
+		go serveUDP(srv, N.NewLenientPacketConn(pc))
 	}
 	go srv.Serve(l)
 	return sl, nil

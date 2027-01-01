@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/listener/mieru"
@@ -48,10 +49,11 @@ func (l *mieruListenConfig) Listen(ctx context.Context, network, address string)
 
 func (l *mieruListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
 	pc, err := l.InboundListenConfig.ListenPacket(ctx, network, address)
-	if err == nil {
-		l.add(pc)
+	if err != nil {
+		return nil, err
 	}
-	return pc, err
+	l.add(pc)
+	return N.NewLenientPacketConn(pc), nil
 }
 
 func (l *mieruListenConfig) add(socket io.Closer) {

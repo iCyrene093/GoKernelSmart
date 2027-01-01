@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
@@ -125,6 +126,7 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 			if err := sockopt.UDPReuseaddr(udpConn); err != nil {
 				log.Warnln("Failed to Reuse UDP Address: %s", err)
 			}
+			udpConn = N.NewLenientPacketConn(udpConn)
 			sl.udpListeners = append(sl.udpListeners, udpConn)
 		}
 

@@ -342,18 +342,20 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			if err != nil {
 				return nil, nil, err
 			}
-			if webrtcSecret != "" {
-				baseDialer := dialer
-				dialer = qtls.PacketDialerFunc(func(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
-					pc, lerr := baseDialer.ListenPacket(ctx, network, address, rAddrPort)
-					if lerr != nil {
-						return nil, lerr
-					}
-					return webrtcobfs.WrapClientPacketConnWithConfig(pc, webrtcobfs.ClientConfig{
+			baseDialer := dialer
+			dialer = qtls.PacketDialerFunc(func(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
+				pc, lerr := baseDialer.ListenPacket(ctx, network, address, rAddrPort)
+				if lerr != nil {
+					return nil, lerr
+				}
+				pc = N.NewLenientPacketConn(pc)
+				if webrtcSecret != "" {
+					pc = webrtcobfs.WrapClientPacketConnWithConfig(pc, webrtcobfs.ClientConfig{
 						STUNSecret: webrtcSecret,
-					}), nil
-				})
-			}
+					})
+				}
+				return pc, nil
+			})
 			pc, conn, err := common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
 			if err != nil {
 				return nil, nil, err
