@@ -78,7 +78,7 @@ func Relay(leftConn, rightConn net.Conn) {
 	defer closeBoth()
 
 	copySide := func(dst, src net.Conn) {
-		if _, err := bufio.Copy(dst, src); err != nil {
+		if _, err := copyStream(dst, src); err != nil {
 			// The reverse copy may be blocked writing to src. Closing
 			// dst alone cannot wake that writer.
 			closeBoth()
