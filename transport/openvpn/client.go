@@ -679,8 +679,11 @@ func (c *Client) WriteIPPacket(ctx context.Context, packet []byte) error {
 	return c.writeDataPacket(ctx, packet, true)
 }
 
+// WritePing keeps the tunnel alive. Like other packets, pings need the header of
+// comp-lzo if that is used: without it the server drops them, and it ends the
+// session of an idle client.
 func (c *Client) WritePing(ctx context.Context) error {
-	return c.writeDataPacket(ctx, openVPNPingPacket, false)
+	return c.writeDataPacket(ctx, openVPNPingPacket, true)
 }
 
 func (c *Client) writeDataPacket(ctx context.Context, packet []byte, compress bool) error {
@@ -823,7 +826,10 @@ func (c *Client) ReadIPPacket(ctx context.Context) ([]byte, error) {
 			continue
 		}
 		if c.config.CompLZO == CompLzoYes && len(plain) > 0 {
-			return lzo1xDecompressSafe(plain)
+			plain, err = lzo1xDecompressSafe(plain)
+			if err != nil || IsPingPacket(plain) { // servers compress pings like other packets
+				continue
+			}
 		}
 		return plain, nil
 	}
