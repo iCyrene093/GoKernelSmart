@@ -45,16 +45,20 @@ func TestPoolClientAvoidsStalled(t *testing.T) {
 	require.Zero(t, pooledBusy.since, "nothing was sent on it")
 
 	pooledIdle.since = pooledIdle.since.Add(-stallTimeout)
+	pooledBusy.since = time.Now() // used later, and the answer came
+	busy.received++
 	require.Same(t, busy, get())
 	idle.received++ // the path is back
 	require.Same(t, idle, get())
 
 	pooledIdle.since = pooledIdle.since.Add(-stallTimeout)
-	pooledBusy.since = pooledBusy.since.Add(-stallTimeout)
-	client := get() // both are dead
+	pooledBusy.since = pooledIdle.since.Add(-time.Second)
+	busy.received++
+	client := get() // the other wasn't used since then, its path is most likely dead as well
 	require.NotSame(t, idle, client)
 	require.NotSame(t, busy, client)
 	require.Equal(t, 3, pool.tcpClients.Len())
+	require.Same(t, client, get())
 }
 
 type closingClient struct {

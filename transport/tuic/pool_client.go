@@ -78,8 +78,12 @@ func (c *pooledClient) use(now time.Time) {
 // every stream, but nothing arrived since one was opened. QUIC takes much longer to
 // notice, and a new connection would work meanwhile.
 func (c *pooledClient) stalled(now time.Time) bool {
+	return c.outdated() || c.starved || c.silent(now)
+}
+
+func (c *pooledClient) silent(now time.Time) bool {
 	received := c.PacketsReceived() // 0 without a connection, there is nothing to replace then
-	return c.outdated() || c.starved || received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
+	return received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
 }
 
 // dial opens a stream. Only its reads show that large packets arrive.
@@ -267,6 +271,12 @@ func (t *PoolClient) getClient(udp bool) (*pooledClient, error) {
 
 	now := time.Now()
 	maxStreams := t.maxStreams()
+	var silence time.Time // since when the latest connection that stalled got no answer
+	for it := clients.Front(); it != nil; it = it.Next() {
+		if client := it.Value; client != nil && !client.outdated() && client.silent(now) && client.since.After(silence) {
+			silence = client.since
+		}
+	}
 	for it := clients.Front(); it != nil; {
 		client := it.Value
 		if client == nil {
@@ -278,8 +288,10 @@ func (t *PoolClient) getClient(udp bool) (*pooledClient, error) {
 		// Look for room here and not when the stream is opened: many can wait for the same
 		// connection, and each one beyond its limit would make another connection for itself.
 		if client.hasRoom(maxStreams, now) && (bestClient == nil || client.load() < bestClient.load()) {
-			// its streams go on if the path recovers, only new ones avoid it
-			if !client.stalled(now) {
+			// Its streams go on if the path recovers, only new ones avoid it. The path of one
+			// that wasn't used after another stalled is most likely dead as well, and it
+			// would take the timeout again to find out.
+			if !client.stalled(now) && (silence.IsZero() || client.since.After(silence) || client.PacketsReceived() == 0) {
 				if client.streams.Exhausted(stallTimeout) {
 					exhausted = append(exhausted, client)
 				} else {
