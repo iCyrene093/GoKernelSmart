@@ -692,6 +692,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 					if err != nil {
 						return nil, err
 					}
+					N.LimitUnsent(c)
 					return watch.watchConn(c), nil
 				},
 				func(ctx context.Context, raw net.Conn, isH2 bool) (net.Conn, error) {
@@ -863,6 +864,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 						if err != nil {
 							return nil, err
 						}
+						N.LimitUnsent(c)
 						return watch.watchConn(c), nil
 					},
 					func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) {
