@@ -38,7 +38,10 @@ func (s *wrappedQUICStream) Write(p []byte) (n int, err error) {
 
 func (s *wrappedQUICStream) Close() error {
 	s.Stream.CancelRead(0)
-	return s.Stream.Close()
+	err := s.Stream.Close()
+	// Close leaves a blocked Write blocked, even after the connection is gone.
+	_ = s.Stream.SetWriteDeadline(time.Now())
+	return err
 }
 
 func (s *wrappedQUICStream) CancelWrite(code quic.StreamErrorCode) {

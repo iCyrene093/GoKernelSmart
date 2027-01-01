@@ -34,6 +34,7 @@ import (
 	"github.com/metacubex/sing-quic/hysteria2"
 	"github.com/metacubex/sing-quic/hysteria2/realm"
 	E "github.com/metacubex/sing/common/exceptions"
+	M "github.com/metacubex/sing/common/metadata"
 	"github.com/metacubex/tls"
 )
 
@@ -246,7 +247,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		QUICConfig:            quicConfig,
 		IgnoreClientBandwidth: config.IgnoreClientBandwidth,
 		UDPTimeout:            sing.UDPTimeout,
-		Handler:               h,
+		Handler:               streamHandler{h},
 		MasqueradeHandler:     masqueradeHandler,
 		UdpMTU:                config.UdpMTU,
 		RealmOptions:          realmOptions,
@@ -307,6 +308,30 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 
 	return sl, nil
 }
+
+type streamHandler struct {
+	*sing.ListenerHandler
+}
+
+func (h streamHandler) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
+	return h.ListenerHandler.NewConnection(ctx, &streamConn{N.NewExtendedConn(conn)}, metadata)
+}
+
+// streamConn ends a blocked Write on Close. The stream leaves it blocked, even after
+// its connection is gone, for example when a client stopped to read a download.
+type streamConn struct {
+	N.ExtendedConn
+}
+
+func (c *streamConn) Close() error {
+	err := c.ExtendedConn.Close()
+	_ = c.ExtendedConn.SetWriteDeadline(time.Now())
+	return err
+}
+
+func (c *streamConn) Upstream() any           { return c.ExtendedConn }
+func (c *streamConn) ReaderReplaceable() bool { return true }
+func (c *streamConn) WriterReplaceable() bool { return true }
 
 // realmTransport notes when the realm server accepted a request.
 type realmTransport struct {
