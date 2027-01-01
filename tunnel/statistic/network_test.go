@@ -46,6 +46,20 @@ func TestLostAddrs(t *testing.T) {
 	require.False(t, l.gone(a, now))
 }
 
+func TestLostAddrsElsewhere(t *testing.T) {
+	a, b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	var l lostAddrs
+	now := time.Now()
+	l.update(map[netip.Addr]struct{}{a: {}}, now)
+	require.Zero(t, l.age(now))
+	l.update(nil, now)
+	require.Equal(t, time.Minute, l.age(now.Add(time.Minute)))
+	require.False(t, l.elsewhere(), "no route, the address may come back")
+	require.False(t, l.elsewhere(netip.Addr{}), "no route, the address may come back")
+	require.False(t, l.elsewhere(a), "it came back just now")
+	require.True(t, l.elsewhere(a, b))
+}
+
 func TestLocalAddr(t *testing.T) {
 	require.Equal(t, "192.0.2.1", localAddr(&net.TCPAddr{IP: net.ParseIP("192.0.2.1")}).String())
 	require.False(t, localAddr(nil).IsValid())

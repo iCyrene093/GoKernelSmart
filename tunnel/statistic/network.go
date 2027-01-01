@@ -1,11 +1,13 @@
 package statistic
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/log"
@@ -17,6 +19,8 @@ const (
 	networkInterval = 10 * time.Second
 	// addressGrace is for an address that comes back soon, its connections survive that.
 	addressGrace = 3 * time.Second
+	// offlineGrace is how long addressGrace stays the interval while there is no network.
+	offlineGrace = time.Minute
 )
 
 // lostAddrs tracks addresses that this host had and doesn't have anymore.
@@ -52,12 +56,49 @@ func (l *lostAddrs) gone(addr netip.Addr, now time.Time) bool {
 	return ok && now.Sub(since) >= addressGrace
 }
 
+// age returns since how long the address is lost that is so for the longest time.
+func (l *lostAddrs) age(now time.Time) (age time.Duration) {
+	for _, since := range l.lost {
+		if d := now.Sub(since); d > age {
+			age = d
+		}
+	}
+	return age
+}
+
 func (l *lostAddrs) forget(now time.Time) {
 	for addr, since := range l.lost {
 		if now.Sub(since) >= 2*networkInterval {
 			delete(l.lost, addr)
 		}
 	}
+}
+
+// elsewhere tells whether this host can send from an address that it didn't lose. locals
+// are the addresses it would send from, invalid ones without a route.
+func (l *lostAddrs) elsewhere(locals ...netip.Addr) bool {
+	for _, local := range locals {
+		if _, lost := l.lost[local]; local.IsValid() && !lost {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceAddrs returns the addresses that new connections leave by. Connecting a UDP socket
+// looks up the route without sending anything.
+func sourceAddrs() []netip.Addr {
+	var addrs []netip.Addr
+	for network, address := range map[string]string{"udp4": "1.1.1.1:443", "udp6": "[2606:4700:4700::1111]:443"} {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		conn, err := dialer.DialContext(ctx, network, address)
+		cancel()
+		if err == nil {
+			addrs = append(addrs, localAddr(conn.LocalAddr()))
+			_ = conn.Close()
+		}
+	}
+	return addrs
 }
 
 func localAddr(addr net.Addr) netip.Addr {
@@ -88,6 +129,9 @@ func localAddr(addr net.Addr) netip.Addr {
 // them anymore, but TCP only notices after many minutes when it sends, and never when it
 // waits. An application that connects through us doesn't see that the network changed, so
 // it would wait as well.
+//
+// Without another way out, closing them gains nothing: they go on if the same address comes
+// back, as it often does when a Wi-Fi or a dial-up connection is made again.
 func (m *Manager) watchNetwork() {
 	changed := make(chan struct{}, 1)
 	iface.SetChangeListener(func() {
@@ -128,7 +172,13 @@ func (m *Manager) checkNetwork(addrs *lostAddrs, notified bool) (next time.Durat
 		iface.NotifyChange()
 		resolver.ResetConnection()
 	}
-	if len(addrs.lost) > 0 {
+	if age := addrs.age(now); age >= addressGrace {
+		if !addrs.elsewhere(sourceAddrs()...) {
+			if age < offlineGrace {
+				return addressGrace
+			}
+			return networkInterval
+		}
 		count := 0
 		m.Range(func(c Tracker) bool {
 			if conn, ok := c.(interface{ LocalAddr() net.Addr }); ok && addrs.gone(localAddr(conn.LocalAddr()), now) {
