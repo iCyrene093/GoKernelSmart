@@ -66,6 +66,9 @@ type tcpTracker struct {
 	halfClose     *time.Timer
 	halfCloseSeen int64
 	closed        bool
+	release       func() // see AfterClose
+	releaseAfter  time.Duration
+	releaseTimer  *time.Timer
 }
 
 func (tt *tcpTracker) ID() string {
@@ -174,9 +177,34 @@ func (tt *tcpTracker) checkHalfClosed() {
 	}
 }
 
+// AfterClose makes the first Close call f after timeout, unless stop was called before.
+func (tt *tcpTracker) AfterClose(timeout time.Duration, f func()) (stop func()) {
+	tt.halfCloseMu.Lock()
+	defer tt.halfCloseMu.Unlock()
+	tt.release, tt.releaseAfter = f, timeout
+	if tt.closed {
+		tt.releaseLocked()
+	}
+	return func() {
+		tt.halfCloseMu.Lock()
+		defer tt.halfCloseMu.Unlock()
+		tt.release = nil
+		if tt.releaseTimer != nil {
+			tt.releaseTimer.Stop()
+		}
+	}
+}
+
+func (tt *tcpTracker) releaseLocked() {
+	if tt.release != nil && tt.releaseTimer == nil {
+		tt.releaseTimer = time.AfterFunc(tt.releaseAfter, tt.release)
+	}
+}
+
 func (tt *tcpTracker) Close() error {
 	tt.halfCloseMu.Lock()
 	tt.closed = true
+	tt.releaseLocked()
 	if tt.halfClose != nil {
 		tt.halfClose.Stop()
 	}

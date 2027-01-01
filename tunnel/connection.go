@@ -346,6 +346,18 @@ func closeAllLocalCoon(lAddr string) {
 	})
 }
 
-func handleSocket(inbound, outbound net.Conn) {
+// releaseTimeout is how long an inbound may take for what had arrived when its outbound
+// was closed.
+var releaseTimeout = 30 * time.Second
+
+func handleSocket(inbound net.Conn, outbound interface {
+	net.Conn
+	AfterClose(timeout time.Duration, f func()) (stop func())
+}) {
+	// The relay may be writing to a client that doesn't read anymore. That ends with the
+	// connection of the client, but a stream in a shared one could stay like this for as
+	// long as the client is there.
+	stop := outbound.AfterClose(releaseTimeout, func() { _ = inbound.Close() })
+	defer stop()
 	N.Relay(inbound, outbound)
 }
