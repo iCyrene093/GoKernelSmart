@@ -271,6 +271,15 @@ func TestMasqueRecovery(t *testing.T) {
 		server.mute.Store(false)
 		require.Less(t, recoveryTime(m, 40*time.Second), 15*time.Second)
 	})
+	t.Run("first request gives up", func(t *testing.T) {
+		t.Parallel()
+		server := newMasqueTestServer(t)
+		m := newTestMasque(t, server.addr, server.pubKey, "")
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(time.Millisecond, cancel)
+		require.Error(t, m.run(ctx))
+		require.Eventually(t, m.running.Load, 5*time.Second, time.Millisecond)
+	})
 	t.Run("closed by server", func(t *testing.T) {
 		t.Parallel()
 		server := newMasqueTestServer(t)

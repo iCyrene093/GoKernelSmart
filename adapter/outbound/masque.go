@@ -295,6 +295,10 @@ func (w *Masque) dialQuic(ctx context.Context) (net.PacketConn, *quic.Conn, erro
 	return pc, quicConn, nil
 }
 
+// masqueHandshakeTimeout is longer than a request waits, as the handshake can take longer on a
+// slow path. quic-go ends its part earlier when the server doesn't answer.
+const masqueHandshakeTimeout = 2 * C.DefaultTCPTimeout
+
 func (w *Masque) run(ctx context.Context) error {
 	if w.running.Load() {
 		return nil
@@ -309,44 +313,38 @@ func (w *Masque) run(ctx context.Context) error {
 	if err := w.runLock.Acquire(runCtx, 1); err != nil {
 		return err
 	}
-	releaseRunLock := true
-	defer func() {
-		if releaseRunLock {
-			w.runLock.Release(1)
-		}
-	}()
-
 	// double-check like sync.Once
 	if w.running.Load() {
+		w.runLock.Release(1)
 		return nil
 	}
 
 	if w.runCtx.Err() != nil {
+		w.runLock.Release(1)
 		return w.runCtx.Err()
 	}
 
-	if w.option.HandshakeTimeout > 0 {
-		resultCh := make(chan error, 1)
-		releaseRunLock = false
-		go func() {
-			defer w.runLock.Release(1)
+	// The handshake goes on when the request that began it ends, for the next ones.
+	resultCh := make(chan error, 1)
+	go func() {
+		defer w.runLock.Release(1)
 
-			handshakeTimeout := time.Duration(w.option.HandshakeTimeout) * time.Second
-			handshakeCtx, handshakeCancel := context.WithTimeout(w.runCtx, handshakeTimeout)
-			defer handshakeCancel()
-
-			resultCh <- w.startLocked(handshakeCtx)
-		}()
-
-		select {
-		case err := <-resultCh:
-			return err
-		case <-runCtx.Done():
-			return runCtx.Err()
+		handshakeTimeout := masqueHandshakeTimeout
+		if w.option.HandshakeTimeout > 0 {
+			handshakeTimeout = time.Duration(w.option.HandshakeTimeout) * time.Second
 		}
-	}
+		handshakeCtx, handshakeCancel := context.WithTimeout(w.runCtx, handshakeTimeout)
+		defer handshakeCancel()
 
-	return w.startLocked(runCtx)
+		resultCh <- w.startLocked(handshakeCtx)
+	}()
+
+	select {
+	case err := <-resultCh:
+		return err
+	case <-runCtx.Done():
+		return runCtx.Err()
+	}
 }
 
 func (w *Masque) startLocked(ctx context.Context) error {

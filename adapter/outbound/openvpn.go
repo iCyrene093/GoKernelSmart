@@ -260,6 +260,14 @@ func (o *OpenVPN) Close() error {
 	return nil
 }
 
+const (
+	// openVPNHandshakeTimeout is longer than a request waits. The handshake takes about six
+	// round trips, and more when packets are lost.
+	openVPNHandshakeTimeout = 30 * time.Second
+	// openVPNHandshakeSilence ends a handshake on a dead path early.
+	openVPNHandshakeSilence = C.DefaultTCPTimeout
+)
+
 func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	stop := contextutils.AfterFunc(o.runCtx, cancel)
@@ -271,58 +279,94 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 	if err := o.runLock.Acquire(runCtx, 1); err != nil {
 		return nil, nil, err
 	}
-	releaseRunLock := true
-	defer func() {
-		if releaseRunLock {
-			o.runLock.Release(1)
-		}
-	}()
-
 	if o.running {
+		defer o.runLock.Release(1)
 		if o.tunDevice == nil {
 			return nil, nil, net.ErrClosed
 		}
 		return o.tunDevice, o.resolver, nil
 	}
 	if o.runCtx.Err() != nil {
+		defer o.runLock.Release(1)
 		return nil, nil, o.runCtx.Err()
 	}
 
-	if o.option.HandshakeTimeout > 0 {
-		type runResult struct {
-			tunDevice ipStack
-			resolver  resolver.Resolver
-			err       error
-		}
-
-		releaseRunLock = false
-		resultCh := make(chan runResult, 1)
-		go func() {
-			defer o.runLock.Release(1)
-
-			handshakeTimeout := time.Duration(o.option.HandshakeTimeout) * time.Second
-			handshakeCtx, handshakeCancel := context.WithTimeout(o.runCtx, handshakeTimeout)
-			defer handshakeCancel()
-
-			tunDevice, r, err := o.startLocked(handshakeCtx)
-			resultCh <- runResult{tunDevice: tunDevice, resolver: r, err: err}
-		}()
-
-		select {
-		case result := <-resultCh:
-			return result.tunDevice, result.resolver, result.err
-		case <-runCtx.Done():
-			return nil, nil, runCtx.Err()
-		}
+	type runResult struct {
+		tunDevice ipStack
+		resolver  resolver.Resolver
+		err       error
 	}
 
-	return o.startLocked(runCtx)
+	// The handshake goes on when the request that began it ends, for the next ones.
+	resultCh := make(chan runResult, 1)
+	go func() {
+		defer o.runLock.Release(1)
+
+		handshakeTimeout, silence := openVPNHandshakeTimeout, openVPNHandshakeSilence
+		if o.option.HandshakeTimeout > 0 {
+			handshakeTimeout, silence = time.Duration(o.option.HandshakeTimeout)*time.Second, 0
+		}
+		handshakeCtx, handshakeCancel := context.WithTimeout(o.runCtx, handshakeTimeout)
+		defer handshakeCancel()
+
+		tunDevice, r, err := o.startLocked(handshakeCtx, silence)
+		if err != nil {
+			log.Debugln("[OpenVPN](%s) %v", o.name, err)
+		}
+		resultCh <- runResult{tunDevice: tunDevice, resolver: r, err: err}
+	}()
+
+	select {
+	case result := <-resultCh:
+		return result.tunDevice, result.resolver, result.err
+	case <-runCtx.Done():
+		return nil, nil, runCtx.Err()
+	}
 }
 
-func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.Resolver, error) {
-	packetIO, renewing, err := o.openPacketIO(handshakeCtx)
+// packetIOWatch ends a handshake when nothing arrives for a while.
+type packetIOWatch struct {
+	ovpn.PacketIO
+	timeout time.Duration
+	timer   *time.Timer
+	done    atomic.Bool
+}
+
+func (w *packetIOWatch) ReadPacket() ([]byte, error) {
+	packet, err := w.PacketIO.ReadPacket()
+	if len(packet) > 0 && !w.done.Load() {
+		w.timer.Reset(w.timeout)
+	}
+	return packet, err
+}
+
+func (w *packetIOWatch) stop() {
+	w.done.Store(true)
+	w.timer.Stop()
+}
+
+// startLocked gives up when the server is silent for that long, unless silence is zero.
+func (o *OpenVPN) startLocked(handshakeCtx context.Context, silence time.Duration) (ipStack, resolver.Resolver, error) {
+	connectCtx := handshakeCtx
+	if silence > 0 {
+		var cancel context.CancelFunc
+		connectCtx, cancel = context.WithTimeout(handshakeCtx, silence)
+		defer cancel()
+	}
+	packetIO, renewing, err := o.openPacketIO(connectCtx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect OpenVPN server: %w", err)
+	}
+	if silence > 0 {
+		var cancel context.CancelCauseFunc
+		handshakeCtx, cancel = context.WithCancelCause(handshakeCtx)
+		defer cancel(nil)
+		watch := &packetIOWatch{PacketIO: packetIO, timeout: silence}
+		watch.timer = time.AfterFunc(silence, func() {
+			cancel(fmt.Errorf("no response for %s: %w", silence, os.ErrDeadlineExceeded))
+		})
+		defer watch.stop()
+		packetIO = watch
 	}
 	client, err := ovpn.NewClient(o.config, packetIO)
 	if err != nil {
@@ -332,6 +376,9 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 	push, err := client.Handshake(handshakeCtx)
 	if err != nil {
 		_ = client.Close()
+		if cause := context.Cause(handshakeCtx); cause != nil {
+			err = cause
+		}
 		return nil, nil, fmt.Errorf("make OpenVPN handshake: %w", err)
 	}
 	log.Debugln("[OpenVPN](%s) handshake complete: prefixes=%v routes=%v peer-id=%d dns=%v redirect=%t block-ipv6=%t", o.name, push.Prefixes, push.Routes, push.PeerID, push.DNS, push.Redirect, push.BlockIPv6)
