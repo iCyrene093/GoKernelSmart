@@ -122,7 +122,7 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string) 
 		DisableCompression: true,
 	}
 
-	hconn := tr.NewClientConn(quicConn)
+	hconn := newClientConn(tr, quicConn)
 
 	additionalHeaders := http.Header{
 		"User-Agent": []string{""},
@@ -171,7 +171,7 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string) 
 }
 
 // dialEx dials a proxied connection to a target server.
-func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.Template, requestProtocol string, additionalHeaders http.Header, ignoreExtendedConnect bool) (*connectip.Conn, *http.Response, error) {
+func dialEx(ctx context.Context, conn *clientConn, template *uritemplate.Template, requestProtocol string, additionalHeaders http.Header, ignoreExtendedConnect bool) (*connectip.Conn, *http.Response, error) {
 	if len(template.Varnames()) > 0 {
 		return nil, nil, errors.New("connect-ip: IP flow forwarding not supported")
 	}
@@ -232,5 +232,5 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
 	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
 		return nil, rsp, fmt.Errorf("connect-ip: server responded with %d", rsp.StatusCode)
 	}
-	return connectip.NewProxiedConn(rstr), rsp, nil
+	return connectip.NewProxiedConn(&datagramStream{RequestStream: rstr, conn: conn.conn}), rsp, nil
 }
