@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/component/mptcp"
+
 	"github.com/metacubex/tfo-go"
 )
 
@@ -171,7 +173,11 @@ func dialTFO(ctx context.Context, netDialer net.Dialer, network, address string)
 		cancel: cancel,
 		ctx:    ctx,
 		dialFn: func(ctx context.Context, earlyData []byte) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, address, earlyData)
+			conn, err := dialer.DialContext(ctx, network, address, earlyData)
+			if err == nil && mptcp.GetNetDialer(&dialer.Dialer) {
+				mptcp.Track(conn)
+			}
+			return conn, err
 		},
 	}, nil
 }

@@ -190,7 +190,11 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		}
 	}
 
-	return dialer.DialContext(ctx, network, address)
+	conn, err := dialer.DialContext(ctx, network, address)
+	if err == nil && opt.mpTcp {
+		mptcp.Track(conn)
+	}
+	return conn, err
 }
 
 func ICMPControl(destination netip.Addr) func(network, address string, conn syscall.RawConn) error {

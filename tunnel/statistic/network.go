@@ -9,6 +9,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/iface"
+	"github.com/metacubex/mihomo/component/mptcp"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/log"
 )
@@ -112,6 +113,10 @@ func sourceAddrs() []netip.Addr {
 }
 
 func localAddr(addr net.Addr) netip.Addr {
+	return localAddrPort(addr).Addr()
+}
+
+func localAddrPort(addr net.Addr) netip.AddrPort {
 	// Packet outbounds wrap the socket address to give each session a unique ID.
 	for depth := 0; depth < 16; depth++ {
 		wrapped, ok := addr.(N.CustomAddr)
@@ -121,18 +126,19 @@ func localAddr(addr net.Addr) netip.Addr {
 		addr = wrapped.RawAddr()
 	}
 	var ip net.IP
+	var port int
 	switch addr := addr.(type) {
 	case *net.TCPAddr:
 		if addr != nil {
-			ip = addr.IP
+			ip, port = addr.IP, addr.Port
 		}
 	case *net.UDPAddr:
 		if addr != nil {
-			ip = addr.IP
+			ip, port = addr.IP, addr.Port
 		}
 	}
 	local, _ := netip.AddrFromSlice(ip)
-	return local.Unmap()
+	return netip.AddrPortFrom(local.Unmap(), uint16(port))
 }
 
 // watchNetwork closes connections from an address that this host lost. No packet can reach
@@ -204,7 +210,12 @@ func (m *Manager) checkNetwork(addrs *lostAddrs, notified bool) (next time.Durat
 		}
 		count := 0
 		m.Range(func(c Tracker) bool {
-			if conn, ok := c.(interface{ LocalAddr() net.Addr }); ok && addrs.gone(localAddr(conn.LocalAddr()), now) {
+			conn, ok := c.(interface{ LocalAddr() net.Addr })
+			if !ok {
+				return true
+			}
+			local := localAddrPort(conn.LocalAddr())
+			if addrs.gone(local.Addr(), now) && !mptcp.HasOtherPath(local) {
 				count++
 				go c.Close() // may block on writing to the dead connection
 			}
