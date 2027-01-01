@@ -9,9 +9,11 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/http/httptrace"
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/quic-go/http3"
 	"github.com/metacubex/tls"
@@ -22,16 +24,22 @@ const (
 
 	h2Ping      = 15 * time.Second // silence after which HTTP/2 pings the server
 	h3KeepAlive = 10 * time.Second // as http3 uses without a config of ours
+
+	retryFor   = idle // the server forgets the conn then
+	retryDelay = 500 * time.Millisecond
 )
 
 var errStatus = errors.New("httpht: unexpected response")
 
 // Dialer opens connections through the HTTP server or CDN at a URL prefix.
 type Dialer struct {
-	url string
-	key []byte
-	hc  *http.Client
+	url   string
+	key   []byte
+	hc    *http.Client
+	local atomic.Value // the localAddr of the last dialed connection
 }
+
+type localAddr struct{ net.Addr }
 
 // dialTimeout is for connecting, the TLS handshake has its own.
 var dialTimeout = 10 * time.Second
@@ -49,16 +57,22 @@ func NewDialer(url, serverKey string, tc *tls.Config, dial func(ctx context.Cont
 	// Without pings, connections would keep sharing a TCP connection whose path
 	// has died until TCP itself gives up on it, many minutes later.
 	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: h2Ping}
-	if dial != nil {
-		// The transport detaches a dial from its request, and over HTTP/2 all
-		// requests wait for the same one, so it must end on its own.
-		t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
-			defer cancel()
-			return dial(ctx, network, addr)
-		}
+	d := newDialer(url, serverKey, t)
+	if dial == nil {
+		dial = t.DialContext
 	}
-	return newDialer(url, serverKey, t)
+	// The transport detaches a dial from its request, and over HTTP/2 all
+	// requests wait for the same one, so it must end on its own.
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		c, err := dial(ctx, network, addr)
+		if err == nil {
+			d.local.Store(localAddr{c.LocalAddr()})
+		}
+		return c, err
+	}
+	return d
 }
 
 // NewH3Dialer is NewDialer over HTTP/3, for an https URL: its connections
@@ -123,21 +137,63 @@ type clientConn struct {
 	low  uint32          // of the oldest push not yet answered
 	acks map[uint32]bool // answered pushes after low
 	err  error
+
+	started atomic.Bool  // the server has answered
+	local   atomic.Value // the localAddr of the connection the last pull took
 }
 
+// post sends a request until it is answered. Requests may fail without the
+// path being gone for good: a connection cannot be made while the network
+// changes, or an idle one is closed just as a request takes it. Ending the
+// conn then would end every stream on it. Asking again loses nothing: the
+// server takes each push once, and refuses a pull it has already begun to
+// answer.
 func (c *clientConn) post(kind byte, seq uint32, body []byte) (*http.Response, error) {
+	var failing time.Time
+	for {
+		resp, retry, err := c.try(kind, seq, body)
+		if err == nil {
+			c.started.Store(true)
+			return resp, nil
+		}
+		now := time.Now()
+		if failing.IsZero() {
+			failing = now
+		}
+		if !retry || !c.started.Load() || now.Sub(failing) > retryFor {
+			return nil, err
+		}
+		select {
+		case <-time.After(retryDelay):
+		case <-c.ctx.Done():
+			return nil, err
+		}
+	}
+}
+
+// try sends a request once. It reports whether another try may help.
+func (c *clientConn) try(kind byte, seq uint32, body []byte) (_ *http.Response, retry bool, err error) {
+	ctx := c.ctx
+	if kind == kindPull {
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { // not called over HTTP/2
+			c.local.Store(localAddr{info.Conn.LocalAddr()})
+		}})
+	}
 	t := token{sid: c.sid, kind: kind, seq: seq}
-	req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, c.d.url+t.encode(c.d.key), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.d.url+t.encode(c.d.key), bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := c.d.hc.Do(req)
-	if err == nil && resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		err = errStatus
+	if err != nil {
+		return nil, true, err
 	}
-	return resp, err
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, resp.StatusCode >= http.StatusInternalServerError, errStatus // a CDN's, the server sends none of these
+	}
+	return resp, false, nil
 }
 
 // pullLoop keeps one pull open at a time, each taking over where the last
@@ -231,7 +287,17 @@ func (c *clientConn) Close() error {
 	return nil
 }
 
-func (c *clientConn) LocalAddr() net.Addr                { return addr("httpht") }
+// LocalAddr returns the address of the connection that carries the
+// downstream, as far as it is known: over HTTP/2 there is but one.
+func (c *clientConn) LocalAddr() net.Addr {
+	for _, v := range []*atomic.Value{&c.local, &c.d.local} {
+		if a, ok := v.Load().(localAddr); ok && a.Addr != nil {
+			return a.Addr
+		}
+	}
+	return addr("httpht")
+}
+
 func (c *clientConn) RemoteAddr() net.Addr               { return addr(c.d.url) }
 func (c *clientConn) SetDeadline(t time.Time) error      { return nil }
 func (c *clientConn) SetReadDeadline(t time.Time) error  { return nil }

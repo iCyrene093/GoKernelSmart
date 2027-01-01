@@ -167,7 +167,13 @@ func (c *serverConn) push(ctx context.Context, seq uint32, b []byte) bool {
 			return false
 		}
 	}
-	if c.closed || seq-c.next >= window { // closed, a repeat, or far ahead
+	if c.closed {
+		return false
+	}
+	if c.next-seq-1 < window { // a repeat: the client missed the answer
+		return true
+	}
+	if seq-c.next >= window { // far ahead, or long gone
 		return false
 	}
 	c.early[seq] = b
