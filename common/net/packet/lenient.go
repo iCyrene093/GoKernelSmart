@@ -11,7 +11,8 @@ import (
 )
 
 // outageTolerance is how long a lenient socket may be unable to send before it says so.
-const outageTolerance = 10 * time.Second
+// Most of its users give up after about as long without an answer.
+const outageTolerance = 30 * time.Second
 
 var lenientEpoch = time.Now()
 
