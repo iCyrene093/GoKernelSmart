@@ -36,6 +36,7 @@ type GroupBase struct {
 	maxFailedTimes    int
 	emptyFallback     C.Proxy
 	udpSilenceTests   udpSilenceTests
+	lastResort        lastResort
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
@@ -289,6 +290,12 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 	} else {
 		return mp, nil
 	}
+}
+
+// memberFailed is onDialFailed for a group that uses the member that lastResort chooses.
+func (gb *GroupBase) memberFailed(proxy C.Proxy, err error, fn func()) {
+	gb.lastResort.dialFailed(proxy.Name(), err, time.Now())
+	gb.onDialFailed(proxy.Type(), err, fn)
 }
 
 func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func()) {

@@ -36,18 +36,20 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 	if err == nil {
 		c.AppendToChains(f)
 	} else {
-		f.onDialFailed(proxy.Type(), err, f.healthCheck)
+		f.memberFailed(proxy, err, f.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
+				f.lastResort.dialWorked(proxy.Name())
 				f.onDialSuccess()
 			} else {
-				f.onDialFailed(proxy.Type(), err, f.healthCheck)
+				f.memberFailed(proxy, err, f.healthCheck)
 			}
 		})
 	} else if err == nil {
+		f.lastResort.dialWorked(proxy.Name())
 		f.onDialAnswered()
 	}
 
@@ -62,7 +64,7 @@ func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 		pc.AppendToChains(f)
 		pc = f.watchUDPSilence(pc, proxy, f.testUrl, f.expectedStatus, f.healthCheck)
 	} else {
-		f.onDialFailed(proxy.Type(), err, f.healthCheck)
+		f.memberFailed(proxy, err, f.healthCheck)
 	}
 
 	return pc, err
@@ -130,7 +132,7 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 		}
 	}
 
-	return proxies[0]
+	return f.lastResort.choose(proxies, time.Now())
 }
 
 func (f *Fallback) Set(name string) error {

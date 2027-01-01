@@ -64,18 +64,20 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 	if err == nil {
 		c.AppendToChains(u)
 	} else {
-		u.onDialFailed(proxy.Type(), err, u.healthCheck)
+		u.memberFailed(proxy, err, u.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
+				u.lastResort.dialWorked(proxy.Name())
 				u.onDialSuccess()
 			} else {
-				u.onDialFailed(proxy.Type(), err, u.healthCheck)
+				u.memberFailed(proxy, err, u.healthCheck)
 			}
 		})
 	} else if err == nil {
+		u.lastResort.dialWorked(proxy.Name())
 		u.onDialAnswered()
 	}
 
@@ -90,7 +92,7 @@ func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 		pc.AppendToChains(u)
 		pc = u.watchUDPSilence(pc, proxy, u.testUrl, u.expectedStatus, u.healthCheck)
 	} else {
-		u.onDialFailed(proxy.Type(), err, u.healthCheck)
+		u.memberFailed(proxy, err, u.healthCheck)
 	}
 
 	return pc, err
@@ -157,7 +159,8 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		}
 	}
 	if fast == nil {
-		fast = proxies[0]
+		fast = u.lastResort.choose(proxies, now)
+		u.fastUntil = time.Time{} // the next dial may choose another one
 	}
 	if !previousAlive || uint32(u.fastNode.LastDelayForTestUrl(u.testUrl)) > uint32(minDelay)+uint32(u.tolerance) {
 		u.fastNode = fast

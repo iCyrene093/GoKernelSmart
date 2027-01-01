@@ -126,18 +126,20 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
 	if err == nil {
 		c.AppendToChains(lb)
 	} else {
-		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+		lb.memberFailed(proxy, err, lb.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
+				lb.lastResort.dialWorked(proxy.Name())
 				lb.onDialSuccess()
 			} else {
-				lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+				lb.memberFailed(proxy, err, lb.healthCheck)
 			}
 		})
 	} else if err == nil {
+		lb.lastResort.dialWorked(proxy.Name())
 		lb.onDialAnswered()
 	}
 
@@ -152,7 +154,7 @@ func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Meta
 		pc.AppendToChains(lb)
 		pc = lb.watchUDPSilence(pc, proxy, lb.testUrl, lb.expectedStatus, lb.healthCheck)
 	} else {
-		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+		lb.memberFailed(proxy, err, lb.healthCheck)
 	}
 	return
 }
@@ -192,7 +194,7 @@ func strategyRoundRobin(url string) strategyFn {
 			}
 		}
 
-		return proxies[0]
+		return nil
 	}
 }
 
@@ -216,7 +218,7 @@ func strategyConsistentHashing(url string, keyOf keyFn) strategyFn {
 			}
 		}
 
-		return proxies[0]
+		return nil
 	}
 }
 
@@ -255,15 +257,17 @@ func strategyStickySessions(url string, keyOf keyFn) strategyFn {
 				return proxy
 			}
 		}
-		lruCache.Set(key, 0)
-		return proxies[0]
+		return nil
 	}
 }
 
 // Unwrap implements C.ProxyAdapter
 func (lb *LoadBalance) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	proxies := lb.GetProxies(touch)
-	return lb.strategyFn(proxies, metadata, touch)
+	if proxy := lb.strategyFn(proxies, metadata, touch); proxy != nil {
+		return proxy
+	}
+	return lb.lastResort.choose(proxies, time.Now())
 }
 
 // MarshalJSON implements C.ProxyAdapter
