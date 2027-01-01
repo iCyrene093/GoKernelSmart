@@ -691,7 +691,11 @@ func (c *Conn) writeSegments(segments []segment) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		_ = err
+		if err != nil {
+			// The rest would take as long each, and flush has to run again to notice
+			// that the peer is gone. What is missing is sent again like lost segments.
+			return
+		}
 	}
 }
 

@@ -13,7 +13,10 @@ const (
 	recordTypeHandshake        = 22
 	recordTypeApplicationData  = 23
 
-	maxTLSRecordPayload = 16384
+	maxTLSRecordPayload = 16384 // of the records that are inserted
+
+	// A record of the carrier holds 16384 bytes plus what its encryption adds (RFC 5246).
+	maxTLSRecordFragment = maxTLSRecordPayload + 2048
 )
 
 type record struct {
@@ -30,7 +33,7 @@ func readRecord(reader *bufio.Reader) (*record, []byte, error) {
 		return nil, header[:n], err
 	}
 	length := int(binary.BigEndian.Uint16(header[3:5]))
-	if length > maxTLSRecordPayload {
+	if length > maxTLSRecordFragment {
 		return nil, header, errors.New("tlsmirror: tls record is too large")
 	}
 	fragment := make([]byte, length)
@@ -47,7 +50,7 @@ func readRecord(reader *bufio.Reader) (*record, []byte, error) {
 }
 
 func writeRecord(writer *bufio.Writer, rec *record) error {
-	if len(rec.fragment) > maxTLSRecordPayload {
+	if len(rec.fragment) > maxTLSRecordFragment {
 		return errors.New("tlsmirror: tls record is too large")
 	}
 	var header [5]byte

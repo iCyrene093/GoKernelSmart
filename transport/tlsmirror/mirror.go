@@ -386,7 +386,7 @@ func peekFirstHandshakeRecord(buffer []byte) (*record, int, int, error) {
 		return nil, 0, 0, errors.New("tlsmirror: unexpected first tls record version")
 	}
 	length := int(buffer[3])<<8 | int(buffer[4])
-	if length > maxTLSRecordPayload {
+	if length > maxTLSRecordFragment {
 		return nil, 0, 0, errors.New("tlsmirror: tls record is too large")
 	}
 	processed := 5 + length

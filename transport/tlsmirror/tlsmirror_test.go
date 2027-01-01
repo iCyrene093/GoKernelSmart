@@ -278,7 +278,7 @@ func TestTLSMirrorFallback(t *testing.T) {
 		forwardClientHello(t, p)
 		forwardServerHello(t, p)
 
-		invalidHeader := []byte{recordTypeApplicationData, 0x03, 0x03, 0x40, 0x01}
+		invalidHeader := []byte{recordTypeApplicationData, 0x03, 0x03, 0x48, 0x01}
 		rawTail := []byte("tail-after-invalid-header")
 		writeAsync(p, p.client, append(invalidHeader, rawTail...))
 		expectRead(t, p.forward, invalidHeader)
@@ -393,6 +393,10 @@ func TestTLSMirrorRoundTripWithEmbeddedTrafficGenerator(t *testing.T) {
 		{
 			name:         "http1",
 			startForward: startTestForwardHTTPS,
+		},
+		{
+			name:         "full records",
+			startForward: startTestForwardFullRecords,
 		},
 		{
 			name:                         "h2",
@@ -746,6 +750,27 @@ func startTestForwardHTTPS(t *testing.T, requests *atomic.Int32) string {
 	return ln.Addr().String()
 }
 
+// startTestForwardFullRecords answers with TLS records as large as TLS allows.
+func startTestForwardFullRecords(t *testing.T, requests *atomic.Int32) string {
+	t.Helper()
+	return startTestForwardTLSHandler(t, func(conn net.Conn) {
+		reader := bufio.NewReader(conn)
+		for {
+			if _, err := http.ReadRequest(reader); err != nil {
+				return
+			}
+			requests.Add(1)
+			const size = 64 * 1024
+			_, err := conn.Write(append([]byte("HTTP/1.1 200 OK\r\nContent-Length: "+strconv.Itoa(size)+"\r\n\r\n"), make([]byte, size)...))
+			if err != nil {
+				return
+			}
+		}
+	}, func(config *tls.Config) {
+		config.DynamicRecordSizingDisabled = true
+	})
+}
+
 func startTestForwardHTTP2(t *testing.T, requests *atomic.Int32) string {
 	t.Helper()
 	certPEM, keyPEM, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
@@ -781,6 +806,13 @@ func startTestForwardHTTP2(t *testing.T, requests *atomic.Int32) string {
 
 func startTestForwardTLS(t *testing.T, configure ...func(*tls.Config)) string {
 	t.Helper()
+	return startTestForwardTLSHandler(t, func(conn net.Conn) {
+		_, _ = io.Copy(io.Discard, conn)
+	}, configure...)
+}
+
+func startTestForwardTLSHandler(t *testing.T, handle func(net.Conn), configure ...func(*tls.Config)) string {
+	t.Helper()
 	certPEM, keyPEM, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
 	require.NoError(t, err)
 	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
@@ -803,7 +835,7 @@ func startTestForwardTLS(t *testing.T, configure ...func(*tls.Config)) string {
 			}
 			go func() {
 				defer conn.Close()
-				_, _ = io.Copy(io.Discard, conn)
+				handle(conn)
 			}()
 		}
 	}()
