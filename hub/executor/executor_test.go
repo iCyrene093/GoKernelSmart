@@ -4,6 +4,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/config"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,4 +26,22 @@ func TestRunLimited(t *testing.T) {
 	}
 	close(release)
 	<-done
+}
+
+func TestParseKeepsRoutingMark(t *testing.T) {
+	old := dialer.DefaultRoutingMark.Load()
+	defer dialer.DefaultRoutingMark.Store(old)
+
+	// a mark that TUN set
+	dialer.DefaultRoutingMark.Store(0x2024)
+	rollback := temporaryUpdateGeneral(&config.General{})
+	require.EqualValues(t, 0x2024, dialer.DefaultRoutingMark.Load())
+	rollback()
+	require.EqualValues(t, 0x2024, dialer.DefaultRoutingMark.Load())
+
+	// the one of the new config is for its downloads
+	rollback = temporaryUpdateGeneral(&config.General{RoutingMark: 1})
+	require.EqualValues(t, 1, dialer.DefaultRoutingMark.Load())
+	rollback()
+	require.EqualValues(t, 0x2024, dialer.DefaultRoutingMark.Load())
 }

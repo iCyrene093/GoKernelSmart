@@ -438,13 +438,17 @@ func updateUpdater(cfg *config.Config) {
 
 	controller := cfg.Controller
 	updater.DefaultUiUpdater = updater.NewUiUpdater(controller.ExternalUI, controller.ExternalUIURL, controller.ExternalUIName)
-	updater.DefaultUiUpdater.AutoDownloadUI()
+	go updater.DefaultUiUpdater.AutoDownloadUI() // nothing else may wait for this download
 }
 
 //go:linkname temporaryUpdateGeneral github.com/metacubex/mihomo/config.temporaryUpdateGeneral
 func temporaryUpdateGeneral(general *config.General) func() {
 	oldGeneral := GetGeneral()
 	updateGeneral(general, false)
+	// TUN and iptables set a mark of their own, and still redirect every connection of
+	// this process without it to the process itself. That must not happen while the
+	// config is parsed, which takes long if geodata has to be downloaded.
+	dialer.DefaultRoutingMark.CompareAndSwap(0, int32(oldGeneral.RoutingMark))
 	return func() {
 		updateGeneral(oldGeneral, false)
 	}

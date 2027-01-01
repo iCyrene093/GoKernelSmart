@@ -23,9 +23,10 @@ type UIUpdater struct {
 	externalUIURL  string
 	externalUIPath string
 	autoDownloadUI bool
-
-	mutex sync.Mutex
 }
+
+// uiMutex is for all updaters, a former one may still be downloading.
+var uiMutex sync.Mutex
 
 type compressionType int
 
@@ -72,8 +73,8 @@ func NewUiUpdater(externalUI, externalUIURL, externalUIName string) *UIUpdater {
 }
 
 func (u *UIUpdater) AutoDownloadUI() {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
+	uiMutex.Lock()
+	defer uiMutex.Unlock()
 	if u.autoDownloadUI {
 		dirEntries, _ := os.ReadDir(u.externalUIPath)
 		if len(dirEntries) > 0 {
@@ -89,8 +90,8 @@ func (u *UIUpdater) AutoDownloadUI() {
 }
 
 func (u *UIUpdater) DownloadUI() error {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
+	uiMutex.Lock()
+	defer uiMutex.Unlock()
 	return u.downloadUI()
 }
 
