@@ -203,6 +203,8 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 		}
 	}
 
+	defer stream.CancelRead(doqRequestCancelled) // no-op once the response is fully read
+
 	sent := false
 	defer func() {
 		if err == nil {
