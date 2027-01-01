@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/tunnel/statistic"
@@ -90,19 +91,48 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// closeTimeout is how long a request waits for the connections to be closed. Closing one
+// whose path died may take half a minute, as it has to write first.
+const closeTimeout = time.Second
+
+func closeTrackers(trackers ...statistic.Tracker) {
+	var wg sync.WaitGroup
+	for _, c := range trackers {
+		c := c
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = c.Close()
+		}()
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(closeTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
 func closeConnection(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if c := statistic.DefaultManager.Get(id); c != nil {
-		_ = c.Close()
+		closeTrackers(c)
 	}
 	render.NoContent(w, r)
 }
 
 func closeAllConnections(w http.ResponseWriter, r *http.Request) {
+	var trackers []statistic.Tracker
 	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
-		_ = c.Close()
+		trackers = append(trackers, c)
 		return true
 	})
+	closeTrackers(trackers...)
 	render.NoContent(w, r)
 }
 
@@ -110,7 +140,7 @@ func setSmartBlock(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if c := statistic.DefaultManager.Get(id); c != nil {
 		c.Info().Metadata.SetSmartBlock("blocked")
-		_ = c.Close()
+		closeTrackers(c)
 	}
 	render.NoContent(w, r)
 }

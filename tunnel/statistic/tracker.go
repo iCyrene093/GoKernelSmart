@@ -181,9 +181,8 @@ func (tt *tcpTracker) Close() error {
 		tt.halfClose.Stop()
 	}
 	tt.halfCloseMu.Unlock()
-	connErr := tt.Conn.Close()
-	tt.manager.Leave(tt)
-	return connErr
+	tt.manager.Leave(tt) // first, closing a connection whose path died may take long
+	return tt.Conn.Close()
 }
 
 func (tt *tcpTracker) Upstream() any {
@@ -286,9 +285,8 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func (ut *udpTracker) Close() error {
-	connErr := ut.PacketConn.Close()
-	ut.manager.Leave(ut)
-	return connErr
+	ut.manager.Leave(ut) // like for TCP
+	return ut.PacketConn.Close()
 }
 
 func (ut *udpTracker) Upstream() any {
