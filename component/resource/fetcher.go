@@ -56,10 +56,13 @@ func (f *Fetcher[V]) UpdatedAt() time.Time {
 func (f *Fetcher[V]) Initial() (V, error) {
 	if stat, fErr := os.Stat(f.vehicle.Path()); fErr == nil {
 		// local file exists, use it first
+		var contents V
 		buf, err := os.ReadFile(f.vehicle.Path())
 		modTime := stat.ModTime()
-		contents, _, err := f.loadBuf(buf, utils.MakeHash(buf), false)
-		f.updatedAt = modTime // reset updatedAt to file's modTime
+		if err == nil {
+			contents, _, err = f.loadBuf(buf, utils.MakeHash(buf), false)
+			f.updatedAt = modTime // reset updatedAt to file's modTime
+		}
 
 		if err == nil {
 			err = f.startPullLoop(time.Since(modTime) > f.interval)
