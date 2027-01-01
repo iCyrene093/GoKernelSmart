@@ -168,7 +168,12 @@ func (s *sharedClient[T]) dial(packets bool, dial func(client T) (net.Conn, erro
 		s.release(lease)
 		return nil, err
 	}
-	return &leasedConn{ExtendedConn: N.NewExtendedConn(conn), silence: silence{watch: &lease.watch}, release: func() { s.release(lease) }}, nil
+	return &leasedConn{
+		ExtendedConn: N.NewExtendedConn(conn),
+		silence:      silence{watch: &lease.watch},
+		release:      func() { s.release(lease) },
+		packets:      packets,
+	}, nil
 }
 
 // ListenPacket is Dial for packets.
@@ -224,6 +229,23 @@ type leasedConn struct {
 	silence silence
 	once    sync.Once
 	release func()
+	packets bool
+}
+
+func (c *leasedConn) Read(b []byte) (int, error) {
+	n, err := c.ExtendedConn.Read(b)
+	if n > 0 && !c.packets {
+		c.silence.watch.starved.Read()
+	}
+	return n, err
+}
+
+func (c *leasedConn) ReadBuffer(buffer *buf.Buffer) error {
+	err := c.ExtendedConn.ReadBuffer(buffer)
+	if err == nil && !c.packets {
+		c.silence.watch.starved.Read()
+	}
+	return err
 }
 
 // Write is not called by a relay that replaces the writer, only packets need it.
@@ -258,8 +280,8 @@ func (c *leasedConn) LocalAddr() net.Addr {
 }
 
 func (c *leasedConn) Upstream() any           { return c.ExtendedConn }
-func (c *leasedConn) ReaderReplaceable() bool { return true }
 func (c *leasedConn) WriterReplaceable() bool { return true }
+func (c *leasedConn) ReaderReplaceable() bool { return c.packets || !c.silence.watch.canStarve() }
 
 type leasedPacketConn struct {
 	N.EnhancePacketConn
@@ -388,6 +410,13 @@ func (w *pathWatch) watchBytes(received func() uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.bytes = received
+}
+
+// canStarve tells whether the reads of streams matter.
+func (w *pathWatch) canStarve() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.bytes != nil
 }
 
 // starving is called for each new stream that is not for packets.

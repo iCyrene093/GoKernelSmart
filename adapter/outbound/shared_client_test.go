@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -350,3 +351,35 @@ type addrConn struct {
 }
 
 func (c *addrConn) LocalAddr() net.Addr { return c.local }
+
+func TestLeasedConnCountsReads(t *testing.T) {
+	for _, read := range []bool{false, true} {
+		var received atomic.Uint64
+		shared, err := newSharedClient(func(watch *pathWatch) (int, error) {
+			watch.watchBytes(received.Load)
+			return 0, nil
+		}, func(int) error { return nil })
+		require.NoError(t, err)
+		watch := &shared.current.watch
+		now, starved := time.Now(), false
+		for i := 0; i < 20; i++ {
+			received.Add(10000) // acknowledgements and UDP
+			now = now.Add(time.Second)
+			starved = starved || watch.starving(now)
+			conn, err := shared.Dial(func(int) (net.Conn, error) {
+				local, remote := net.Pipe()
+				go remote.Write([]byte("x"))
+				return local, nil
+			})
+			require.NoError(t, err)
+			require.False(t, conn.(*leasedConn).ReaderReplaceable(), "a relay would hide the reads")
+			if read {
+				_, err = conn.Read(make([]byte, 1))
+				require.NoError(t, err)
+			}
+			_ = conn.Close()
+		}
+		require.Equal(t, !read, starved)
+		require.NoError(t, shared.Close())
+	}
+}

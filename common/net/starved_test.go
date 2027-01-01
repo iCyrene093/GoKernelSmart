@@ -8,6 +8,7 @@ import (
 func TestStarvedWatch(t *testing.T) {
 	var limit StarvedLimit
 	now := time.Unix(1000, 0)
+	reads := true
 	run := func(w *StarvedWatch, received *uint64, perStream uint64, streams int) (after time.Duration) {
 		start := now
 		for i := 0; i < streams; i++ {
@@ -16,6 +17,9 @@ func TestStarvedWatch(t *testing.T) {
 				return now.Sub(start)
 			}
 			*received += perStream
+			if reads {
+				w.Read()
+			}
 		}
 		return 0
 	}
@@ -41,6 +45,12 @@ func TestStarvedWatch(t *testing.T) {
 	run(&w, &received, 50000, 100)
 	if again := run(&w, &received, 200, 100); again == 0 || again > starvedMinWindow+3*time.Second {
 		t.Fatal("the backoff stayed", again)
+	}
+	// Acknowledgements and UDP add up, but no stream gets anything.
+	run(&w, &received, 50000, 100)
+	reads = false
+	if silent := run(&w, &received, 3000, 100); silent == 0 || silent > starvedMinWindow+3*time.Second {
+		t.Fatal("silent streams not noticed", silent)
 	}
 	// Many streams at once have not had the time to get anything.
 	w, received = limit.Watch(), 5000

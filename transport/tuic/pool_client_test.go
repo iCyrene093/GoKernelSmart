@@ -37,10 +37,7 @@ func TestPoolClientAvoidsStalled(t *testing.T) {
 	get := func() Client {
 		client, err := pool.getClient(false)
 		require.NoError(t, err)
-		if pooled, ok := client.(*pooledClient); ok {
-			return pooled.Client
-		}
-		return client
+		return client.Client
 	}
 
 	require.Same(t, idle, get())
@@ -90,16 +87,43 @@ func TestPoolClientDropsOutdated(t *testing.T) {
 	require.True(t, old.closed)
 }
 
+type streamClient struct{ fakeClient }
+
+func (c *streamClient) DialContext(context.Context, *C.Metadata) (net.Conn, error) {
+	local, remote := net.Pipe()
+	go remote.Write([]byte("x"))
+	return local, nil
+}
+
+func TestPoolClientCountsReads(t *testing.T) {
+	for _, read := range []bool{false, true} {
+		pool := NewPoolClientV5(&ClientOptionV5{}, nil)
+		client := &pooledClient{Client: &streamClient{fakeClient{received: 1}}, network: iface.LastChange(), watch: pool.starvedLimit.Watch()}
+		now := time.Now()
+		starved := false
+		for i := 0; i < 20; i++ {
+			client.Client.(*streamClient).received += 10 // acknowledgements of other streams
+			now = now.Add(time.Second)
+			starved = starved || client.watch.Open(now, client.BytesReceived())
+			conn, err := client.dial(context.Background(), nil)
+			require.NoError(t, err)
+			if read {
+				_, err = conn.Read(make([]byte, 1))
+				require.NoError(t, err)
+			}
+			_ = conn.Close()
+		}
+		require.Equal(t, !read, starved)
+	}
+}
+
 func TestPoolHandoverDuringDial(t *testing.T) {
 	for _, udp := range []bool{false, true} {
 		p := NewPoolClientV5(&ClientOptionV5{}, nil)
 		get := func() Client {
 			c, err := p.getClient(udp)
 			require.NoError(t, err)
-			if pooled, ok := c.(*pooledClient); ok {
-				return pooled.Client
-			}
-			return c
+			return c.Client
 		}
 		first := get()
 		require.Zero(t, first.PacketsReceived())

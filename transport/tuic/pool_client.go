@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/iface"
 	C "github.com/metacubex/mihomo/constant"
@@ -44,6 +45,40 @@ func (c *pooledClient) stalled(now time.Time) bool {
 	received := c.PacketsReceived() // 0 without a connection, there is nothing to replace then
 	return c.outdated() || c.starved || received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
 }
+
+// dial opens a stream. Only its reads show that large packets arrive.
+func (c *pooledClient) dial(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
+	conn, err := c.DialContext(ctx, metadata)
+	if err != nil {
+		return nil, err
+	}
+	return &watchedStream{ExtendedConn: N.NewExtendedConn(conn), watch: &c.watch}, nil
+}
+
+type watchedStream struct {
+	N.ExtendedConn
+	watch *N.StarvedWatch
+}
+
+func (s *watchedStream) Read(b []byte) (int, error) {
+	n, err := s.ExtendedConn.Read(b)
+	if n > 0 {
+		s.watch.Read()
+	}
+	return n, err
+}
+
+func (s *watchedStream) ReadBuffer(buffer *buf.Buffer) error {
+	err := s.ExtendedConn.ReadBuffer(buffer)
+	if err == nil {
+		s.watch.Read()
+	}
+	return err
+}
+
+func (s *watchedStream) Upstream() any           { return s.ExtendedConn }
+func (s *watchedStream) ReaderReplaceable() bool { return false }
+func (s *watchedStream) WriterReplaceable() bool { return true }
 
 // outdated tells whether the network changed since the connection was made. It may be bound
 // to an interface that isn't connected anymore.
@@ -86,13 +121,13 @@ func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net
 	if err != nil {
 		return nil, err
 	}
-	conn, err := client.DialContext(ctx, metadata)
+	conn, err := client.dial(ctx, metadata)
 	if errors.Is(err, TooManyOpenStreams) {
 		client, err = t.newClient(false)
 		if err != nil {
 			return nil, err
 		}
-		conn, err = client.DialContext(ctx, metadata)
+		conn, err = client.dial(ctx, metadata)
 	}
 	if err != nil {
 		return nil, err
@@ -119,7 +154,7 @@ func (t *PoolClient) ListenPacket(ctx context.Context, metadata *C.Metadata) (ne
 	return N.NewRefPacketConn(pc, t), nil
 }
 
-func (t *PoolClient) newClient(udp bool) (client Client, err error) {
+func (t *PoolClient) newClient(udp bool) (*pooledClient, error) {
 	clients := &t.tcpClients
 	clientsMutex := &t.tcpClientsMutex
 	if udp {
@@ -133,6 +168,7 @@ func (t *PoolClient) newClient(udp bool) (client Client, err error) {
 	if t.closed {
 		return nil, net.ErrClosed
 	}
+	var client Client
 	if t.newClientOptionV4 != nil {
 		client = NewClientV4(t.newClientOptionV4, udp, t.dialFn)
 	} else {
@@ -142,10 +178,10 @@ func (t *PoolClient) newClient(udp bool) (client Client, err error) {
 	pooled := &pooledClient{Client: client, network: iface.LastChange(), watch: t.starvedLimit.Watch()}
 	pooled.use(time.Now())
 	clients.PushFront(pooled)
-	return client, nil
+	return pooled, nil
 }
 
-func (t *PoolClient) getClient(udp bool) (Client, error) {
+func (t *PoolClient) getClient(udp bool) (*pooledClient, error) {
 	clients := &t.tcpClients
 	clientsMutex := &t.tcpClientsMutex
 	if udp {
