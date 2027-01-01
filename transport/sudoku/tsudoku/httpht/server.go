@@ -14,7 +14,8 @@ import (
 
 const (
 	maxPush   = 256 << 10        // bytes per push
-	maxBuffer = 1 << 20          // bytes buffered per direction before writers wait
+	maxBuffer = 1 << 20          // bytes buffered upstream before writers wait
+	maxDown   = 128 << 10        // the same downstream, where as much is being sent meanwhile
 	pullMin   = 20 * time.Second // a pull ends at random in [min, 2*min)
 	idle      = 60 * time.Second // without requests, after which a conn ends
 	backlog   = 64
@@ -274,7 +275,7 @@ func (c *serverConn) Read(p []byte) (int, error) {
 
 func (c *serverConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
-	for len(c.down) >= maxBuffer && !c.closed {
+	for len(c.down) >= maxDown && !c.closed {
 		c.mu.Unlock()
 		select {
 		case <-c.writable:

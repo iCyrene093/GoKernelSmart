@@ -22,6 +22,14 @@ import (
 const (
 	pushers = 4 // pushes in flight per conn
 
+	// What is written waits behind all that the server hasn't answered yet, also the first
+	// bytes of another stream. So the limit of that follows what the path takes in time.
+	maxUnanswered   = maxBuffer + pushers*maxPush
+	firstUnanswered = 256 << 10
+	minUnanswered   = 32 << 10
+	slowPush        = 400 * time.Millisecond // longer than the fastest push, so the limit gets lower
+	fastPush        = 200 * time.Millisecond
+
 	h2Ping      = 15 * time.Second // silence after which HTTP/2 pings the server
 	h3KeepAlive = 10 * time.Second // as http3 uses without a config of ours
 
@@ -109,7 +117,7 @@ func newDialer(url, serverKey string, t http.RoundTripper) *Dialer {
 // Dial returns a connection at once; requests go out in the background and
 // failures surface on Read and Write.
 func (d *Dialer) Dial() (net.Conn, error) {
-	c := &clientConn{d: d, acks: make(map[uint32]bool)}
+	c := &clientConn{d: d, acks: make(map[uint32]bool), limit: firstUnanswered}
 	rand.Read(c.sid[:])
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.cond.L = &c.mu
@@ -133,10 +141,16 @@ type clientConn struct {
 	mu   sync.Mutex
 	cond sync.Cond
 	wbuf []byte          // written, not yet pushed
+	sent int             // pushed, not yet answered
 	seq  uint32          // of the next push
 	low  uint32          // of the oldest push not yet answered
 	acks map[uint32]bool // answered pushes after low
 	err  error
+
+	limit   int           // of len(wbuf)+sent
+	full    bool          // the limit was reached since it changed
+	changed time.Time     // the last change of the limit
+	fastest time.Duration // push, which is about the round trip
 
 	started atomic.Bool  // the server has answered
 	local   atomic.Value // the localAddr of the connection the last pull took
@@ -226,11 +240,12 @@ func (c *clientConn) pushLoop() {
 			c.mu.Unlock()
 			return
 		}
-		n := min(len(c.wbuf), maxPush)
+		n := min(len(c.wbuf), maxPush, c.limit/pushers)
 		body, seq := bytes.Clone(c.wbuf[:n]), c.seq
 		c.wbuf = append(c.wbuf[:0], c.wbuf[n:]...)
 		c.seq++
-		c.cond.Broadcast() // room for writers
+		c.sent += n
+		start := time.Now()
 		c.mu.Unlock()
 		resp, err := c.post(kindPush, seq, body)
 		if err != nil {
@@ -239,19 +254,35 @@ func (c *clientConn) pushLoop() {
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		c.answered(seq)
+		c.answered(seq, n, start, time.Since(start))
 	}
 }
 
-func (c *clientConn) answered(seq uint32) {
+func (c *clientConn) answered(seq uint32, n int, start time.Time, took time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sent -= n
+	if c.fastest == 0 || took < c.fastest {
+		c.fastest = took
+	}
+	if !start.Before(c.changed) { // it tells something about the current limit
+		switch longer := took - c.fastest; {
+		case longer > slowPush && c.limit > minUnanswered:
+			c.setLimit(c.limit / 2)
+		case longer < fastPush && c.full && c.limit < maxUnanswered:
+			c.setLimit(c.limit * 2)
+		}
+	}
 	c.acks[seq] = true
 	for c.acks[c.low] {
 		delete(c.acks, c.low)
 		c.low++
 	}
 	c.cond.Broadcast()
+}
+
+func (c *clientConn) setLimit(limit int) {
+	c.limit, c.full, c.changed = limit, false, time.Now()
 }
 
 func (c *clientConn) fail(err error) {
@@ -266,11 +297,12 @@ func (c *clientConn) fail(err error) {
 
 func (c *clientConn) Read(p []byte) (int, error) { return c.pr.Read(p) }
 
-// Write queues p for the pushers, waiting while too much is queued.
+// Write queues p for the pushers, waiting while too much is unanswered.
 func (c *clientConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for len(c.wbuf) >= maxBuffer && c.err == nil {
+	for len(c.wbuf)+c.sent >= c.limit && c.err == nil {
+		c.full = true
 		c.cond.Wait()
 	}
 	if c.err != nil {
