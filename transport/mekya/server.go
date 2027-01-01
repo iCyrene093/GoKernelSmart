@@ -153,11 +153,11 @@ func (s *server) getSession(_ context.Context, sessionID []byte, remoteAddr *net
 		remoteAddr:                     remoteAddr,
 		server:                         s,
 		queueReady:                     make(chan struct{}, 1),
-		queueLimit:                     s.cfg.PacketWritingBuffer,
+		queueLimit:                     s.cfg.packetWritingBuffer(),
 		lastRequest:                    time.Now(),
 		readerChan:                     make(chan []byte, 256),
 		maxWriteSize:                   s.cfg.MaxWriteSize,
-		maxWriteDuration:               time.Duration(s.cfg.MaxWriteDurationMs) * time.Millisecond,
+		maxWriteDuration:               s.cfg.maxWriteDuration(),
 		maxSimultaneousWriteConnection: s.cfg.MaxSimultaneousWriteConnection,
 	}
 	actual, loaded := s.sessions.LoadOrStore(key, session)

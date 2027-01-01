@@ -97,3 +97,31 @@ func TestIdleSessionIsClosed(t *testing.T) {
 		return true
 	})
 }
+
+// A server whose configuration only enables mekya used to drop nearly all packets.
+func TestServerDefaults(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	l, err := Listen(context.Background(), ln, Config{})
+	require.NoError(t, err)
+	defer l.Close()
+	c, err := NewClient(context.Background(), func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+	}, Config{URL: "https://" + ln.Addr().String() + "/"})
+	require.NoError(t, err)
+	defer c.Close()
+
+	conn, err := c.Dial(context.Background())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("x"))
+	require.NoError(t, err)
+	accepted, err := l.Accept()
+	require.NoError(t, err)
+	defer accepted.Close()
+	data := make([]byte, 1_000_000)
+	go func() { _, _ = accepted.Write(data) }()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.ReadFull(conn, data)
+	require.NoError(t, err)
+}
