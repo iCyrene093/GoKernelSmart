@@ -43,6 +43,7 @@ const (
 )
 
 type wireguardGoDevice interface {
+	Up() error
 	Close()
 	IpcSet(uapiConf string) error
 	IpcGet() (string, error)
@@ -598,6 +599,18 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 	if err != nil {
 		w.initErr = err
 		return w.initErr
+	}
+	// Start only queues the event that brings the device up, which drops all packets
+	// until then. The first dial would wait a second to send its SYN again. Up sends a
+	// keepalive if there is one, for which it may have to dial the server.
+	up := make(chan error, 1)
+	go func() { up <- wgDevice.Up() }()
+	select {
+	case err = <-up:
+		if err != nil {
+			return E.Cause(err, "bring up WireGuard device") // try again next time
+		}
+	case <-ctx.Done(): // it goes on without the caller
 	}
 
 	w.deviceMutex.Lock()
