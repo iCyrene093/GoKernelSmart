@@ -5,9 +5,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/mihomo/common/net/deadline"
 )
 
 const (
@@ -384,11 +387,17 @@ type ClientPacketConn struct {
 	lastTxNs atomic.Int64
 
 	hsMu      sync.Mutex
-	hsDone    chan struct{}
+	hsDone    chan struct{} // closed when the keys are there
 	dtls      *dtlsLiteClient
 	kaOnce    sync.Once
 	closeOnce sync.Once
 	closeCh   chan struct{}
+
+	// The handshake needs the read deadline of the PacketConn for itself, so the
+	// one of the user only gets there when it is done.
+	deadlineMu   sync.Mutex
+	readDeadline time.Time
+	readTimeout  deadline.PipeDeadline
 }
 
 // WrapClientPacketConnWithConfig returns a zero-dep RFC 7983 client wrapper around conn.
@@ -399,7 +408,10 @@ func WrapClientPacketConnWithConfig(conn net.PacketConn, cfg ClientConfig) *Clie
 		PacketConn: conn,
 		secret:     cfg.STUNSecret,
 		iceUser:    hex.EncodeToString(ub[:4]) + ":" + hex.EncodeToString(ub[4:8]),
+		hsDone:     make(chan struct{}),
 		closeCh:    make(chan struct{}),
+
+		readTimeout: deadline.MakePipeDeadline(),
 	}
 	c.media.init()
 	return c
@@ -498,10 +510,13 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 			}
 		}
 		if c.dtls.done && c.dtls.keys != nil {
-			c.keys.Store(c.dtls.keys)
 			c.peerAddr.Store(addr)
 			c.lastTxNs.Store(time.Now().UnixNano())
-			_ = c.PacketConn.SetReadDeadline(time.Time{})
+			c.deadlineMu.Lock()
+			c.keys.Store(c.dtls.keys)
+			_ = c.PacketConn.SetReadDeadline(c.readDeadline)
+			close(c.hsDone)
+			c.deadlineMu.Unlock()
 			c.kaOnce.Do(func() { go c.keepaliveLoop() })
 			c.hsMu.Unlock()
 			return nil
@@ -528,7 +543,20 @@ func (c *ClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return len(p), nil
 }
 
+// ReadFrom leaves the PacketConn to the handshake until that is done. quic-go reads
+// before it writes the first packet, and would take the replies to the handshake away.
 func (c *ClientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case <-c.hsDone:
+	default:
+		select {
+		case <-c.hsDone:
+		case <-c.closeCh:
+			return 0, nil, net.ErrClosed
+		case <-c.readTimeout.Wait():
+			return 0, nil, os.ErrDeadlineExceeded
+		}
+	}
 	var buf [2048]byte
 	for {
 		n, addr, err := c.PacketConn.ReadFrom(buf[:])
@@ -555,6 +583,24 @@ func (c *ClientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return nDec, addr, nil
 		}
 	}
+}
+
+func (c *ClientPacketConn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	c.readDeadline = t
+	if c.keys.Load() == nil {
+		c.readTimeout.Set(t)
+		return nil
+	}
+	return c.PacketConn.SetReadDeadline(t)
+}
+
+func (c *ClientPacketConn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.PacketConn.SetWriteDeadline(t)
 }
 
 func (c *ClientPacketConn) Close() error {

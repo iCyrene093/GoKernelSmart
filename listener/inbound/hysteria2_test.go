@@ -132,6 +132,21 @@ func TestInboundHysteria2_Gecko(t *testing.T) {
 	testInboundHysteria2TLS(t, inboundOptions, outboundOptions)
 }
 
+func TestInboundHysteria2_WebRTC(t *testing.T) {
+	inboundOptions := inbound.Hysteria2Option{
+		Certificate:  tlsCertificate,
+		PrivateKey:   tlsPrivateKey,
+		Obfs:         "webrtc",
+		ObfsPassword: userUUID,
+	}
+	outboundOptions := outbound.Hysteria2Option{
+		Fingerprint:  tlsFingerprint,
+		Obfs:         "webrtc",
+		ObfsPassword: userUUID,
+	}
+	testInboundHysteria2TLS(t, inboundOptions, outboundOptions)
+}
+
 func TestInboundHysteria2_Brutal(t *testing.T) {
 	inboundOptions := inbound.Hysteria2Option{
 		Certificate: tlsCertificate,
