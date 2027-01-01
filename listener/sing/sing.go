@@ -32,6 +32,9 @@ import (
 const UDPTimeout = 5 * time.Minute
 const ICMPTimeout = 10 * time.Second
 
+// muxWritePatience comes on top of the ten seconds that yamux lets a write block.
+const muxWritePatience = 50 * time.Second
+
 type ListenerConfig struct {
 	Tunnel     C.Tunnel
 	Type       C.Type
@@ -106,6 +109,8 @@ func (h *ListenerHandler) IsSpecialFqdn(fqdn string) bool {
 func (h *ListenerHandler) ParseSpecialFqdn(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
 	switch metadata.Destination.Fqdn {
 	case mux.Destination.Fqdn:
+		// for yamux, which would end the session of a client that is out of reach for a moment
+		conn = N.NewPatientWriteConn(conn, muxWritePatience)
 		return h.muxService.NewConnection(ctx, conn, UpstreamMetadata(metadata))
 	case vmess.MuxDestination.Fqdn:
 		return vmess.HandleMuxConnection(ctx, conn, metadata, h)

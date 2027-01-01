@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 )
@@ -31,4 +32,15 @@ func (d peerTimeoutDialer) DialContext(ctx context.Context, network, address str
 		return nil, err
 	}
 	return d.watch.watchMuxConn(c), nil
+}
+
+// patientDialer is for yamux, see N.PatientWriteConn.
+type patientDialer struct{ C.Dialer }
+
+func (d patientDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	c, err := d.Dialer.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return N.NewPatientWriteConn(c, sharedPeerTimeout-10*time.Second), nil
 }

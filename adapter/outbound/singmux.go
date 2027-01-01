@@ -114,8 +114,12 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 	}
 
 	client, err := newSharedClient(func(watch *pathWatch) (*mux.Client, error) {
+		var dialer C.Dialer = peerTimeoutDialer{proxydialer.New(proxy, option.Statistic), watch}
+		if option.Protocol == "yamux" {
+			dialer = patientDialer{dialer}
+		}
 		return mux.NewClient(mux.Options{
-			Dialer:         proxydialer.NewSingDialer(peerTimeoutDialer{proxydialer.New(proxy, option.Statistic), watch}),
+			Dialer:         proxydialer.NewSingDialer(dialer),
 			Logger:         log.SingLogger,
 			Protocol:       option.Protocol,
 			MaxConnections: option.MaxConnections,
