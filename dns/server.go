@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -17,11 +18,17 @@ import (
 )
 
 var (
-	address string
-	server  = &Server{}
+	serverMu sync.Mutex // for address, server and its fields
+	address  string
+	server   = &Server{}
 
 	dnsDefaultTTL uint32 = 600
 )
+
+// listenRetryDelays are the waits before trying to listen again, the last one repeats. The
+// address may only appear later, at boot for example, or another DNS server still has the
+// port. Nobody could resolve anything until the next reload otherwise.
+var listenRetryDelays = []time.Duration{5 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute}
 
 type Server struct {
 	service   atomic.TypedValue[resolver.Service]
@@ -120,6 +127,8 @@ func (s *Server) close() {
 }
 
 func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
+	serverMu.Lock()
+	defer serverMu.Unlock()
 	if addr == address && service != nil && !server.failed {
 		server.SetService(service)
 		return
@@ -148,36 +157,61 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 	address = addr
 	server = &Server{}
 	server.SetService(service)
+	server.listen(addr, lc, 0)
+}
 
-	// Listen here and not in the goroutines, or a reload that comes before they
-	// did can't close what they open.
-	p, err := lc.ListenPacket(context.Background(), "udp", addr)
-	if err != nil {
-		log.Errorln("Start DNS server(UDP) error: %s", err.Error())
-		server.failed = true
-	} else {
-		if err := sockopt.UDPReuseaddr(p); err != nil {
-			log.Warnln("Failed to Reuse UDP Address: %s", err)
-		}
+// listen opens what isn't open yet. It doesn't do that in the goroutines, or a reload that
+// comes before they did can't close what they open.
+func (s *Server) listen(addr string, lc C.InboundListenConfig, attempt int) {
+	s.failed = false
 
-		log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
-		server.udpServer = &D.Server{
-			Addr:           addr,
-			PacketConn:     p,
-			Handler:        server.UDPHandler(),
-			UDPSize:        udpReadSize,
-			DecorateReader: newUDPReader,
+	if s.udpServer == nil {
+		p, err := lc.ListenPacket(context.Background(), "udp", addr)
+		if err != nil {
+			log.Errorln("Start DNS server(UDP) error: %s", err.Error())
+			s.failed = true
+		} else {
+			if err := sockopt.UDPReuseaddr(p); err != nil {
+				log.Warnln("Failed to Reuse UDP Address: %s", err)
+			}
+
+			log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
+			s.udpServer = &D.Server{
+				Addr:           addr,
+				PacketConn:     p,
+				Handler:        s.UDPHandler(),
+				UDPSize:        udpReadSize,
+				DecorateReader: newUDPReader,
+			}
+			go s.udpServer.ActivateAndServe()
 		}
-		go server.udpServer.ActivateAndServe()
 	}
 
-	l, err := lc.Listen(context.Background(), "tcp", addr)
-	if err != nil {
-		log.Errorln("Start DNS server(TCP) error: %s", err.Error())
-		server.failed = true
-	} else {
-		log.Infoln("DNS server(TCP) listening at: %s", l.Addr().String())
-		server.tcpServer = &D.Server{Addr: addr, Listener: l, Handler: server.TCPHandler()}
-		go server.tcpServer.ActivateAndServe()
+	if s.tcpServer == nil {
+		l, err := lc.Listen(context.Background(), "tcp", addr)
+		if err != nil {
+			log.Errorln("Start DNS server(TCP) error: %s", err.Error())
+			s.failed = true
+		} else {
+			log.Infoln("DNS server(TCP) listening at: %s", l.Addr().String())
+			s.tcpServer = &D.Server{Addr: addr, Listener: l, Handler: s.TCPHandler()}
+			go s.tcpServer.ActivateAndServe()
+		}
 	}
+
+	if !s.failed {
+		return
+	}
+	if attempt >= len(listenRetryDelays) {
+		attempt = len(listenRetryDelays) - 1
+	}
+	delay := listenRetryDelays[attempt]
+	log.Warnln("Will try to start the DNS server again in %s", delay)
+	time.AfterFunc(delay, func() {
+		serverMu.Lock()
+		defer serverMu.Unlock()
+		if server == s { // not replaced since
+			s.listen(addr, lc, attempt+1)
+		}
+	})
 }
