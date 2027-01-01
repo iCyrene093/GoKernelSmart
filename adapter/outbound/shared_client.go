@@ -31,6 +31,8 @@ const (
 	minMaxStreams = 50
 	// maxDialAttempts is how many clients a dial tries that find theirs full.
 	maxDialAttempts = 4
+	// refusedPause is how far apart streams that wait at the same time get refused.
+	refusedPause = 100 * time.Millisecond
 	// overrunTimeout is how long a dial whose context is done, or the end of a stream, may
 	// take before it goes on in the background.
 	overrunTimeout = 200 * time.Millisecond
@@ -198,23 +200,43 @@ func (s *sharedClient[T]) replaceFull(limit int) error {
 	return nil
 }
 
-// limited is called when the peer allowed no more streams on the client, and tells whether
-// another client may do better.
+// limited is release for a stream that the peer refused since there were too many on the
+// client. It tells whether another client may do better.
 func (s *sharedClient[T]) limited(lease *clientLease[T]) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	limit := lease.refs - 1 // without the refused one
-	if s.closed || limit == 0 {
-		return false
+	// Many can be refused at the same time. One that was must not count for the next, or the
+	// limit looks higher than it is, and later streams wait for their refusal again.
+	last := s.releaseLocked(lease)
+	limit := lease.refs
+	again := !s.closed && limit > 0
+	if again {
+		if limit >= minMaxStreams && (s.maxStreams == 0 || limit < s.maxStreams) {
+			s.maxStreams = limit
+		}
+		if s.current == lease {
+			again = s.replaceFull(limit) == nil
+		} else if limit < lease.limit {
+			lease.limit = limit
+		}
 	}
-	if limit >= minMaxStreams && (s.maxStreams == 0 || limit < s.maxStreams) {
-		s.maxStreams = limit
+	s.mu.Unlock()
+	if last {
+		_ = s.close(lease.client)
 	}
-	return s.current != lease || s.replaceFull(limit) == nil
+	return again
 }
 
 func (s *sharedClient[T]) release(lease *clientLease[T]) {
 	s.mu.Lock()
+	last := s.releaseLocked(lease)
+	s.mu.Unlock()
+	if last {
+		_ = s.close(lease.client)
+	}
+}
+
+// releaseLocked tells whether the client must be closed.
+func (s *sharedClient[T]) releaseLocked(lease *clientLease[T]) bool {
 	lease.refs--
 	_, retired := s.retired[lease]
 	_, full := s.full[lease]
@@ -223,10 +245,7 @@ func (s *sharedClient[T]) release(lease *clientLease[T]) {
 		delete(s.retired, lease)
 		delete(s.full, lease)
 	}
-	s.mu.Unlock()
-	if last {
-		_ = s.close(lease.client)
-	}
+	return last
 }
 
 func (s *sharedClient[T]) Close() error {
@@ -327,10 +346,17 @@ func openLeased[T any, S io.Closer](ctx context.Context, s *sharedClient[T], pac
 		if stream, err = open(lease.client); err == nil {
 			return stream, lease, nil
 		}
-		again := attempt < maxDialAttempts && ctx.Err() == nil && isStreamLimit(err) && s.limited(lease)
-		s.release(lease)
-		if !again {
+		if attempt == maxDialAttempts || ctx.Err() != nil || !isStreamLimit(err) {
+			s.release(lease)
 			return stream, nil, err
+		}
+		if !s.limited(lease) {
+			return stream, nil, err
+		}
+		if errors.Is(err, N.ErrStreamLimit) {
+			// It waited for a stream, and maybe others with it. The limit is only known
+			// when they were refused as well, and a part of them would wait again before.
+			time.Sleep(refusedPause)
 		}
 	}
 }

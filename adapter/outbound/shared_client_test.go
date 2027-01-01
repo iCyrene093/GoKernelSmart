@@ -522,3 +522,49 @@ func TestSharedClientLowStreamLimit(t *testing.T) {
 	require.Len(t, *clients, 2)
 	require.Zero(t, s.maxStreams)
 }
+
+// Streams refused at the same time counted for each other, so that the limit looked higher
+// than it is and later streams had to wait for their refusal as well.
+func TestSharedClientStreamLimitBurst(t *testing.T) {
+	t.Parallel()
+	const limit, count = 100, 1000
+	s, _ := newTestSharedClient(t)
+	var mu sync.Mutex
+	open, refused := map[*testClient]int{}, 0
+	dial := func() error {
+		_, err := s.Dial(context.Background(), func(c *testClient) (net.Conn, error) {
+			mu.Lock()
+			if open[c] < limit {
+				open[c]++
+				mu.Unlock()
+				conn, _ := net.Pipe()
+				return conn, nil
+			}
+			refused++
+			mu.Unlock()
+			time.Sleep(50 * time.Millisecond)
+			return nil, N.ErrStreamLimit
+		})
+		return err
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, count)
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- dial()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.Equal(t, count-limit, refused, "each only once")
+	require.Equal(t, limit, s.maxStreams)
+	for i := 0; i < limit+1; i++ {
+		require.NoError(t, dial())
+	}
+	require.Equal(t, count-limit, refused)
+}
