@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/httputils"
@@ -125,17 +126,50 @@ func newRoundTripper(dial DialFunc, h2PoolSize int) http.RoundTripper {
 		},
 		DisableCompression: true,
 	}
-	rt.h2 = newH2RoundTripper(h2PoolSize, func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return rt.dialOrGetTLSWithExpectedALPN(ctx, addr, true)
+	rt.h2 = newH2RoundTripper(h2PoolSize, func() dialTLSContextFunc {
+		return new(sharedDial).wrap(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return rt.dialOrGetTLSWithExpectedALPN(ctx, addr, true)
+		})
 	})
 	return rt
+}
+
+type dialTLSContextFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// errSharedDial tells a request to try again, another connection is there now.
+var errSharedDial = errors.New("mekya: another connection was made meanwhile, try again")
+
+// sharedDial lets the requests of one http.Transport wait for the same dial. The transport
+// starts one for each request that finds no connection, and doesn't know that many of them
+// can share one.
+type sharedDial struct {
+	mu    sync.Mutex
+	err   error // of the last dial
+	ended time.Time
+}
+
+func (d *sharedDial) wrap(dial dialTLSContextFunc) dialTLSContextFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		begin := time.Now()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if begin.Before(d.ended) {
+			if d.err != nil {
+				return nil, d.err
+			}
+			return nil, errSharedDial
+		}
+		conn, err := dial(ctx, network, addr)
+		d.err, d.ended = err, time.Now()
+		return conn, err
+	}
 }
 
 // maxH2PoolSize keeps a wrong size, which may come from a subscription, from using
 // up the memory.
 const maxH2PoolSize = 256
 
-func newH2RoundTripper(h2PoolSize int, dialTLSContext func(context.Context, string, string) (net.Conn, error)) http.RoundTripper {
+func newH2RoundTripper(h2PoolSize int, newDial func() dialTLSContextFunc) http.RoundTripper {
 	newTransport := func() http.RoundTripper {
 		protocols := new(http.Protocols)
 		// use h2c mode to disallow the net/http fallback to http1.1
@@ -145,7 +179,7 @@ func newH2RoundTripper(h2PoolSize int, dialTLSContext func(context.Context, stri
 		// see: https://github.com/golang/go/issues/79293#issuecomment-4426393534
 		protocols.SetUnencryptedHTTP2(true)
 		return &http.Transport{
-			DialTLSContext:     dialTLSContext,
+			DialTLSContext:     newDial(),
 			DisableCompression: true,
 			Protocols:          protocols,
 			// without pings, sessions keep using a connection whose path has died
@@ -174,8 +208,6 @@ type alpnAwareRoundTripper struct {
 	mu            sync.Mutex
 	connectWithH1 map[string]bool
 	pendingConn   map[pendingConnKey]*pendingConn
-	dialErr       error // of the last failed dial, which ended at dialErrAt
-	dialErrAt     time.Time
 
 	dial DialFunc
 	h1   http.RoundTripper
@@ -192,7 +224,7 @@ func (r *alpnAwareRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		return nil, fmt.Errorf("mekya: unsupported url scheme %q", req.URL.Scheme)
 	}
 	addr := roundTripAddr(req)
-	for retry := 0; retry < 5; retry++ {
+	for retry := 0; retry < 5; {
 		var rt http.RoundTripper
 		if r.shouldConnectWithH1(addr) {
 			rt = r.h1
@@ -200,10 +232,13 @@ func (r *alpnAwareRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 			rt = r.h2
 		}
 		resp, err := rt.RoundTrip(req)
-		if errors.Is(err, errUnexpectedALPN) {
-			continue
+		switch {
+		case errors.Is(err, errUnexpectedALPN):
+			retry++
+		case errors.Is(err, errSharedDial) && req.Context().Err() == nil:
+		default:
+			return resp, err
 		}
-		return resp, err
 	}
 	return nil, errUnexpectedALPNTooMany
 }
@@ -229,34 +264,31 @@ func (r *alpnAwareRoundTripper) shouldConnectWithH1(addr string) bool {
 }
 
 func (r *alpnAwareRoundTripper) dialOrGetTLSWithExpectedALPN(ctx context.Context, addr string, expectedH2 bool) (net.Conn, error) {
-	begin := time.Now()
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.pendingConn == nil {
-		return nil, net.ErrClosed
-	}
-	if begin.Before(r.dialErrAt) { // that dial failed for all who waited for it
-		return nil, r.dialErr
-	}
-	if r.connectWithH1[addr] == expectedH2 {
-		return nil, errUnexpectedALPN
-	}
-	if conn := r.getPendingConnLocked(addr, expectedH2); conn != nil {
-		return conn, nil
+	conn, err := r.beforeDialLocked(addr, expectedH2)
+	r.mu.Unlock()
+	if conn != nil || err != nil {
+		return conn, err
 	}
 
 	// http.Transport doesn't cancel a dial along with its request, so a server
-	// that never answers the handshake would hold the lock forever.
+	// that never answers the handshake would keep it forever. Don't hold the lock: a
+	// handshake takes a few round trips, and the other connections need some too.
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-	conn, err := r.dial(dialCtx)
+	conn, err = r.dial(dialCtx)
 	cancel()
 	if err != nil {
-		r.dialErr, r.dialErrAt = err, time.Now()
 		return nil, err
 	}
 	tlsState := tlsC.GetTLSConnectionState(conn)
 	protocolIsH2 := tlsState.NegotiatedProtocol == http2NextProtoTLS
 
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pendingConn == nil {
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
 	if !tlsState.HandshakeComplete || protocolIsH2 == expectedH2 {
 		return conn, nil
 	}
@@ -264,6 +296,17 @@ func (r *alpnAwareRoundTripper) dialOrGetTLSWithExpectedALPN(ctx context.Context
 	r.putPendingConnLocked(addr, protocolIsH2, conn)
 	r.connectWithH1[addr] = !protocolIsH2
 	return nil, errUnexpectedALPN
+}
+
+// beforeDialLocked returns neither a connection nor an error if a dial is needed.
+func (r *alpnAwareRoundTripper) beforeDialLocked(addr string, expectedH2 bool) (net.Conn, error) {
+	if r.pendingConn == nil {
+		return nil, net.ErrClosed
+	}
+	if r.connectWithH1[addr] == expectedH2 {
+		return nil, errUnexpectedALPN
+	}
+	return r.getPendingConnLocked(addr, expectedH2), nil
 }
 
 func (r *alpnAwareRoundTripper) getPendingConnLocked(addr string, h2 bool) net.Conn {
@@ -444,6 +487,8 @@ type requestClientSession struct {
 	currentPollingInterval int
 	maxRequestSize         int
 	maxWriteDelay          int
+	inFlight               atomic.Int64 // requests
+	waiting                atomic.Int64 // those that wait for a connection
 	writerChan             chan []byte
 	readerChan             chan []byte
 	nextWrite              []byte
@@ -473,7 +518,7 @@ func (s *requestClientSession) runOnce() {
 			default:
 			}
 		}
-		waitTimer.Reset(time.Duration(s.maxWriteDelay) * time.Millisecond)
+		waitTimer.Reset(s.writeDelay())
 		if !s.writePacket(requestBody, s.nextWrite) {
 			return
 		}
@@ -496,7 +541,7 @@ copyFromChan:
 					default:
 					}
 				}
-				waitTimer.Reset(time.Duration(s.maxWriteDelay) * time.Millisecond)
+				waitTimer.Reset(s.writeDelay())
 			}
 			if !s.writePacket(requestBody, packet) {
 				break copyFromChan
@@ -504,7 +549,31 @@ copyFromChan:
 		}
 	}
 
-	go s.roundTrip(requestBody.Bytes())
+	s.inFlight.Add(1)
+	go func() {
+		defer s.inFlight.Add(-1)
+		s.roundTrip(requestBody.Bytes())
+	}()
+}
+
+const (
+	defaultMaxWriteDelay = 80 * time.Millisecond
+	maxWaiting           = 16
+	maxInFlight          = 256
+)
+
+// writeDelay is how long a request waits for more packets after the first. The server
+// keeps each one for seconds, as it may have something to send. With a request for every
+// packet, thousands would wait for a connection on a path with some latency, and the
+// retransmissions would make it ever more.
+func (s *requestClientSession) writeDelay() time.Duration {
+	if s.maxWriteDelay > 0 {
+		return time.Duration(s.maxWriteDelay) * time.Millisecond
+	}
+	if s.waiting.Load() < maxWaiting && s.inFlight.Load() < maxInFlight {
+		return 0
+	}
+	return defaultMaxWriteDelay
 }
 
 func (s *requestClientSession) writePacket(requestBody *bytes.Buffer, packet []byte) bool {
@@ -520,8 +589,13 @@ func (s *requestClientSession) writePacket(requestBody *bytes.Buffer, packet []b
 }
 
 func (s *requestClientSession) roundTrip(body []byte) {
+	s.waiting.Add(1)
+	var once sync.Once
+	gotConn := func() { once.Do(func() { s.waiting.Add(-1) }) }
+	defer gotConn()
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
+			gotConn()
 			if info.Conn != nil {
 				s.setUnderlyingAddr(info.Conn)
 			}
@@ -534,6 +608,7 @@ func (s *requestClientSession) roundTrip(body []byte) {
 	}
 	req.Header.Set("X-Session-ID", base64.RawURLEncoding.EncodeToString(s.sessionID))
 	resp, err := s.rt.RoundTrip(req)
+	gotConn()
 	if err != nil {
 		return
 	}

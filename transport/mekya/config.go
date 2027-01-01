@@ -41,3 +41,12 @@ func (c Config) packetWritingBuffer() int {
 	}
 	return c.PacketWritingBuffer
 }
+
+// maxSimultaneousWriteConnection must not be unlimited: every packet of the client can be
+// a request, each lasts for maxWriteDuration, and HTTP/2 allows 250 on a connection.
+func (c Config) maxSimultaneousWriteConnection() int {
+	if c.MaxSimultaneousWriteConnection <= 0 {
+		return 128
+	}
+	return c.MaxSimultaneousWriteConnection
+}

@@ -158,7 +158,7 @@ func (s *server) getSession(_ context.Context, sessionID []byte, remoteAddr *net
 		readerChan:                     make(chan []byte, 256),
 		maxWriteSize:                   s.cfg.MaxWriteSize,
 		maxWriteDuration:               s.cfg.maxWriteDuration(),
-		maxSimultaneousWriteConnection: s.cfg.MaxSimultaneousWriteConnection,
+		maxSimultaneousWriteConnection: s.cfg.maxSimultaneousWriteConnection(),
 	}
 	actual, loaded := s.sessions.LoadOrStore(key, session)
 	if loaded {
