@@ -16,6 +16,9 @@ import (
 // others in it are dropped too.
 const staleTimeout = 3 * time.Second
 
+// closeTimeout is how long the end of a request may take to be written.
+const closeTimeout = 5 * time.Second
+
 type Pool struct {
 	pool *pool.Pool[*Snell]
 
@@ -148,6 +151,8 @@ func (pc *PoolConn) closeWrite() (bool, error) {
 
 func (pc *PoolConn) Close() error {
 	pc.closeOnce.Do(func() {
+		// On a dead path the zero chunk would wait behind what couldn't be sent before.
+		_ = pc.Snell.SetWriteDeadline(time.Now().Add(closeTimeout))
 		reusable, err := pc.closeWrite()
 		if err != nil {
 			pc.closeErr = err
@@ -164,7 +169,7 @@ func (pc *PoolConn) Close() error {
 		}
 		// mihomo use SetReadDeadline to break bidirectional copy between client and server.
 		// reset it before reuse connection to avoid io timeout error.
-		_ = pc.Snell.Conn.SetReadDeadline(time.Time{})
+		_ = pc.Snell.Conn.SetDeadline(time.Time{})
 		pc.Snell.reply = false
 		pc.pool.put(pc.Snell)
 	})

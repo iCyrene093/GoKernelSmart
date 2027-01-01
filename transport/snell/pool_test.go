@@ -341,3 +341,30 @@ func (zeroChunkConn) SetReadDeadline(time.Time) error {
 func (zeroChunkConn) SetWriteDeadline(time.Time) error {
 	return nil
 }
+
+// On a dead path, writes block once the buffers are full.
+func TestPoolConnCloseOnDeadPath(t *testing.T) {
+	t.Parallel()
+	ours, theirs := net.Pipe()
+	defer theirs.Close()
+	conn := &PoolConn{Snell: &Snell{Conn: ours}, pool: NewPool(nil)}
+	conn.MarkReusable()
+	written := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("x"))
+		written <- err
+	}()
+	closed := make(chan struct{})
+	go func() {
+		_ = conn.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * closeTimeout):
+		t.Fatal("Close is stuck")
+	}
+	if err := <-written; err == nil {
+		t.Fatal("Close should end the write")
+	}
+}
