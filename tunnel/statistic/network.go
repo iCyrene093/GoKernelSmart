@@ -21,7 +21,17 @@ const (
 	addressGrace = 3 * time.Second
 	// offlineGrace is how long addressGrace stays the interval while there is no network.
 	offlineGrace = time.Minute
+	// sleepInterval is how often it is checked that this host didn't sleep.
+	sleepInterval = time.Second
+	// minSleep is less than what servers forget silent connections after.
+	minSleep = 15 * time.Second
 )
+
+// slept tells whether this host slept or this process was suspended between two times that
+// are not far from each other. The monotonic clock only advances during the latter.
+func slept(last, now time.Time) bool {
+	return now.Sub(last) >= minSleep || now.Round(0).Sub(last.Round(0)) >= minSleep
+}
 
 // lostAddrs tracks addresses that this host had and doesn't have anymore.
 type lostAddrs struct {
@@ -144,20 +154,33 @@ func (m *Manager) watchNetwork() {
 	var addrs lostAddrs
 	timer := time.NewTimer(time.Second) // know the addresses before they change
 	defer timer.Stop()
+	ticker := time.NewTicker(sleepInterval)
+	defer ticker.Stop()
+	awake := time.Now()
 	for {
 		notified := false
 		select {
 		case <-timer.C:
 		case <-changed:
 			notified = true
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
+		case <-ticker.C:
+			now := time.Now()
+			if !slept(awake, now) {
+				awake = now
+				continue
+			}
+			log.Infoln("[Network] this host slept, new connections don't share old ones")
+			iface.NotifyWake()
+			resolver.ResetConnection()
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
 			}
 		}
 		timer.Reset(m.checkNetwork(&addrs, notified))
+		awake = time.Now() // it can take a while
 	}
 }
 

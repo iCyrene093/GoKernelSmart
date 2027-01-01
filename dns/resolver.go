@@ -603,14 +603,14 @@ func (r *Resolver) Invalid() bool {
 // cannot reuse a split DNS answer or join an old query.
 func (r *Resolver) checkNetwork() {
 	r.networkMu.RLock()
-	current := r.network.Equal(iface.LastChange())
+	current := r.network.Equal(iface.LastNetworkChange())
 	r.networkMu.RUnlock()
 	if current {
 		return
 	}
 	r.networkMu.Lock()
 	defer r.networkMu.Unlock()
-	if network := iface.LastChange(); !r.network.Equal(network) {
+	if network := iface.LastNetworkChange(); !r.network.Equal(network) {
 		r.network = network
 		r.generation++
 		r.group.Reset()

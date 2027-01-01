@@ -74,3 +74,11 @@ func TestLocalAddrWrappedPacketConn(t *testing.T) {
 	require.Equal(t, localAddr(raw), localAddr(N.NewCustomAddr("outer", "id", wrapped)))
 	require.False(t, localAddr(N.NewCustomAddr("proxy", "id", nil)).IsValid())
 }
+
+func TestSlept(t *testing.T) {
+	last := time.Now()
+	require.False(t, slept(last, last.Add(time.Second)))
+	require.True(t, slept(last, last.Add(time.Minute)))
+	require.True(t, slept(last, last.Round(0).Add(time.Minute)), "the monotonic clock stood still")
+	require.False(t, slept(last, last.Round(0).Add(-time.Hour)), "the wall clock was set back")
+}

@@ -9,6 +9,7 @@ import (
 
 var (
 	lastChange     atomic.Pointer[time.Time]
+	lastWake       atomic.Pointer[time.Time]
 	changeListener atomic.Pointer[func()]
 )
 
@@ -21,9 +22,28 @@ func NotifyChange() {
 	}
 }
 
-// LastChange returns when NotifyChange was called last, or the zero time.
+// NotifyWake is called after this host slept for a while.
+func NotifyWake() {
+	now := time.Now()
+	lastWake.Store(&now)
+}
+
+// LastNetworkChange returns when NotifyChange was called last, or the zero time.
+func LastNetworkChange() time.Time { return load(&lastChange) }
+
+// LastChange returns since when connections may be dead without a sign of it, or the zero
+// time: the network may have changed, or this host slept, which servers and NATs take for a
+// connection that is gone. Our timers stand still meanwhile.
 func LastChange() time.Time {
-	if at := lastChange.Load(); at != nil {
+	change, wake := load(&lastChange), load(&lastWake)
+	if wake.After(change) {
+		return wake
+	}
+	return change
+}
+
+func load(p *atomic.Pointer[time.Time]) time.Time {
+	if at := p.Load(); at != nil {
 		return *at
 	}
 	return time.Time{}

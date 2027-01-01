@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/clock"
+	"github.com/metacubex/mihomo/component/iface"
 
 	M "github.com/metacubex/sing/common/metadata"
 	N "github.com/metacubex/sing/common/network"
@@ -34,6 +35,7 @@ type renewingConn struct {
 	waiting  atomic.Bool  // for an answer
 	renewAt  atomic.Int64 // in unix nanoseconds
 	renewing atomic.Bool
+	network  atomic.Int64 // the last change of the network before the socket, in unix nanoseconds
 
 	mu          sync.Mutex
 	conn        net.Conn
@@ -44,7 +46,9 @@ type renewingConn struct {
 }
 
 func newRenewingConn(conn net.Conn, minSize int, dial func(ctx context.Context) (net.Conn, error)) *renewingConn {
-	return &renewingConn{conn: conn, minSize: minSize, dial: dial}
+	c := &renewingConn{conn: conn, minSize: minSize, dial: dial}
+	c.network.Store(iface.LastChange().UnixNano())
+	return c
 }
 
 // enable starts it. The peer must be able to recognize the client from here on.
@@ -88,6 +92,16 @@ func (c *renewingConn) Write(b []byte) (int, error) {
 }
 
 func (c *renewingConn) sent(now time.Time) {
+	// A socket may be bound to an interface that isn't connected anymore.
+	if change := iface.LastChange().UnixNano(); change != c.network.Load() && c.renewing.CompareAndSwap(false, true) {
+		c.network.Store(change)
+		go func() {
+			defer c.renewing.Store(false)
+			c.renew(renewAfter)
+		}()
+		c.waiting.Store(true)
+		return
+	}
 	if !c.waiting.Load() {
 		c.mu.Lock()
 		c.interval = renewAfter
@@ -99,12 +113,19 @@ func (c *renewingConn) sent(now time.Time) {
 	if now.UnixNano() >= c.renewAt.Load() && c.renewing.CompareAndSwap(false, true) {
 		go func() {
 			defer c.renewing.Store(false)
-			c.renew()
+			c.mu.Lock()
+			next := 3 * c.interval
+			c.mu.Unlock()
+			if next > renewMaxInterval {
+				next = renewMaxInterval
+			}
+			c.renew(next)
 		}()
 	}
 }
 
-func (c *renewingConn) renew() {
+// renew gets a new socket, and the next one after next without an answer.
+func (c *renewingConn) renew(next time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), renewDialTimeout)
 	defer cancel()
 	conn, err := c.dial(ctx)
@@ -122,9 +143,7 @@ func (c *renewingConn) renew() {
 	setUDPBuffers(conn, c.readBuffer, c.writeBuffer)
 	old := c.conn
 	c.conn = conn
-	if c.interval *= 3; c.interval > renewMaxInterval {
-		c.interval = renewMaxInterval
-	}
+	c.interval = next
 	c.renewAt.Store(clock.Now().Add(c.interval).UnixNano())
 	c.mu.Unlock()
 	_ = old.Close()

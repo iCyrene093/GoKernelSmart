@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/iface"
+
 	M "github.com/metacubex/sing/common/metadata"
 	"github.com/stretchr/testify/require"
 )
@@ -79,11 +81,26 @@ func TestRenewingConn(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "again", <-received, "the reader goes on")
 
+	iface.NotifyChange()
+	second := c.current()
+	write("keepalive")
+	require.Same(t, second, c.current())
+	write("0123456789")
+	require.Eventually(t, func() bool { return c.current() != second }, 5*time.Second, 10*time.Millisecond, "the network changed")
+	require.Equal(t, 3, dials)
+	third := c.current()
+	write("0123456789")
+	require.Same(t, third, c.current())
+	overdue()
+	write("0123456789")
+	require.Eventually(t, func() bool { return c.current() != third }, 5*time.Second, 10*time.Millisecond, "still no answer")
+	require.Equal(t, 4, dials)
+
 	require.NoError(t, c.Close())
 	_, open := <-received
 	require.False(t, open)
-	c.renew()
-	require.Equal(t, 3, dials)
+	c.renew(renewAfter)
+	require.Equal(t, 5, dials)
 	require.ErrorIs(t, func() error { _, err := c.Write([]byte("x")); return err }(), net.ErrClosed)
 }
 
