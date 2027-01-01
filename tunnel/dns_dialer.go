@@ -8,8 +8,10 @@ import (
 	"net"
 	"strings"
 
+	"github.com/metacubex/mihomo/common/contextutils"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/proxydialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel/statistic"
@@ -95,7 +97,9 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
 			metadata.Host = "" // clear host to avoid double resolve in proxy
 		}
 
-		conn, err := proxyAdapter.DialContext(ctx, metadata)
+		dialCtx, cancel := contextutils.WithPatience(ctx, proxydialer.DialPatience)
+		defer cancel()
+		conn, err := proxyAdapter.DialContext(dialCtx, metadata)
 		if err != nil {
 			logMetadataErr(metadata, rule, proxyAdapter, err)
 			return nil, err
@@ -114,7 +118,9 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
 			return nil, fmt.Errorf("proxy adapter [%s] UDP is not supported", proxyAdapter.Name())
 		}
 
-		packetConn, err := proxyAdapter.ListenPacketContext(ctx, metadata)
+		dialCtx, cancel := contextutils.WithPatience(ctx, proxydialer.DialPatience)
+		defer cancel()
+		packetConn, err := proxyAdapter.ListenPacketContext(dialCtx, metadata)
 		if err != nil {
 			logMetadataErr(metadata, rule, proxyAdapter, err)
 			return nil, err
@@ -176,7 +182,9 @@ func (d *DNSDialer) ListenPacket(ctx context.Context, network, addr string) (net
 		return nil, fmt.Errorf("proxy adapter [%s] UDP is not supported", proxyAdapter.Name())
 	}
 
-	packetConn, err := proxyAdapter.ListenPacketContext(ctx, metadata)
+	dialCtx, cancel := contextutils.WithPatience(ctx, proxydialer.DialPatience)
+	defer cancel()
+	packetConn, err := proxyAdapter.ListenPacketContext(dialCtx, metadata)
 	if err != nil {
 		logMetadataErr(metadata, rule, proxyAdapter, err)
 		return nil, err
@@ -185,5 +193,5 @@ func (d *DNSDialer) ListenPacket(ctx context.Context, network, addr string) (net
 
 	packetConn = statistic.NewUDPTracker(packetConn, statistic.DefaultManager, metadata, rule, 0, 0, false)
 
-	return packetConn, nil
+	return proxydialer.NewPacketConn(packetConn), nil // for QUIC
 }
