@@ -17,10 +17,15 @@ import (
 	M "github.com/metacubex/sing/common/metadata"
 )
 
-// yamuxMaxStreams stays below the 1000 streams that a server with the yamux of this kernel takes
-// on a connection. It resets the ones beyond, and the client doesn't tell them from streams
-// whose destination can't be reached. Some of those that ended may still count for the server.
-const yamuxMaxStreams = 800
+// A server takes only so many streams on a connection: 250 with h2mux, and 1000 with the yamux of
+// this kernel. Yamux resets the ones beyond, and the client doesn't tell them from streams whose
+// destination can't be reached. H2mux lets them wait until others end, and while it looks for a
+// connection with room it doesn't count those that are just being opened. So stay below, also
+// because some of those that ended may still count for the server.
+const (
+	h2muxMaxStreams = 200
+	yamuxMaxStreams = 800
+)
 
 type SingMux struct {
 	ProxyAdapter
@@ -124,15 +129,18 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 		timeout = 24 * time.Hour
 	}
 
-	maxStreams := 0 // on all connections of a client
-	if option.Protocol == "yamux" {
-		switch {
-		case option.BrutalOpts.Enabled: // has a single connection
-			maxStreams = yamuxMaxStreams
-		case option.MaxConnections > 0:
-			maxStreams = yamuxMaxStreams * option.MaxConnections
-		case option.MaxStreams > yamuxMaxStreams:
-			option.MaxStreams = yamuxMaxStreams
+	connStreams := 0
+	switch option.Protocol {
+	case "", "h2mux":
+		connStreams = h2muxMaxStreams
+	case "yamux":
+		connStreams = yamuxMaxStreams
+	}
+	maxStreams := connStreams       // on all connections of a client
+	if !option.BrutalOpts.Enabled { // that has a single connection
+		maxStreams *= option.MaxConnections
+		if connStreams > 0 && option.MaxStreams > connStreams {
+			option.MaxStreams = connStreams
 		}
 	}
 

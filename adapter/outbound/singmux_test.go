@@ -108,30 +108,34 @@ func (p *muxProxy) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
 	return NewConn(client, p), nil
 }
 
-func TestYamuxManyStreams(t *testing.T) {
+func TestMuxManyStreams(t *testing.T) {
 	service, err := mux.NewService(mux.ServiceOptions{
 		NewStreamContext: func(ctx context.Context, _ net.Conn) context.Context { return ctx },
 		Logger:           logger.NOP(),
 		Handler:          muxServer{},
 	})
 	require.NoError(t, err)
-	const streams = 1200
 	for _, test := range []struct {
-		option SingMuxOption
-		conns  int32
+		protocol string
+		option   SingMuxOption
+		streams  int
+		conns    int32
 	}{
-		{SingMuxOption{MaxConnections: 1}, 2},
-		{SingMuxOption{MaxConnections: 2}, 2},
-		{SingMuxOption{MaxStreams: 5000}, 2},
-		{SingMuxOption{MaxStreams: 600}, 2},
+		{"yamux", SingMuxOption{MaxConnections: 1}, 1200, 2},
+		{"yamux", SingMuxOption{MaxConnections: 2}, 1200, 2},
+		{"yamux", SingMuxOption{MaxStreams: 5000}, 1200, 2},
+		{"yamux", SingMuxOption{MaxStreams: 600}, 1200, 2},
+		{"h2mux", SingMuxOption{MaxConnections: 1}, 600, 3},
+		{"h2mux", SingMuxOption{MaxConnections: 3}, 600, 3},
+		{"smux", SingMuxOption{MaxConnections: 1}, 1200, 1},
 	} {
-		test.option.Protocol = "yamux"
+		test.option.Protocol = test.protocol
 		direct := NewDirect()
 		proxy := &muxProxy{ProxyAdapter: direct, service: service}
 		outbound, err := NewSingMux(test.option, proxy)
 		require.NoError(t, err)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		for i := 0; i < streams; i++ {
+		for i := 0; i < test.streams; i++ {
 			conn, err := outbound.DialContext(ctx, &C.Metadata{NetWork: C.TCP, Host: "a.test", DstPort: 80})
 			require.NoError(t, err)
 			_, err = conn.Write([]byte("hello"))
@@ -141,7 +145,7 @@ func TestYamuxManyStreams(t *testing.T) {
 			require.NoError(t, err, "stream %d", i)
 			defer conn.Close()
 		}
-		require.Equal(t, test.conns, proxy.conns.Load())
+		require.Equal(t, test.conns, proxy.conns.Load(), test.protocol)
 		cancel()
 		require.NoError(t, outbound.Close())
 	}
