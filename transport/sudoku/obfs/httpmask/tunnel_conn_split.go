@@ -462,7 +462,9 @@ func (c *splitConn) postUpload(requestURL string, payload []byte, timeout time.D
 	return nil
 }
 
-// nextBatchLimit returns the limit for batches after an upload of sent bytes that took so long.
+// nextBatchLimit returns the limit for batches after an upload of sent bytes that took so much
+// longer than the fastest one. That one tells how long the round trips take, which a smaller
+// batch wouldn't change.
 func nextBatchLimit(limit, max, sent int, took time.Duration) int {
 	switch {
 	case took > splitSlowUploadTime:
@@ -486,6 +488,7 @@ func (c *splitConn) pushLoop() {
 		timerArmed bool
 		writeErr   error
 		maxBatch   = splitFirstBatch
+		fastest    time.Duration // upload
 	)
 	// The timer runs only while a batch is buffered, so idle sessions never wake up.
 	timer.Stop()
@@ -516,7 +519,11 @@ func (c *splitConn) pushLoop() {
 		}); err != nil {
 			return err
 		}
-		maxBatch = nextBatchLimit(maxBatch, codec.maxBatchBytes, pendingRaw, time.Since(start))
+		took := time.Since(start)
+		if fastest == 0 || took < fastest {
+			fastest = took
+		}
+		maxBatch = nextBatchLimit(maxBatch, codec.maxBatchBytes, pendingRaw, took-fastest)
 		c.quota.setLimit(maxBatch)
 		if attempts == 1 {
 			buf = buf[:0]
