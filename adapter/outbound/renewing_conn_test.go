@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	M "github.com/metacubex/sing/common/metadata"
 	"github.com/stretchr/testify/require"
 )
 
@@ -84,4 +85,31 @@ func TestRenewingConn(t *testing.T) {
 	c.renew()
 	require.Equal(t, 3, dials)
 	require.ErrorIs(t, func() error { _, err := c.Write([]byte("x")); return err }(), net.ErrClosed)
+}
+
+type deadlineDialer struct{ t *testing.T }
+
+func (d deadlineDialer) check(ctx context.Context) {
+	deadline, ok := ctx.Deadline()
+	require.True(d.t, ok)
+	require.LessOrEqual(d.t, time.Until(deadline), renewDialTimeout)
+}
+
+func (d deadlineDialer) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	d.check(ctx)
+	return nil, net.ErrClosed
+}
+
+func (d deadlineDialer) ListenPacket(ctx context.Context, _ M.Socksaddr) (net.PacketConn, error) {
+	d.check(ctx)
+	return nil, net.ErrClosed
+}
+
+// A device holds a lock while it dials, and its context has no deadline.
+func TestRenewingDialerLimitsDial(t *testing.T) {
+	d := renewingDialer{Dialer: deadlineDialer{t}}
+	_, err := d.DialContext(context.Background(), "udp", M.Socksaddr{})
+	require.ErrorIs(t, err, net.ErrClosed)
+	_, err = d.ListenPacket(context.Background(), M.Socksaddr{})
+	require.ErrorIs(t, err, net.ErrClosed)
 }

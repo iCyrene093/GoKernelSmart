@@ -183,14 +183,24 @@ func (c renewingSocketConn) SyscallConn() (syscall.RawConn, error) {
 // content within 10 seconds, but a keepalive not at all.
 const wireGuardMinDataSize = 96
 
-// renewingDialer dials the UDP connection of a WireGuard device.
+// renewingDialer dials the UDP connection of a WireGuard device. The device holds a lock
+// meanwhile and sets no time limit: through a proxy whose server accepts the connection and
+// then stays silent, nothing would be sent until the system gives up after many minutes.
 type renewingDialer struct {
 	N.Dialer
 	onRenew func() // must not block
 }
 
+func (d renewingDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	ctx, cancel := context.WithTimeout(ctx, renewDialTimeout)
+	defer cancel()
+	return d.Dialer.ListenPacket(ctx, destination)
+}
+
 func (d renewingDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	dialCtx, cancel := context.WithTimeout(ctx, renewDialTimeout)
+	defer cancel()
+	conn, err := d.Dialer.DialContext(dialCtx, network, destination)
 	if err != nil || N.NetworkName(network) != N.NetworkUDP {
 		return conn, err
 	}
