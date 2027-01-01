@@ -12,6 +12,7 @@ import (
 	"github.com/metacubex/mihomo/log"
 
 	mux "github.com/metacubex/sing-mux"
+	"github.com/metacubex/sing/common"
 	E "github.com/metacubex/sing/common/exceptions"
 	M "github.com/metacubex/sing/common/metadata"
 )
@@ -20,6 +21,7 @@ type SingMux struct {
 	ProxyAdapter
 	client  *sharedClient[*mux.Client]
 	onlyTcp bool
+	yamux   bool
 }
 
 type SingMuxOption struct {
@@ -42,7 +44,11 @@ type BrutalOption struct {
 
 func (s *SingMux) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	c, err := s.client.Dial(ctx, func(client *mux.Client) (net.Conn, error) {
-		return client.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+		conn, err := client.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+		if err != nil || !s.yamux {
+			return conn, err
+		}
+		return newYamuxConn(conn), nil
 	})
 	if err != nil {
 		return nil, err
@@ -141,6 +147,40 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 		ProxyAdapter: proxy,
 		client:       client,
 		onlyTcp:      option.OnlyTcp,
+		yamux:        option.Protocol == "yamux",
 	}
 	return outbound, nil
 }
+
+type yamuxStream interface {
+	CloseWrite() error
+	Reset() error
+}
+
+// yamuxConn tells the server when nobody reads the stream anymore. Yamux itself only says
+// that nothing more will be written. A server that still has something to send would wait
+// for the window to open, and keep the connection to the target for as long as that takes.
+type yamuxConn struct {
+	N.ExtendedConn
+	stream yamuxStream
+}
+
+func newYamuxConn(conn net.Conn) net.Conn {
+	stream, ok := common.Cast[yamuxStream](conn)
+	if !ok {
+		return conn
+	}
+	return &yamuxConn{N.NewExtendedConn(conn), stream}
+}
+
+func (c *yamuxConn) CloseWrite() error { return c.stream.CloseWrite() }
+
+func (c *yamuxConn) Close() error {
+	_ = c.stream.CloseWrite() // first, or the server could drop what was written
+	_ = c.stream.Reset()      // does nothing if the server has finished too
+	return c.ExtendedConn.Close()
+}
+
+func (c *yamuxConn) Upstream() any           { return c.ExtendedConn }
+func (c *yamuxConn) ReaderReplaceable() bool { return true }
+func (c *yamuxConn) WriterReplaceable() bool { return true }
