@@ -15,6 +15,11 @@ import (
 
 func loopbackPair(t *testing.T) (*quic.Conn, *quic.Conn) {
 	t.Helper()
+	return loopbackPairAccept(t, func(*quic.Conn) {})
+}
+
+func loopbackPairAccept(t *testing.T, accept func(server *quic.Conn)) (*quic.Conn, *quic.Conn) {
+	t.Helper()
 	cert, key, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
 	require.NoError(t, err)
 	pair, err := tls.X509KeyPair([]byte(cert), []byte(key))
@@ -28,8 +33,9 @@ func loopbackPair(t *testing.T) (*quic.Conn, *quic.Conn) {
 	dial := func() *quic.Conn {
 		c, err := quic.DialAddr(ctx, l.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"test"}}, conf)
 		require.NoError(t, err)
-		_, err = l.Accept(ctx)
+		server, err := l.Accept(ctx)
 		require.NoError(t, err)
+		accept(server)
 		t.Cleanup(func() { c.CloseWithError(0, "") })
 		return c
 	}
