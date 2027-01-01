@@ -44,7 +44,7 @@ func (ct *ClientTransport) quicPacketConn(proto string, rAddr net.Addr, serverPo
 		return wechat.NewObfsWeChatUDPConn(conn, obfs), nil
 	} else if proto == "faketcp" {
 		var conn *faketcp.TCPConn
-		conn, err := faketcp.Dial("tcp", server)
+		conn, err := faketcp.Dial(dialer.Context(), "tcp", server)
 		if err != nil {
 			return nil, err
 		}

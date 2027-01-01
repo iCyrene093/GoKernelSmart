@@ -4,6 +4,7 @@
 package faketcp
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -28,6 +29,8 @@ var (
 	errTimeout          = errors.New("timeout")
 	expire              = time.Minute
 )
+
+const dialTimeout = 10 * time.Second
 
 // a message from NIC
 type message struct {
@@ -393,7 +396,7 @@ func (conn *TCPConn) SyscallConn() (syscall.RawConn, error) {
 
 // Dial connects to the remote TCP port,
 // and returns a single packet-oriented connection
-func Dial(network, address string) (*TCPConn, error) {
+func Dial(ctx context.Context, network, address string) (*TCPConn, error) {
 	// init gopacket.layers
 	layers.Init()
 	// remote address resolve
@@ -428,10 +431,16 @@ func Dial(network, address string) (*TCPConn, error) {
 
 	// create an established tcp connection
 	// will hack this tcp connection for packet transmission
-	tcpconn, err := net.DialTCP(network, lTcpAddr, raddr)
+	tcpDialer := net.Dialer{Timeout: dialTimeout} // the system would try for minutes
+	if lTcpAddr != nil {
+		tcpDialer.LocalAddr = lTcpAddr
+	}
+	netConn, err := tcpDialer.DialContext(ctx, network, raddr.String())
 	if err != nil {
+		_ = handle.Close()
 		return nil, err
 	}
+	tcpconn := netConn.(*net.TCPConn)
 
 	// fields
 	conn := new(TCPConn)
@@ -451,6 +460,7 @@ func Dial(network, address string) (*TCPConn, error) {
 	// iptables
 	err = setTTL(tcpconn, 1)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 
