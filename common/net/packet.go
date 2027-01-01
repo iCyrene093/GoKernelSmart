@@ -14,6 +14,7 @@ var NewRefPacketConn = packet.NewRefPacketConn
 var NewLenientPacketConn = packet.NewLenientPacketConn
 var NewLenientConn = packet.NewLenientConn
 var IsPacketLost = packet.IsPacketLost
+var GrowSocketBuffers = packet.GrowSocketBuffers
 
 var NewDeadlineNetPacketConn = deadline.NewNetPacketConn
 var NewDeadlineEnhancePacketConn = deadline.NewEnhancePacketConn

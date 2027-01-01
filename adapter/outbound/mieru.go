@@ -56,6 +56,7 @@ func (pd mieruPacketDialer) ListenPacket(ctx context.Context, network, laddr, ra
 	if err != nil {
 		return nil, err
 	}
+	N.GrowSocketBuffers(pc)
 	return pd.watch.watchMuxPacketConn(N.NewLenientPacketConn(pc)), nil
 }
 

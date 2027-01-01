@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"sync"
+
+	N "github.com/metacubex/mihomo/common/net"
 )
 
 type Listener struct {
@@ -38,6 +40,7 @@ func Listen(ctx context.Context, pc net.PacketConn, cfg Config) (*Listener, erro
 	if err != nil {
 		return nil, err
 	}
+	N.GrowSocketBuffers(pc)
 	l := &Listener{
 		pc:       pc,
 		cfg:      cfg,

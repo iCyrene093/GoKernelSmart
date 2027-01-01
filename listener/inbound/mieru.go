@@ -53,6 +53,7 @@ func (l *mieruListenConfig) ListenPacket(ctx context.Context, network, address s
 		return nil, err
 	}
 	l.add(pc)
+	N.GrowSocketBuffers(pc)
 	return N.NewLenientPacketConn(pc), nil
 }
 
