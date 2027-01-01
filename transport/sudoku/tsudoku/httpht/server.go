@@ -155,6 +155,11 @@ func notify(c chan struct{}) {
 func (c *serverConn) push(ctx context.Context, seq uint32, b []byte) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer func() {
+		if len(c.up) < maxBuffer {
+			notify(c.drained) // pass the wakeup on, c.next may be another that waits
+		}
+	}()
 	for len(c.up) >= maxBuffer && !c.closed {
 		c.mu.Unlock()
 		select {
