@@ -45,7 +45,7 @@ func (s *Server) Serve(pc net.PacketConn, handler func(net.Conn)) error {
 		conn.SetACKNoDelay(s.config.AckNodelay)
 		conn.SetRateLimit(uint32(s.config.RateLimit))
 
-		var netConn net.Conn = conn
+		var netConn net.Conn = &sessionConn{UDPSession: conn}
 		if !s.config.NoComp {
 			netConn = NewCompStream(netConn)
 		}

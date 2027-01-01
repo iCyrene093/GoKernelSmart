@@ -98,11 +98,10 @@ func (c *Client) createConn(ctx context.Context, dial DialFn) (*smux.Session, er
 		return nil, err
 	}
 
-	var netConn net.Conn = kcpconn
 	if config.OnProgress != nil {
 		config.OnProgress()
-		netConn = &watchedSession{UDPSession: kcpconn, onRead: config.OnProgress}
 	}
+	var netConn net.Conn = &sessionConn{UDPSession: kcpconn, onRead: config.OnProgress}
 	if !config.NoComp {
 		netConn = NewCompStream(netConn)
 	}
@@ -152,21 +151,6 @@ func (c *Client) OpenStream(ctx context.Context, dial DialFn) (*smux.Stream, err
 	c.connMu.Unlock()
 
 	return session.OpenStream()
-}
-
-// watchedSession calls onRead for each read that returned data. It keeps the
-// WriteBuffers of the session, which smux looks for.
-type watchedSession struct {
-	*kcp.UDPSession
-	onRead func()
-}
-
-func (s *watchedSession) Read(b []byte) (int, error) {
-	n, err := s.UDPSession.Read(b)
-	if n > 0 {
-		s.onRead()
-	}
-	return n, err
 }
 
 // timedSession is a wrapper for smux.Session with expiry date
