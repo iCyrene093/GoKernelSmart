@@ -99,8 +99,6 @@ func NewRestlsConfig(serverName, password, versionHint, restlsScript, clientID s
 
 type ServerConfig = tls.RestlsServerConfig
 
-var Server = tls.RestlsServer
-
 func SetFingerprint(config *Config, fingerprint string, nameCertVerify string) (err error) {
 	verifier, err := ca.NewFingerprintVerifier(fingerprint, ntp.Now)
 	if err != nil {
