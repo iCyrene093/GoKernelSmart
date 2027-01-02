@@ -415,7 +415,7 @@ func Dial(ctx context.Context, network, address string) (*TCPConn, error) {
 		}
 	}
 	if len(ifaceName) > 0 {
-		addr, err := dialer.LookupLocalAddrFromIfaceName(ifaceName, network, rAddrPort.Addr(), int(rAddrPort.Port()))
+		addr, err := dialer.LookupLocalAddrFromIfaceName(ifaceName, network, rAddrPort.Addr(), 0)
 		if err != nil {
 			return nil, err
 		}
