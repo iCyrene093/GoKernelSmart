@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/contextutils"
@@ -594,16 +595,25 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	// already processed the GET and created the session. This preserves the
 	// original ordering (download before upload) while still being async.
 	go func() {
+		failed := func(err error) {
+			_ = pw.CloseWithError(err)
+			// A download that is running may go on, but without anything received so far
+			// the server possibly waits for the lost data, as we would for its answer.
+			if !wrc.received.Load() {
+				wrc.CloseWithError(err)
+				reqCancel()
+			}
+		}
 		resp, err := httputils.RoundTripUpload(uploadTransport, uploadReq)
 		if err != nil {
-			_ = pw.CloseWithError(err)
+			failed(err)
 			return
 		}
 		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, resp.Body)
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			_ = pw.CloseWithError(fmt.Errorf("xhttp stream-up upload bad status: %s", resp.Status))
+			failed(fmt.Errorf("xhttp stream-up upload bad status: %s", resp.Status))
 		}
 	}()
 
@@ -732,6 +742,8 @@ type WaitReadCloser struct {
 	once sync.Once
 	rc   io.ReadCloser
 	err  error
+
+	received atomic.Bool // whether Read returned any data
 }
 
 func NewWaitReadCloser() *WaitReadCloser {
@@ -767,7 +779,11 @@ func (w *WaitReadCloser) Read(b []byte) (int, error) {
 	if w.rc == nil {
 		return 0, w.err
 	}
-	return w.rc.Read(b)
+	n, err := w.rc.Read(b)
+	if n > 0 && !w.received.Load() {
+		w.received.Store(true)
+	}
+	return n, err
 }
 
 func (w *WaitReadCloser) Close() error {

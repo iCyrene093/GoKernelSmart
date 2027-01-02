@@ -45,6 +45,20 @@ func TestUnansweredPackets(t *testing.T) {
 	require.Equal(t, unansweredTimeoutOneWay, send(time.Second, time.Hour, never), "one way")
 }
 
+func TestFailingPackets(t *testing.T) {
+	var u unansweredPackets
+	start := time.Now()
+	at := func(d time.Duration) time.Time { return start.Add(d) }
+	require.False(t, u.failed(at(0), 1))
+	require.False(t, u.failed(at(unansweredFailing-1), 1))
+	require.True(t, u.failed(at(unansweredFailing), 1))
+	require.False(t, u.failed(at(unansweredFailing), 2), "still receives")
+	require.False(t, u.failed(at(2*unansweredFailing-1), 2))
+	u.failingSince = time.Time{} // one was sent
+	require.False(t, u.failed(at(2*unansweredFailing), 2))
+	require.True(t, u.failed(at(3*unansweredFailing), 2))
+}
+
 type stuckPacketConn struct {
 	C.PacketConn
 	once    sync.Once

@@ -49,6 +49,9 @@ const (
 	// unansweredAfterChange is for a session from before the network changed. Its socket
 	// may be bound to an interface that isn't connected anymore.
 	unansweredAfterChange = 3 * time.Second
+	// unansweredFailing is for a session whose packets all fail to be sent. The upload of
+	// some transports can break while the download goes on waiting.
+	unansweredFailing = 10 * time.Second
 )
 
 // unansweredPackets tells how long packets are sent without a reply.
@@ -60,6 +63,17 @@ type unansweredPackets struct {
 	networkChange  time.Time // the last one seen
 	changeSince    time.Time // when the first packet after it was sent, zero once answered
 	changeReceived int64
+
+	failingSince    time.Time // zero once a packet was sent
+	failingReceived int64
+}
+
+// failed is like sent for a packet that could not be sent.
+func (u *unansweredPackets) failed(now time.Time, received int64) bool {
+	if u.failingSince.IsZero() || u.failingReceived != received {
+		u.failingSince, u.failingReceived = now, received
+	}
+	return now.Sub(u.failingSince) >= unansweredFailing
 }
 
 // sentAfter is like sent for a network change. Every session is only renewed once for it,
@@ -268,8 +282,13 @@ func (s *packetSender) handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, ad
 	now := time.Now()
 	s.unanswered.last = now // a write that blocks is no pause
 	if err != nil {
+		if ok && s.unanswered.failed(now, tracker.Info().DownloadTotal.Load()) {
+			log.Debugln("[UDP] can't send to %s, reconnecting: %s", addr, err)
+			_ = pc.SetReadDeadline(now) // like for unanswered packets
+		}
 		return err
 	}
+	s.unanswered.failingSince = time.Time{}
 	idle := now.Add(udpTimeout)
 	if ok {
 		info := tracker.Info()
