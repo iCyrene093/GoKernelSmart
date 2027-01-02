@@ -561,7 +561,42 @@ func patchSelectGroup(proxies map[string]C.Proxy) {
 	}
 }
 
+// iptablesRoutingMark is the mark of our own connections if the config has none.
+const iptablesRoutingMark = 2158
+
+// keepIPTables reports whether the rules of the running config are also the ones for cfg.
+func keepIPTables(cfg *config.Config) bool {
+	iptables := cfg.IPTables
+	if runtime.GOOS != "linux" || !iptables.Enable || cfg.General.Tun.Enable || cfg.General.TProxyPort == 0 {
+		return false
+	}
+	var dnsPort uint16
+	if iptables.DnsRedirect {
+		listen, err := netip.ParseAddrPort(cfg.DNS.Listen)
+		if err != nil || !cfg.DNS.Enable {
+			return false
+		}
+		dnsPort = listen.Port()
+	}
+	inboundInterface := "lo"
+	if iptables.InboundInterface != "" {
+		inboundInterface = iptables.InboundInterface
+	}
+	mark := dialer.DefaultRoutingMark.Load()
+	if mark == 0 {
+		mark = iptablesRoutingMark
+	}
+	if !tproxy.TProxyIPTablesInPlace(inboundInterface, iptables.Bypass, uint16(cfg.General.TProxyPort), iptables.DnsRedirect, dnsPort, mark) {
+		return false
+	}
+	dialer.DefaultRoutingMark.Store(mark)
+	return true
+}
+
 func updateIPTables(cfg *config.Config, reload bool) {
+	if keepIPTables(cfg) {
+		return
+	}
 	tproxy.CleanupTProxyIPTables()
 
 	iptables := cfg.IPTables
@@ -618,7 +653,7 @@ func updateIPTables(cfg *config.Config, reload bool) {
 		inboundInterface = iptables.InboundInterface
 	}
 
-	dialer.DefaultRoutingMark.CompareAndSwap(0, 2158)
+	dialer.DefaultRoutingMark.CompareAndSwap(0, iptablesRoutingMark)
 
 	err = tproxy.SetTProxyIPTables(inboundInterface, bypass, uint16(tProxyPort), DnsRedirect, dnsPort.Port())
 	if err != nil {

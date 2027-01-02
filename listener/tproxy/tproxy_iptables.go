@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"strings"
 
 	"github.com/metacubex/mihomo/common/cmd"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/log"
+
+	"golang.org/x/exp/slices"
 )
 
 var (
@@ -16,12 +19,46 @@ var (
 	tProxyPort    uint16
 	interfaceName string
 	DnsRedirect   bool
+
+	appliedBypass []string
+	appliedMark   int32
 )
 
 const (
 	PROXY_FWMARK      = "0x2d0"
 	PROXY_ROUTE_TABLE = "0x2d0"
 )
+
+// TProxyIPTablesInPlace reports whether SetTProxyIPTables with these arguments and this
+// routing mark would only set up again what is there already. A reload should leave the rules
+// alone then: until all of them are back, which takes seconds on a slow router, the packets
+// of redirected connections go straight to the destination, which resets a connection that it
+// doesn't know.
+func TProxyIPTablesInPlace(ifname string, bypass []string, tport uint16, dnsredir bool, dport uint16, mark int32) bool {
+	if interfaceName == "" || interfaceName != ifname || tProxyPort != tport || DnsRedirect != dnsredir ||
+		dnsPort != dport || appliedMark != mark || !slices.Equal(appliedBypass, bypass) {
+		return false
+	}
+	// Something else, like a restarted firewall, may have removed them.
+	checks := []string{
+		"iptables -t mangle -C PREROUTING -j mihomo_prerouting",
+		fmt.Sprintf("iptables -t mangle -C OUTPUT -o %s -j mihomo_output", interfaceName),
+	}
+	if DnsRedirect {
+		checks = append(checks, "iptables -t nat -C OUTPUT -p udp --dport 53 -j mihomo_dns_output")
+	}
+	for _, check := range checks {
+		if _, err := cmd.ExecCmd(check); err != nil {
+			return false
+		}
+	}
+	out, err := cmd.ExecCmd("ip -f inet rule list")
+	if err != nil || !strings.Contains(out, "fwmark "+PROXY_FWMARK) {
+		return false
+	}
+	out, err = cmd.ExecCmd("ip -f inet route list table " + PROXY_ROUTE_TABLE)
+	return err == nil && strings.Contains(out, "local default")
+}
 
 func SetTProxyIPTables(ifname string, bypass []string, tport uint16, dnsredir bool, dport uint16) error {
 	if _, err := cmd.ExecCmd("iptables -V"); err != nil {
@@ -36,6 +73,8 @@ func SetTProxyIPTables(ifname string, bypass []string, tport uint16, dnsredir bo
 	tProxyPort = tport
 	DnsRedirect = dnsredir
 	dnsPort = dport
+	appliedBypass = slices.Clone(bypass)
+	appliedMark = dialer.DefaultRoutingMark.Load()
 
 	// add route
 	execCmd(fmt.Sprintf("ip -f inet rule add fwmark %s lookup %s", PROXY_FWMARK, PROXY_ROUTE_TABLE))
