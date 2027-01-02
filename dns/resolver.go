@@ -765,6 +765,11 @@ func (rs Resolvers) ResetConnection() {
 	rs.DirectResolver.ResetConnection()
 }
 
+// Bootstrap returns the resolver of the default nameservers, which finds the others.
+func (rs Resolvers) Bootstrap() *Resolver {
+	return rs.Resolver.defaultResolver
+}
+
 func NewResolverFromClient(client dnsClient) *Resolver {
 	return &Resolver{
 		ipv6:  true,

@@ -2,11 +2,14 @@ package ntp
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/proxydialer"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	mihomoNtp "github.com/metacubex/mihomo/ntp"
@@ -18,13 +21,18 @@ import (
 const (
 	minRetryDelay = 5 * time.Second
 	maxRetryDelay = time.Minute
+	stepInterval  = 10 * time.Second // how often to look whether something else set the clock
+	maxStratum    = 16               // of a server that isn't synchronized itself
 )
+
+var errUnsynchronized = errors.New("the server isn't synchronized itself")
 
 var globalSrv *Service
 var globalMu sync.Mutex
 
 type Service struct {
 	server         M.Socksaddr
+	bootstrap      resolver.Resolver
 	dialer         proxydialer.SingDialer
 	ticker         *time.Ticker
 	ctx            context.Context
@@ -32,7 +40,9 @@ type Service struct {
 	syncSystemTime bool
 }
 
-func ReCreateNTPService(server string, interval time.Duration, dialerProxy string, tunnel C.Tunnel, syncSystemTime bool) {
+// ReCreateNTPService needs a bootstrap resolver that works with a wrong clock, or nil. Nameservers
+// with TLS don't, so the name of the NTP server that would correct it was never found.
+func ReCreateNTPService(server string, interval time.Duration, dialerProxy string, tunnel C.Tunnel, syncSystemTime bool, bootstrap resolver.Resolver) {
 	globalMu.Lock()
 	defer globalMu.Unlock()
 	if globalSrv != nil {
@@ -50,6 +60,7 @@ func ReCreateNTPService(server string, interval time.Duration, dialerProxy strin
 	}
 	globalSrv = &Service{
 		server:         M.ParseSocksaddr(server),
+		bootstrap:      bootstrap,
 		dialer:         proxydialer.NewSingDialer(cDialer),
 		ticker:         time.NewTicker(interval * time.Minute),
 		ctx:            ctx,
@@ -83,11 +94,18 @@ func (srv *Service) update() error {
 	var response *ntp.Response
 	var err error
 	for i := 0; i < 3; i++ {
-		response, err = ntp.Exchange(srv.ctx, srv.dialer, srv.server)
+		ahead := mihomoNtp.Ahead()
+		response, err = srv.exchange()
+		if srv.ctx.Err() != nil {
+			return nil
+		}
+		if err == nil && response.Stratum == 0 {
+			err = fmt.Errorf("refused by the server: %s", response.KissCode) // without the time
+		}
+		if err == nil && mihomoNtp.Stepped(ahead, mihomoNtp.Ahead()) {
+			err = errors.New("the system clock was set meanwhile")
+		}
 		if err != nil {
-			if srv.ctx.Err() != nil {
-				return nil
-			}
 			continue
 		}
 		offset := response.ClockOffset
@@ -95,6 +113,11 @@ func (srv *Service) update() error {
 			log.Infoln("System clock is ahead of NTP time by %s", offset)
 		} else if offset < time.Duration(0) {
 			log.Infoln("System clock is behind NTP time by %s", -offset)
+		}
+		if response.Stratum >= maxStratum || response.Leap == ntp.LeapNotInSync {
+			// It may have started with the wrong date, too. Ask again soon.
+			srv.setOffset(offset)
+			return errUnsynchronized
 		}
 		if srv.syncSystemTime {
 			timeNow := response.Time
@@ -113,8 +136,24 @@ func (srv *Service) update() error {
 	return err
 }
 
+func (srv *Service) exchange() (*ntp.Response, error) {
+	response, err := ntp.Exchange(srv.ctx, srv.dialer, srv.server)
+	if err == nil || srv.bootstrap == nil || !srv.server.IsFqdn() || srv.ctx.Err() != nil {
+		return response, err
+	}
+	ctx, cancel := context.WithTimeout(srv.ctx, resolver.DefaultDNSTimeout)
+	defer cancel()
+	ip, lookupErr := resolver.ResolveIPv4WithResolver(ctx, srv.server.Fqdn, srv.bootstrap)
+	if lookupErr != nil {
+		return nil, err
+	}
+	return ntp.Exchange(srv.ctx, srv.dialer, M.SocksaddrFrom(ip, srv.server.Port))
+}
+
 func (srv *Service) loopUpdate() {
 	defer srv.ticker.Stop()
+	stepTicker := time.NewTicker(stepInterval)
+	defer stepTicker.Stop()
 	retryDelay := minRetryDelay
 	for {
 		// The network is often not up yet when the service starts, and TLS fails
@@ -129,11 +168,21 @@ func (srv *Service) loopUpdate() {
 		} else {
 			retryDelay = minRetryDelay
 		}
-		select {
-		case <-srv.ctx.Done():
-			return
-		case <-srv.ticker.C:
-		case <-retry:
+		ahead := mihomoNtp.Ahead()
+	WAIT:
+		for {
+			select {
+			case <-srv.ctx.Done():
+				return
+			case <-srv.ticker.C:
+				break WAIT
+			case <-retry:
+				break WAIT
+			case <-stepTicker.C:
+				if mihomoNtp.Stepped(ahead, mihomoNtp.Ahead()) {
+					break WAIT
+				}
+			}
 		}
 	}
 }

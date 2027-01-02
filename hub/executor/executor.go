@@ -123,8 +123,8 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	updateDNS(cfg.DNS, cfg.General.IPv6)
-	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
+	bootstrap := updateDNS(cfg.DNS, cfg.General.IPv6)
+	updateNTP(cfg.NTP, bootstrap) // initialize NTP after DNS because an NTP server may be a hostname.
 	updateListeners(cfg.General, cfg.Listeners, force)
 	updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg, reload)
@@ -305,7 +305,7 @@ func updateExperimental(c *config.Experimental) {
 	resolver.SetIP4PEnable(c.IP4PEnable)
 }
 
-func updateNTP(c *config.NTP) {
+func updateNTP(c *config.NTP, bootstrap resolver.Resolver) {
 	if c.Enable {
 		ntp.ReCreateNTPService(
 			net.JoinHostPort(c.Server, strconv.Itoa(c.Port)),
@@ -313,13 +313,15 @@ func updateNTP(c *config.NTP) {
 			c.DialerProxy,
 			tunnel.Tunnel,
 			c.WriteToSystem,
+			bootstrap,
 		)
 	} else {
-		ntp.ReCreateNTPService("", 0, "", nil, false)
+		ntp.ReCreateNTPService("", 0, "", nil, false, nil)
 	}
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool) {
+// updateDNS returns the resolver that the nameservers themselves are found with, nil without any.
+func updateDNS(c *config.DNS, generalIPv6 bool) (bootstrap resolver.Resolver) {
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
@@ -327,7 +329,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
 		dns.ReCreateServer("", nil, nil)
-		return
+		return nil
 	}
 
 	ipv6 := c.IPv6 && generalIPv6
@@ -386,6 +388,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(c.ListenRoutingMark)
 	dns.ReCreateServer(c.Listen, lc, s)
+	return r.Bootstrap()
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
