@@ -71,8 +71,9 @@ func NewDialer(url, serverKey string, tc *tls.Config, dial func(ctx context.Cont
 	}
 	// The transport detaches a dial from its request, and over HTTP/2 all
 	// requests wait for the same one, so it must end on its own.
+	timeout := dialTimeout
 	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		c, err := dial(ctx, network, addr)
 		if err == nil {
