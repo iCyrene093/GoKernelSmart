@@ -33,6 +33,7 @@ type HealthCheck struct {
 	extra          map[string]*extraOption
 	mu             sync.Mutex
 	proxies        []C.Proxy
+	version        uint64 // of proxies
 	interval       time.Duration
 	lazy           bool
 	expectedStatus utils.IntRanges[uint16]
@@ -61,18 +62,29 @@ func (hc *HealthCheck) process() {
 	}
 }
 
+// setProxies makes sure that the next check is one of these proxies. To wait for a running
+// one, or to take the result of one that just ended, would leave them untested until the
+// next interval.
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
 	hc.mu.Lock()
-	defer hc.mu.Unlock()
 	hc.proxies = proxies
+	hc.version++
+	hc.mu.Unlock()
+	hc.singleDo.Reset()
 }
 
 // getProxies is needed because a provider update replaces the list while a
 // check may be running.
-func (hc *HealthCheck) getProxies() []C.Proxy {
+func (hc *HealthCheck) getProxies() ([]C.Proxy, uint64) {
 	hc.mu.Lock()
 	defer hc.mu.Unlock()
-	return hc.proxies
+	return hc.proxies, hc.version
+}
+
+func (hc *HealthCheck) replaced(version uint64) bool {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	return hc.version != version
 }
 
 func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
@@ -131,23 +143,24 @@ func (hc *HealthCheck) touch() {
 }
 
 func (hc *HealthCheck) check() {
-	if len(hc.getProxies()) == 0 {
+	if proxies, _ := hc.getProxies(); len(proxies) == 0 {
 		return
 	}
 
 	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
+		proxies, version := hc.getProxies()
 		id := utils.NewUUIDV4().String()
 		log.Debugln("Start New Health Checking {%s}", id)
 		b := newProbes()
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, hc.url, id, option)
+		hc.execute(b, proxies, version, hc.url, id, option)
 
 		// execute extra health check
 		if len(hc.extra) != 0 {
 			for url, option := range hc.extra {
-				hc.execute(b, url, id, option)
+				hc.execute(b, proxies, version, url, id, option)
 			}
 		}
 		b.Wait()
@@ -156,7 +169,7 @@ func (hc *HealthCheck) check() {
 	})
 }
 
-func (hc *HealthCheck) execute(b *probes, url, uid string, option *extraOption) {
+func (hc *HealthCheck) execute(b *probes, proxies []C.Proxy, version uint64, url, uid string, option *extraOption) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -179,8 +192,10 @@ func (hc *HealthCheck) execute(b *probes, url, uid string, option *extraOption) 
 
 	// Neighbours in the list often share their fate. In a random order a long
 	// run of dead ones doesn't keep the check away from the rest.
-	proxies := hc.getProxies()
 	for _, i := range rand.Perm(len(proxies)) {
+		if hc.replaced(version) { // setProxies starts another check
+			return
+		}
 		proxy := proxies[i]
 		// skip proxies that do not require health check
 		if filterReg != nil {
