@@ -104,11 +104,14 @@ func openCache() (db *bbolt.DB, err error) {
 	if err != nil {
 		return nil, err
 	}
-	err = db.View(func(t *bbolt.Tx) error {
-		return t.ForEach(func(_ []byte, b *bbolt.Bucket) error {
-			return readBucket(b)
+	// Opened before because that locks the file, another process may use it.
+	if err = verifyFile(C.Path.Cache()); err == nil {
+		err = db.View(func(t *bbolt.Tx) error {
+			return t.ForEach(func(_ []byte, b *bbolt.Bucket) error {
+				return readBucket(b)
+			})
 		})
-	})
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
