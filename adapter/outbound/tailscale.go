@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/gvisor"
 	"github.com/metacubex/mihomo/component/iface/anet"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -34,6 +35,12 @@ import (
 )
 
 const tailscaleExitNodeRetryInterval = 10 * time.Second
+
+// tailscalePeerTimeout is for the connections to the DERP relays and the control server.
+// Tailscale itself notices only after two minutes that the path of one has died, and while
+// there is no direct path, everything goes through the relay. A new connection to it costs
+// the streams in the tunnel nothing but a few packets, so this can be short.
+const tailscalePeerTimeout = 10 * time.Second
 
 // tailscaleStartRetryInterval is how long a failed start is reported without another attempt.
 const tailscaleStartRetryInterval = 10 * time.Second
@@ -178,7 +185,7 @@ func (t *Tailscale) newServer() *tsnet.Server {
 		AdvertiseTags: option.AdvertiseTags,
 		SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
 			log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", option.Name, network, address)
-			conn, err := t.dialer.DialContext(ctx, network, address)
+			conn, err := t.dialer.DialContext(dialer.WithPeerTimeout(ctx, tailscalePeerTimeout), network, address)
 			log.Debugln("[Tailscale](%s) SystemDialer: finish dial %s %s, err: %v", option.Name, network, address, err)
 			return conn, err
 		},
@@ -446,6 +453,7 @@ func (t *Tailscale) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 		if err != nil {
 			return nil, err
 		}
+		gvisor.EnableKeepAlive(tcpConn)
 		return tcpConn, nil
 	})))
 	var conn net.Conn
