@@ -92,6 +92,10 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 
 	ip := remote
 	s.mu.Lock()
+	if sess, exists := s.realms[id]; exists && s.abandonedLocked(sess, ip) {
+		debugf("session replaced realm=%s session=%s remote=%s", id, sess.id, ip)
+		s.removeSessionLocked(sess)
+	}
 	if _, exists := s.realms[id]; exists {
 		s.mu.Unlock()
 		debugf("register conflict realm=%s remote=%s", id, ip)
@@ -119,6 +123,8 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 		done:      make(chan struct{}),
 		clientIP:  ip,
 		pending:   make(map[string]chan punchResponsePayload),
+
+		streamLeft: time.Now(),
 	}
 	s.realms[id] = sess
 	s.sessions[sess.id] = sess
@@ -218,6 +224,8 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
+	stream := s.openStream(sess)
+	defer s.leaveStream(sess, stream)
 
 	ctx := r.Context()
 	for {
@@ -227,6 +235,9 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-sess.done:
 			debugf("events closed realm=%s session=%s remote=%s", id, sess.id, remote)
+			return
+		case <-stream:
+			debugf("events replaced realm=%s session=%s remote=%s", id, sess.id, remote)
 			return
 		case ev := <-sess.events:
 			data, _ := json.Marshal(ev.data)

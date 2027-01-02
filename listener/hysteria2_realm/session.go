@@ -11,6 +11,7 @@ import (
 
 const (
 	sessionTTL              = time.Minute
+	takeoverDelay           = 3 * time.Second
 	reaperInterval          = time.Second
 	defaultRealmNamePattern = `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`
 )
@@ -30,6 +31,9 @@ type session struct {
 	closed    bool
 	clientIP  string
 	pending   map[string]chan punchResponsePayload
+
+	stream     chan struct{} // the open event stream, closed when another replaces it
+	streamLeft time.Time     // since when none is open
 }
 
 type sessionEvent struct {
@@ -92,6 +96,34 @@ func (s *server) getSessionByToken(token string) *session {
 		return nil
 	}
 	return sess
+}
+
+// openStream makes the caller the only receiver of the session's events. An earlier
+// stream, which would take a part of them, may lead to a connection that is dead.
+func (s *server) openStream(sess *session) (replaced chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess.stream != nil {
+		close(sess.stream)
+	}
+	sess.stream = make(chan struct{})
+	return sess.stream
+}
+
+func (s *server) leaveStream(sess *session, stream chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess.stream == stream {
+		sess.stream = nil
+		sess.streamLeft = time.Now()
+	}
+}
+
+// abandonedLocked tells whether the hysteria2 server of a session is gone, so that
+// its successor needn't wait until the session expires. It has to come from the same
+// address, and the session must be without the event stream it needs to be of use.
+func (s *server) abandonedLocked(sess *session, clientIP string) bool {
+	return sess.clientIP == clientIP && sess.stream == nil && time.Since(sess.streamLeft) >= takeoverDelay
 }
 
 func (s *server) removeSession(sess *session) {

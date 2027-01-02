@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+	hyRealm "github.com/metacubex/mihomo/transport/hysteria/realm"
 	"github.com/metacubex/mihomo/transport/tuic/common"
 	webrtcobfs "github.com/metacubex/mihomo/transport/webrtc-obfs"
 
@@ -331,6 +332,14 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			},
 			Logger: log.SingLogger,
 		}
+		stun := hyRealm.NewSTUN(clientOptions.RealmOptions)
+		clientOptions.PacketListener = qtls.PacketDialerFunc(func(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
+			pc, err := outbound.dialer.ListenPacket(ctx, network, address, rAddrPort)
+			if err != nil {
+				return nil, err
+			}
+			return stun.Wrap(pc), nil
+		})
 	}
 
 	client, err := newSharedClient(func(watch *pathWatch) (*hysteria2.Client, error) {
@@ -348,6 +357,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 				if lerr != nil {
 					return nil, lerr
 				}
+				pc = hyRealm.Unwrap(pc) // the queries are done
 				pc = N.NewAnswerPacketConn(N.NewLenientPacketConn(pc), watchAnswers(rAddrPort.Addr()))
 				if webrtcSecret != "" {
 					pc = webrtcobfs.WrapClientPacketConnWithConfig(pc, webrtcobfs.ClientConfig{

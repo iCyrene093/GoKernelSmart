@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
@@ -43,6 +42,7 @@ type Listener struct {
 	config       LC.Hysteria2Server
 	udpListeners []net.PacketConn
 	services     []*hysteria2.Service[string]
+	realm        *realm.Server
 	cancel       context.CancelFunc
 }
 
@@ -165,7 +165,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		}
 	}
 	var realmOptions *realm.Options
-	var realmReached atomic.Bool
+	var realmControl *realmTransport
 	if config.RealmOpts.Enable {
 		httpTLSClientConfig, err := ca.GetTLSConfig(ca.Option{
 			TLSConfig: &tls.Config{
@@ -181,30 +181,31 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		if err != nil {
 			return nil, err
 		}
+		realmControl = newRealmTransport(&http.Transport{
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				return inner.HandleTcp(tunnel, address, config.RealmOpts.Proxy)
+			},
+			TLSClientConfig: httpTLSClientConfig,
+			// from http.DefaultTransport
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			// the heartbeats have no timeout of their own: without these a
+			// connection that died silently holds them, and the realm is gone
+			ResponseHeaderTimeout: 5 * time.Second,
+			HTTP2: &http.HTTP2Config{
+				SendPingTimeout: 15 * time.Second,
+				PingTimeout:     15 * time.Second,
+			},
+		})
 		realmOptions = &realm.Options{
 			ServerURL:   config.RealmOpts.ServerURL,
 			Token:       config.RealmOpts.Token,
 			RealmID:     config.RealmOpts.RealmID,
 			STUNServers: config.RealmOpts.STUNServers,
-			HTTPClient: &http.Client{Transport: &realmTransport{reached: &realmReached, RoundTripper: &http.Transport{
-				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-					return inner.HandleTcp(tunnel, address, config.RealmOpts.Proxy)
-				},
-				TLSClientConfig: httpTLSClientConfig,
-				// from http.DefaultTransport
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          100,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ExpectContinueTimeout: 1 * time.Second,
-				// the heartbeats have no timeout of their own: without these a
-				// connection that died silently holds them, and the realm is gone
-				ResponseHeaderTimeout: 10 * time.Second,
-				HTTP2: &http.HTTP2Config{
-					SendPingTimeout: 15 * time.Second,
-					PingTimeout:     15 * time.Second,
-				},
-			}}},
+			HTTPClient:  &http.Client{Transport: realmControl},
 			Resolver: func(ctx context.Context, host string, ipv4, ipv6 bool) ([]netip.Addr, error) {
 				if ipv4 && !ipv6 {
 					return resolver.LookupIPv4WithResolver(ctx, host, resolver.ProxyServerHostResolver)
@@ -250,7 +251,6 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		Handler:               streamHandler{h},
 		MasqueradeHandler:     masqueradeHandler,
 		UdpMTU:                config.UdpMTU,
-		RealmOptions:          realmOptions,
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", config.CWND, config.BBRProfile)
 		},
@@ -266,8 +266,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		userPasswordList = append(userPasswordList, password)
 	}
 	service.UpdateUsers(userNameList, userPasswordList)
-
-	for _, addr := range strings.Split(config.Listen, ",") {
+	for i, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
 		_service := *service
 		service := &_service // make a copy
@@ -282,7 +281,16 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 			log.Warnln("Failed to Reuse UDP Address: %s", err)
 		}
 
-		if realmOptions == nil { // needs the socket itself
+		sl.udpListeners = append(sl.udpListeners, ul)
+		sl.services = append(sl.services, service)
+
+		if realmOptions != nil && i == 0 { // a realm is the place of one socket
+			ul, err = sl.startRealm(ul, realmOptions, realmControl)
+			if err != nil {
+				_ = sl.Close()
+				return nil, err
+			}
+		} else {
 			ul = N.NewLenientPacketConn(ul)
 		}
 		if webrtcSecret != "" {
@@ -292,18 +300,9 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 			})
 		}
 
-		sl.udpListeners = append(sl.udpListeners, ul)
-		sl.services = append(sl.services, service)
-
 		go func() {
 			_ = service.Start(ul)
 		}()
-	}
-
-	if realmOptions != nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		sl.cancel = cancel
-		go retryRealm(ctx, service, &realmReached)
 	}
 
 	return sl, nil
@@ -333,45 +332,16 @@ func (c *streamConn) Upstream() any           { return c.ExtendedConn }
 func (c *streamConn) ReaderReplaceable() bool { return true }
 func (c *streamConn) WriterReplaceable() bool { return true }
 
-// realmTransport notes when the realm server accepted a request.
-type realmTransport struct {
-	http.RoundTripper
-	reached *atomic.Bool
-}
-
-func (t *realmTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	response, err := t.RoundTripper.RoundTrip(request)
-	if err == nil && response.StatusCode/100 == 2 {
-		t.reached.Store(true)
-	}
-	return response, err
-}
-
-// retryRealm repeats the first registration until it succeeds. The service
-// gives up when its STUN servers can't be reached, as happens when the network
-// is not up yet, and only renews a registration that has worked.
-func retryRealm(ctx context.Context, service *hysteria2.Service[string], reached *atomic.Bool) {
-	ticker := time.NewTicker(20 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if reached.Load() {
-				return
-			}
-			service.Reset()
-		}
-	}
-}
-
 func (l *Listener) Close() error {
 	l.closed = true
+	removeRealmListener(l)
 	if l.cancel != nil {
 		l.cancel()
 	}
 	var retErr error
+	if l.realm != nil {
+		retErr = l.realm.Close()
+	}
 	for _, service := range l.services {
 		err := service.Close()
 		if err != nil {

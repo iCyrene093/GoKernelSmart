@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/listener/mixed"
 	"github.com/metacubex/mihomo/listener/redir"
 	embedSS "github.com/metacubex/mihomo/listener/shadowsocks"
+	"github.com/metacubex/mihomo/listener/sing_hysteria2"
 	"github.com/metacubex/mihomo/listener/sing_shadowsocks"
 	"github.com/metacubex/mihomo/listener/sing_tun"
 	"github.com/metacubex/mihomo/listener/sing_vmess"
@@ -841,5 +842,6 @@ func Cleanup() {
 	InboundRetry.Stop()
 	TunnelRetry.Stop()
 	tunGeneration.Add(1)
+	sing_hysteria2.LeaveRealms() // needs the network, which the TUN may be a part of
 	closeTunListener()
 }

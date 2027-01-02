@@ -24,6 +24,7 @@ type Listener struct {
 	closed    bool
 	config    LC.Hysteria2RealmServer
 	listeners []net.Listener
+	servers   []*http.Server
 	server    *server
 	cancel    func()
 }
@@ -108,6 +109,8 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 
+		sl.servers = append(sl.servers, srv)
+
 		go srv.Serve(l)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -125,6 +128,11 @@ func (l *Listener) Close() error {
 		if err != nil {
 			retErr = err
 		}
+	}
+	// The open connections belong to the registrations of this listener. Left open,
+	// a hysteria2 server would keep renewing one that no client finds any more.
+	for _, srv := range l.servers {
+		_ = srv.Close()
 	}
 	if l.cancel != nil {
 		l.cancel()
