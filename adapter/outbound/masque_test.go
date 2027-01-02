@@ -253,6 +253,28 @@ func TestMasqueRecovery(t *testing.T) {
 		relay.cut()
 		require.Less(t, recoveryTime(m, 50*time.Second), 15*time.Second)
 	})
+	t.Run("path died, no new connection", func(t *testing.T) {
+		t.Parallel()
+		server := newMasqueTestServer(t)
+		relay := newUDPRelay(t, server.addr)
+		m := newTestMasque(t, relay.pc.LocalAddr().String(), server.pubKey, "")
+		dst := netip.MustParseAddrPort("10.1.2.3:4000")
+		pc, err := m.ListenPacketContext(context.Background(), &C.Metadata{NetWork: C.UDP, DstIP: dst.Addr(), DstPort: dst.Port()})
+		require.NoError(t, err)
+		defer pc.Close()
+		echo := func() bool {
+			_ = pc.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			_, _ = pc.WriteTo(make([]byte, 100), net.UDPAddrFromAddrPort(dst))
+			_, _, err := pc.ReadFrom(make([]byte, 2000))
+			return err == nil
+		}
+		for i := 0; i < 2; i++ {
+			require.Eventually(t, echo, 15*time.Second, time.Millisecond)
+			relay.cut()
+			require.False(t, echo())
+		}
+		require.Eventually(t, echo, 15*time.Second, time.Millisecond)
+	})
 	t.Run("path died, L4", func(t *testing.T) {
 		t.Parallel()
 		server := newMasqueTestServer(t)

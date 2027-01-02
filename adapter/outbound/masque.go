@@ -394,6 +394,7 @@ func (w *Masque) startLocked(ctx context.Context) error {
 		if pc != nil {
 			_ = pc.Close()
 		}
+		w.resume(mtu)
 	})
 
 	if watch != nil {
@@ -495,6 +496,57 @@ func (w *Masque) readTunPacket(ctx context.Context, bufs [][]byte, sizes []int, 
 		return nil, err
 	}
 	return packet, nil
+}
+
+const (
+	masqueResumeTime  = time.Minute
+	masqueResumePause = 5 * time.Second // the longest one
+)
+
+// resume makes a new tunnel as soon as the connections of the former one have something to
+// send. They go on in the same stack, and would wait for ever as long as no new connection
+// needs the tunnel.
+func (w *Masque) resume(mtu int) {
+	for w.waitTunPacket(mtu) == nil {
+		pause := masqueResumePause / 8
+		for deadline := time.Now().Add(masqueResumeTime); time.Now().Before(deadline); {
+			err := w.run(w.runCtx) // does nothing if a request was faster
+			if err == nil {
+				return
+			}
+			log.Debugln("[Masque](%s) failed to reconnect: %v", w.name, err)
+			select {
+			case <-time.After(pause):
+			case <-w.runCtx.Done():
+				return
+			}
+			if pause *= 2; pause > masqueResumePause {
+				pause = masqueResumePause
+			}
+		}
+		if w.tunReadLock.Acquire(w.runCtx, 1) != nil {
+			return
+		}
+		w.tunPending = nil // wait for the next one, there may be no connection anymore
+		w.tunReadLock.Release(1)
+	}
+}
+
+// waitTunPacket returns when there is a packet for the next tunnel.
+func (w *Masque) waitTunPacket(mtu int) error {
+	if err := w.tunReadLock.Acquire(w.runCtx, 1); err != nil {
+		return err
+	}
+	defer w.tunReadLock.Release(1)
+	if w.tunPending != nil {
+		return nil
+	}
+	buf, sizes := make([]byte, mtu), []int{0}
+	if _, err := w.tunDevice.Read([][]byte{buf}, sizes, 0); err != nil {
+		return err
+	}
+	w.tunPending = buf[:sizes[0]]
+	return nil
 }
 
 // Close implements C.ProxyAdapter
