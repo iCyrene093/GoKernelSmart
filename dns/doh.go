@@ -630,7 +630,9 @@ func (doh *dnsOverHTTPS) dialQuic(ctx context.Context, addr string, tlsCfg *tls.
 		// It's ok if net.SplitHostPort returns an error - it could be a hostname/IP address without a port.
 		tlsCfg.ServerName = doh.url.Host
 	}
+	start := time.Now()
 	quicConn, err := transport.DialEarly(ctx, &udpAddr, tlsCfg, cfg)
+	noteQUICDial(ctx, &udpAddr, start, err)
 	if err != nil {
 		_ = packetConn.Close()
 		return nil, err

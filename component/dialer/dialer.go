@@ -16,6 +16,8 @@ import (
 	"github.com/metacubex/mihomo/component/keepalive"
 	"github.com/metacubex/mihomo/component/mptcp"
 	"github.com/metacubex/mihomo/component/resolver"
+
+	"golang.org/x/exp/slices"
 )
 
 const (
@@ -23,6 +25,14 @@ const (
 	DefaultUDPTimeout = DefaultTCPTimeout
 
 	dualStackFallbackTimeout = 300 * time.Millisecond
+
+	// serialDialDelay is how long an address has before the next one is tried as well.
+	// Waiting for the end of the attempt would take all the time there is when the address
+	// doesn't answer.
+	serialDialDelay = 500 * time.Millisecond
+	// serialDialLimit is the number of attempts at the same time. The oldest one has to
+	// make room for the next address.
+	serialDialLimit = 3
 )
 
 var (
@@ -59,11 +69,17 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 
 	switch network {
 	case "tcp4", "tcp6", "udp4", "udp6":
+		if !opt.confirmsPeer(network) {
+			return unconfirmedDialContext(ctx, network, ips, port, opt)
+		}
 		if tcpConcurrent {
 			return parallelDialContext(ctx, network, ips, port, opt)
 		}
 		return serialDialContext(ctx, network, ips, port, opt)
 	case "tcp", "udp":
+		if !opt.confirmsPeer(network) {
+			return unconfirmedDialContext(ctx, network, ips, port, opt)
+		}
 		if tcpConcurrent {
 			if opt.prefer != 4 && opt.prefer != 6 {
 				return parallelDialContext(ctx, network, ips, port, opt)
@@ -361,34 +377,134 @@ func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, 
 	return nil, os.ErrDeadlineExceeded
 }
 
+// serialDialContext tries the addresses one after another. An address that doesn't answer
+// must not keep a connection, or all of them, from the next address. So the next attempt
+// starts when the last one failed or takes long, and the first connection is used.
 func serialDialContext(ctx context.Context, network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
 	if len(ips) == 0 {
 		return nil, ErrorNoIpAddress
 	}
+	if len(ips) == 1 {
+		return dialContext(ctx, network, ips[0], port, opt)
+	}
+	ips = resolver.PreferReachable(ips)
+
+	results := make(chan *dialAttempt)
+	returned := make(chan struct{})
+	defer close(returned)
+	var running []*dialAttempt // in the order of their start
 	var errs []error
-	for i, ip := range ips {
+	var silent []netip.Addr // without a connection in the time that they had
+	next := 0
+	timer := time.NewTimer(serialDialDelay)
+	defer timer.Stop()
+	startNext := func() {
+		if len(running) == serialDialLimit {
+			running[0].cancel()
+			silent = append(silent, running[0].ip)
+			running = running[1:]
+		}
+		attempt := &dialAttempt{ip: ips[next]}
+		attemptCtx, cancel := context.WithCancel(ctx)
+		attempt.cancel = cancel
+		running = append(running, attempt)
+		next++
+		go func() {
+			defer cancel()
+			attempt.conn, attempt.err = dialContext(attemptCtx, network, attempt.ip, port, opt)
+			select {
+			case results <- attempt:
+			case <-returned:
+				if attempt.err == nil {
+					_ = attempt.conn.Close()
+				}
+			}
+		}()
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(serialDialDelay)
+	}
+	startNext()
+	for len(running) > 0 {
+		select {
+		case <-timer.C:
+			if next < len(ips) && ctx.Err() == nil {
+				startNext()
+			}
+		case attempt := <-results:
+			index := slices.Index(running, attempt)
+			if attempt.err == nil {
+				if index > 0 { // the others after it had less time
+					for _, older := range running[:index] {
+						silent = append(silent, older.ip)
+					}
+				}
+				for _, other := range running {
+					other.cancel()
+				}
+				for _, ip := range silent {
+					resolver.NoteAnswer(ip, false)
+				}
+				resolver.NoteAnswer(attempt.ip, true)
+				return attempt.conn, nil
+			}
+			errs = append(errs, attempt.err)
+			if index < 0 { // canceled for a later one
+				continue
+			}
+			silent = append(silent, attempt.ip)
+			running = slices.Delete(running, index, index+1)
+			if next < len(ips) && ctx.Err() == nil {
+				startNext()
+			}
+		}
+	}
+	return nil, errors.Join(errs...)
+}
+
+type dialAttempt struct {
+	ip     netip.Addr
+	cancel context.CancelFunc
+	conn   net.Conn
+	err    error
+}
+
+// confirmsPeer tells whether a dial only succeeds when the peer answers. Without a
+// handshake, an attempt says nothing about the address.
+func (o option) confirmsPeer(network string) bool {
+	switch o.netDialer.(type) {
+	case nil, *net.Dialer:
+	default:
+		return true
+	}
+	if strings.HasPrefix(network, "udp") {
+		return false
+	}
+	return !o.tfo || DisableTFO || DefaultSocketHook != nil
+}
+
+// unconfirmedDialContext uses the first address that can be used at all. Whether the peer
+// answers is only known later, see resolver.NoteAnswer.
+func unconfirmedDialContext(ctx context.Context, network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
+	if len(ips) == 0 {
+		return nil, ErrorNoIpAddress
+	}
+	ipv4s, ipv6s := resolver.SortationAddr(ips)
+	if opt.prefer == 6 {
+		ips = append(ipv6s, ipv4s...)
+	} else {
+		ips = append(ipv4s, ipv6s...)
+	}
+	var errs []error
+	for _, ip := range resolver.PreferReachable(ips) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// A silent first address must not consume every subsequent attempt.
-		// Keep the original deadline for the last (or only) address.
-		attempt := ctx
-		var cancel context.CancelFunc
-		if deadline, ok := ctx.Deadline(); ok && i+1 < len(ips) {
-			remaining := time.Until(deadline)
-			budget := remaining / time.Duration(len(ips)-i)
-			if budget < time.Second {
-				budget = time.Second
-			}
-			if budget > remaining*2/3 {
-				budget = remaining * 2 / 3
-			}
-			attempt, cancel = context.WithTimeout(ctx, budget)
-		}
-		conn, err := dialContext(attempt, network, ip, port, opt)
-		if cancel != nil {
-			cancel()
-		}
+		conn, err := dialContext(ctx, network, ip, port, opt)
 		if err == nil {
 			return conn, nil
 		}

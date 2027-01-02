@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
@@ -69,6 +71,33 @@ func resolveUDPAddr(ctx context.Context, network, address string, prefer C.DNSPr
 	// which is different with net.ResolveUDPAddr maybe return 4in6 address
 	// 4in6 addresses can cause some strange effects on sing-based code
 	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16Port)), nil
+}
+
+// watchAnswers is for a socket to one server. When the server has several addresses, others
+// are preferred for a while if this one doesn't answer.
+func watchAnswers(ip netip.Addr) *N.AnswerWatch {
+	return N.NewAnswerWatch(func(answers bool) { resolver.NoteAnswer(ip, answers) })
+}
+
+// serverDialer is for a library that resolves the server itself and connects to a single
+// address, even when that one doesn't answer and the server has more of them.
+type serverDialer struct {
+	C.Dialer
+	server string
+}
+
+func newServerDialer(dialer C.Dialer, server, dialerProxy string) C.Dialer {
+	if _, err := netip.ParseAddr(server); err == nil || dialerProxy != "" {
+		return dialer
+	}
+	return serverDialer{Dialer: dialer, server: server}
+}
+
+func (d serverDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if _, port, err := net.SplitHostPort(address); err == nil && strings.HasPrefix(network, "tcp") {
+		address = net.JoinHostPort(d.server, port)
+	}
+	return d.Dialer.DialContext(ctx, network, address)
 }
 
 func safeConnClose(c net.Conn, err error) {

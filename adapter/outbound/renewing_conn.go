@@ -10,6 +10,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/clock"
 	"github.com/metacubex/mihomo/component/iface"
+	"github.com/metacubex/mihomo/component/resolver"
 
 	M "github.com/metacubex/sing/common/metadata"
 	N "github.com/metacubex/sing/common/network"
@@ -35,6 +36,7 @@ type renewingConn struct {
 	waiting  atomic.Bool  // for an answer
 	renewAt  atomic.Int64 // in unix nanoseconds
 	renewing atomic.Bool
+	created  atomic.Int64 // when the socket was, in unix nanoseconds
 	network  atomic.Int64 // the last change of the network before the socket, in unix nanoseconds
 
 	mu          sync.Mutex
@@ -47,6 +49,7 @@ type renewingConn struct {
 
 func newRenewingConn(conn net.Conn, minSize int, dial func(ctx context.Context) (net.Conn, error)) *renewingConn {
 	c := &renewingConn{conn: conn, minSize: minSize, dial: dial}
+	c.created.Store(clock.Now().UnixNano())
 	c.network.Store(iface.LastChange().UnixNano())
 	return c
 }
@@ -119,8 +122,24 @@ func (c *renewingConn) sent(now time.Time) {
 			if next > renewMaxInterval {
 				next = renewMaxInterval
 			}
+			c.noteAnswer(false) // the dial may find another address of the server then
 			c.renew(next)
 		}()
+	}
+}
+
+// noteAnswer remembers whether the address of the server answers.
+func (c *renewingConn) noteAnswer(answers bool) {
+	if addr, ok := c.RemoteAddr().(*net.UDPAddr); ok {
+		resolver.NoteAnswer(addr.AddrPort().Addr(), answers)
+	}
+}
+
+// noteSilent is for a peer that is known to be silent, but maybe only for a short time at
+// the address of a new socket.
+func (c *renewingConn) noteSilent() {
+	if clock.Now().UnixNano()-c.created.Load() >= int64(renewAfter) {
+		c.noteAnswer(false)
 	}
 }
 
@@ -143,6 +162,7 @@ func (c *renewingConn) renew(next time.Duration) {
 	setUDPBuffers(conn, c.readBuffer, c.writeBuffer)
 	old := c.conn
 	c.conn = conn
+	c.created.Store(clock.Now().UnixNano())
 	c.interval = next
 	c.renewAt.Store(clock.Now().Add(c.interval).UnixNano())
 	c.mu.Unlock()

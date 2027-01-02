@@ -391,13 +391,23 @@ func (doq *dnsOverQUIC) openConnection(ctx context.Context) (quicConn *quic.Conn
 	transport := quic.Transport{Conn: packetConn}
 	transport.SetCreatedConn(true) // auto close conn
 	transport.SetSingleUse(true)   // auto close transport
+	start := time.Now()
 	quicConn, err = transport.Dial(ctx, &udpAddr, tlsConfig, doq.getQUICConfig())
+	noteQUICDial(ctx, &udpAddr, start, err)
 	if err != nil {
 		_ = packetConn.Close()
 		return nil, fmt.Errorf("opening quic connection to %s: %w", doq.addr, err)
 	}
 
 	return quicConn, nil
+}
+
+// noteQUICDial makes the next dial use another address of the server when this one didn't
+// answer.
+func noteQUICDial(ctx context.Context, addr *net.UDPAddr, start time.Time, err error) {
+	if err == nil || ctx.Err() == nil || time.Since(start) >= time.Second {
+		resolver.NoteAnswer(addr.AddrPort().Addr(), err == nil)
+	}
 }
 
 // A late failure on an old connection must not close its replacement.

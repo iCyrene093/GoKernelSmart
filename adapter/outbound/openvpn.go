@@ -374,6 +374,9 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context, silence time.Duratio
 		return nil, nil, err
 	}
 	push, err := client.Handshake(handshakeCtx)
+	if renewing != nil {
+		renewing.noteAnswer(err == nil)
+	}
 	if err != nil {
 		_ = client.Close()
 		if cause := context.Cause(handshakeCtx); cause != nil {
@@ -432,7 +435,7 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context, silence time.Duratio
 			silentRestart = 2*push.Ping + 5*time.Second
 		}
 	}
-	o.startPacketLoops(pingInterval, pingRestart, silentRestart)
+	o.startPacketLoops(renewing, pingInterval, pingRestart, silentRestart)
 	return o.tunDevice, o.resolver, nil
 }
 
@@ -498,7 +501,7 @@ func (w *silenceWatch) silence(now time.Time, sinceReceive time.Duration) time.D
 	return now.Sub(time.Unix(0, waitingSince))
 }
 
-func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart, silentRestart time.Duration) {
+func (o *OpenVPN) startPacketLoops(renewing *renewingConn, pingInterval, pingRestart, silentRestart time.Duration) {
 	runCtx, runCancel := context.WithCancel(o.runCtx)
 	client := o.client
 	tunDevice := o.tunDevice
@@ -516,6 +519,11 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart, silentRestart time
 			}
 			o.runLock.Release(1)
 		})
+	}
+	silent := func() {
+		if renewing != nil { // the next handshake may use another address
+			renewing.noteSilent()
+		}
 	}
 	var watch silenceWatch
 	go func() {
@@ -603,6 +611,7 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart, silentRestart time
 							o.name,
 							sinceReceive.Round(time.Second),
 						)
+						silent()
 						return
 					}
 					timer.Reset(pingRestart - sinceReceive)
@@ -623,6 +632,7 @@ func (o *OpenVPN) startPacketLoops(pingInterval, pingRestart, silentRestart time
 				case <-ticker.C:
 					if silence := watch.silence(clock.Now(), client.SinceReceive()); silence >= silentRestart {
 						log.Warnln("[OpenVPN](%s) no answer from the server for %s, reconnect", o.name, silence.Round(time.Second))
+						silent()
 						return
 					}
 				case <-runCtx.Done():

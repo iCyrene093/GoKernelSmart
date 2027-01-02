@@ -4,15 +4,21 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/component/mptcp"
+	"github.com/metacubex/mihomo/component/resolver"
 
 	"github.com/metacubex/tfo-go"
 )
 
 var DisableTFO = false
+
+// tfoSilentTime is how long a server has to answer, or the next connection goes to another
+// one of its addresses.
+const tfoSilentTime = 2 * time.Second
 
 type tfoConn struct {
 	mu       sync.Mutex
@@ -173,7 +179,13 @@ func dialTFO(ctx context.Context, netDialer net.Dialer, network, address string)
 		cancel: cancel,
 		ctx:    ctx,
 		dialFn: func(ctx context.Context, earlyData []byte) (net.Conn, error) {
+			start := time.Now()
 			conn, err := dialer.DialContext(ctx, network, address, earlyData)
+			if err != nil && (ctx.Err() == nil || time.Since(start) >= tfoSilentTime) {
+				if addrPort, err := netip.ParseAddrPort(address); err == nil {
+					resolver.NoteAnswer(addrPort.Addr(), false)
+				}
+			}
 			if err == nil && mptcp.GetNetDialer(&dialer.Dialer) {
 				mptcp.Track(conn)
 			}

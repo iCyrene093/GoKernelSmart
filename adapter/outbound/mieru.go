@@ -57,7 +57,7 @@ func (pd mieruPacketDialer) ListenPacket(ctx context.Context, network, laddr, ra
 		return nil, err
 	}
 	N.GrowSocketBuffers(pc)
-	return pd.watch.watchMuxPacketConn(N.NewLenientPacketConn(pc)), nil
+	return pd.watch.watchMuxPacketConn(N.NewAnswerPacketConn(N.NewLenientPacketConn(pc), watchAnswers(rAddrPort.Addr()))), nil
 }
 
 type mieruDNSResolver struct {
@@ -131,7 +131,7 @@ func (m *Mieru) dial(ctx context.Context, addr net.Addr) (net.Conn, error) {
 // newClient returns a running client. It connects when first used.
 func (m *Mieru) newClient(config *mieruclient.ClientConfig, watch *pathWatch) (mieruclient.Client, error) {
 	withDialers := *config
-	withDialers.Dialer = peerTimeoutDialer{m.dialer, watch}
+	withDialers.Dialer = peerTimeoutDialer{newServerDialer(m.dialer, m.option.Server, m.option.DialerProxy), watch}
 	withDialers.PacketDialer = mieruPacketDialer{Dialer: m.dialer, watch: watch}
 	withDialers.Resolver = mieruDNSResolver{prefer: m.prefer}
 	client := mieruclient.NewClient()

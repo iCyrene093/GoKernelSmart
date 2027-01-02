@@ -394,6 +394,9 @@ func (v *Vmess) dialContext(ctx context.Context) (c net.Conn, err error) {
 		if err != nil {
 			return nil, err
 		}
+		if addr, ok := raw.RemoteAddr().(*net.UDPAddr); ok {
+			raw = N.NewAnswerConn(raw, watchAnswers(addr.AddrPort().Addr()))
+		}
 		c, err = mkcp.Dial(ctx, raw, v.option.MKCPOpts.Build())
 		if err != nil {
 			_ = raw.Close()

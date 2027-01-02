@@ -10,7 +10,6 @@ import (
 
 	"github.com/metacubex/mihomo/component/resolver/hosts"
 	"github.com/metacubex/mihomo/component/trie"
-	"github.com/metacubex/randv2"
 )
 
 var (
@@ -136,5 +135,5 @@ func (hv HostValue) RandIP() (netip.Addr, error) {
 	if hv.IsDomain {
 		return netip.Addr{}, errors.New("value type is error")
 	}
-	return hv.IPs[randv2.IntN(len(hv.IPs))], nil
+	return pickIP(hv.IPs), nil
 }

@@ -239,7 +239,7 @@ func (ss *ShadowSocks) DialContext(ctx context.Context, metadata *C.Metadata) (_
 	return NewConn(c, ss), err
 }
 
-func (ss *ShadowSocks) listenPacketContext(ctx context.Context) (net.PacketConn, net.Addr, error) {
+func (ss *ShadowSocks) listenPacketContext(ctx context.Context) (net.PacketConn, *net.UDPAddr, error) {
 	addr, err := resolveUDPAddr(ctx, "udp", ss.addr, ss.prefer)
 	if err != nil {
 		return nil, nil, err
@@ -257,7 +257,7 @@ func (ss *ShadowSocks) listenKcpTun(ctx context.Context) (net.PacketConn, net.Ad
 	if err != nil {
 		return nil, nil, err
 	}
-	return N.NewLenientPacketConn(pc), addr, nil
+	return N.NewAnswerPacketConn(N.NewLenientPacketConn(pc), watchAnswers(addr.AddrPort().Addr())), addr, nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
@@ -289,7 +289,7 @@ func (ss *ShadowSocks) ListenPacketContext(ctx context.Context, metadata *C.Meta
 	if err != nil {
 		return nil, err
 	}
-	socket := newDatagramSocket(pc)
+	socket := newDatagramSocket(pc, addr.AddrPort().Addr())
 	pc = newDatagramPacketConn(ss.method.DialPacketConn(bufio.NewBindPacketConn(socket, addr)), socket)
 	return NewPacketConn(pc, ss), nil
 }

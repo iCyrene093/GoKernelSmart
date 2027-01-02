@@ -130,6 +130,9 @@ func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 	if bindUDPAddr == nil {
 		err = errors.New("invalid UDP bind address")
 		return
+	} else if tcpAddr, ok := c.RemoteAddr().(*net.TCPAddr); bindUDPAddr.IP.IsUnspecified() && ok && ss.option.DialerProxy == "" {
+		// The domain may have the addresses of other servers as well.
+		bindUDPAddr.IP = tcpAddr.AddrPort().Addr().Unmap().AsSlice()
 	} else if bindUDPAddr.IP.IsUnspecified() {
 		serverAddr, err := resolveUDPAddr(ctx, "udp", ss.Addr(), C.IPv4Prefer)
 		if err != nil {
@@ -152,7 +155,7 @@ func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 		pc.Close()
 	}()
 
-	socket := newDatagramSocket(pc)
+	socket := newDatagramSocket(pc, bindUDPAddr.AddrPort().Addr())
 	return NewPacketConn(newDatagramPacketConn(&socksPacketConn{PacketConn: socket, rAddr: bindUDPAddr, tcpConn: c}, socket), ss), nil
 }
 

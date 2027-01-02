@@ -94,7 +94,7 @@ func (ssr *ShadowSocksR) ListenPacketContext(ctx context.Context, metadata *C.Me
 		return nil, err
 	}
 
-	socket := newDatagramSocket(pc)
+	socket := newDatagramSocket(pc, addr.AddrPort().Addr())
 	epc := ssr.cipher.PacketConn(N.NewEnhancePacketConn(socket))
 	epc = ssr.protocol.PacketConn(epc)
 	return NewPacketConn(newDatagramPacketConn(&ssrPacketConn{EnhancePacketConn: epc, rAddr: addr}, socket), ssr), nil

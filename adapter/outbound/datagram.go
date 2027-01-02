@@ -3,6 +3,7 @@ package outbound
 import (
 	"fmt"
 	"net"
+	"net/netip"
 
 	"github.com/metacubex/mihomo/common/atomic"
 	N "github.com/metacubex/mihomo/common/net"
@@ -20,21 +21,39 @@ import (
 // bypass it would go unnoticed.
 type datagramSocket struct {
 	network.NetPacketConn
-	failed atomic.Bool
+	failed  atomic.Bool
+	answers *N.AnswerWatch
 }
 
-func newDatagramSocket(pc net.PacketConn) *datagramSocket {
-	return &datagramSocket{NetPacketConn: bufio.NewPacketConn(pc)}
+func newDatagramSocket(pc net.PacketConn, server netip.Addr) *datagramSocket {
+	return &datagramSocket{NetPacketConn: bufio.NewPacketConn(pc), answers: watchAnswers(server)}
+}
+
+func (s *datagramSocket) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	s.answers.Sent()
+	return s.NetPacketConn.WriteTo(p, addr)
+}
+
+func (s *datagramSocket) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	s.answers.Sent()
+	return s.NetPacketConn.WritePacket(buffer, destination)
+}
+
+func (s *datagramSocket) Close() error {
+	s.answers.Check()
+	return s.NetPacketConn.Close()
 }
 
 func (s *datagramSocket) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	n, addr, err = s.NetPacketConn.ReadFrom(p)
+	s.answers.Received(n)
 	s.failed.Store(err != nil)
 	return
 }
 
 func (s *datagramSocket) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
 	destination, err = s.NetPacketConn.ReadPacket(buffer)
+	s.answers.Received(buffer.Len())
 	s.failed.Store(err != nil)
 	return
 }

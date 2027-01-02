@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
@@ -110,7 +111,7 @@ func (t *Tsubasa) dialPath(ctx context.Context, addr netip.AddrPort) (net.Packet
 	if err != nil {
 		return nil, nil, err
 	}
-	return pc, net.UDPAddrFromAddrPort(addr), nil
+	return N.NewAnswerPacketConn(pc, watchAnswers(addr.Addr())), net.UDPAddrFromAddrPort(addr), nil
 }
 
 // Close implements C.ProxyAdapter

@@ -348,7 +348,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 				if lerr != nil {
 					return nil, lerr
 				}
-				pc = N.NewLenientPacketConn(pc)
+				pc = N.NewAnswerPacketConn(N.NewLenientPacketConn(pc), watchAnswers(rAddrPort.Addr()))
 				if webrtcSecret != "" {
 					pc = webrtcobfs.WrapClientPacketConnWithConfig(pc, webrtcobfs.ClientConfig{
 						STUNSecret: webrtcSecret,

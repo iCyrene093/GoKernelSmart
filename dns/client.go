@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -41,6 +42,17 @@ func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) 
 	}
 	defer conn.Close()
 
+	// When the server has several addresses, others are preferred after this one was silent.
+	answers := N.NewAnswerWatch(func(answers bool) {
+		if server, ok := conn.RemoteAddr().(*net.UDPAddr); ok {
+			resolver.NoteAnswer(server.AddrPort().Addr(), answers)
+		}
+	})
+	if network == "udp" {
+		answers.Sent()
+		defer answers.Check()
+	}
+
 	// miekg/dns ExchangeContext doesn't respond to context cancel.
 	// this is a workaround
 	type result struct {
@@ -65,6 +77,9 @@ func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) 
 		msg, _, err := dClient.ExchangeWithConn(m, dConn)
 		if stopResend != nil {
 			stopResend()
+			if msg != nil {
+				answers.Received(msg.Len())
+			}
 		}
 
 		// Resolvers MUST resend queries over TCP if they receive a truncated UDP response (with TC=1 set)!

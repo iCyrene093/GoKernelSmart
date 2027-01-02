@@ -7,12 +7,16 @@ import (
 
 type EnhancePacketConn = packet.EnhancePacketConn
 type WaitReadFrom = packet.WaitReadFrom
+type AnswerWatch = packet.AnswerWatch
 
 var NewEnhancePacketConn = packet.NewEnhancePacketConn
 var NewThreadSafePacketConn = packet.NewThreadSafePacketConn
 var NewRefPacketConn = packet.NewRefPacketConn
 var NewLenientPacketConn = packet.NewLenientPacketConn
 var NewLenientConn = packet.NewLenientConn
+var NewAnswerPacketConn = packet.NewAnswerPacketConn
+var NewAnswerConn = packet.NewAnswerConn
+var NewAnswerWatch = packet.NewAnswerWatch
 var IsPacketLost = packet.IsPacketLost
 var GrowSocketBuffers = packet.GrowSocketBuffers
 

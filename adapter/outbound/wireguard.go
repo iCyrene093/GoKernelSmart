@@ -693,6 +693,9 @@ func (w *WireGuard) recoverServerAddr(ctx context.Context) {
 		ctx, cancel := context.WithTimeout(w.runCtx, wireGuardResolveTimeout)
 		defer cancel()
 		log.Debugln("[WG](%s) no handshake, resolve the server again", w.option.Name)
+		for _, endpoint := range wireGuardSilentEndpoints(state, time.Now()) {
+			resolver.NoteAnswer(endpoint.Addr(), false) // the server may have another address
+		}
 		w.applyServerAddr(ctx)
 		w.serverAddrTime.Store(time.Now()) // also wait after a failure
 	}()
@@ -743,7 +746,30 @@ func wireGuardHasSession(state string, now time.Time) bool {
 
 // wireGuardSessions counts the peers with and without a session.
 func wireGuardSessions(state string, now time.Time) (with, without int) {
+	with, silent := wireGuardPeers(state, now)
+	return with, len(silent)
+}
+
+// wireGuardSilentEndpoints returns the addresses of the peers without a session.
+func wireGuardSilentEndpoints(state string, now time.Time) (endpoints []netip.AddrPort) {
+	_, silent := wireGuardPeers(state, now)
+	for _, endpoint := range silent {
+		if addrPort, err := netip.ParseAddrPort(endpoint); err == nil {
+			endpoints = append(endpoints, addrPort)
+		}
+	}
+	return
+}
+
+// wireGuardPeers counts the peers with a session, and returns the endpoints of the others.
+func wireGuardPeers(state string, now time.Time) (with int, silent []string) {
+	endpoint := "" // comes before the handshake
 	for _, line := range strings.Split(state, "\n") {
+		if strings.HasPrefix(line, "public_key=") {
+			endpoint = ""
+		} else if value, found := strings.CutPrefix(line, "endpoint="); found {
+			endpoint = value
+		}
 		value, found := strings.CutPrefix(line, "last_handshake_time_sec=")
 		if !found {
 			continue
@@ -755,12 +781,12 @@ func wireGuardSessions(state string, now time.Time) (with, without int) {
 		age := now.Sub(time.Unix(sec, 0))
 		// The system clock was set back since a handshake in the future.
 		if age > wireGuardSessionLifetime || age < -wireGuardSessionLifetime {
-			without++
+			silent = append(silent, endpoint)
 		} else {
 			with++
 		}
 	}
-	return with, without
+	return with, silent
 }
 
 func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, error) {

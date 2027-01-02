@@ -113,17 +113,18 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 	if echConfig != nil {
 		cfg.ResolveECH = echConfig.GetEncryptedClientHelloConfigList
 	}
+	tcpDialer := newServerDialer(base.dialer, option.Server, option.DialerProxy)
 	client, err := newSharedClient(func(watch *pathWatch) (*naiveproxy.Client, error) {
 		cfg := cfg
 		switch cfg.Protocol {
 		case "", "https":
-			cfg.Dialer = peerTimeoutDialer{Dialer: base.dialer, watch: watch}
+			cfg.Dialer = peerTimeoutDialer{Dialer: tcpDialer, watch: watch}
 		case "quic": // moves to a new path itself, but not to smaller packets
 			var received atomic.Uint64
 			cfg.Dialer = countingDialer{Dialer: base.dialer, received: &received}
 			watch.watchBytes(received.Load)
 		default: // http has a connection for each tunnel
-			cfg.Dialer = base.dialer
+			cfg.Dialer = tcpDialer
 		}
 		return naiveproxy.NewClient(cfg)
 	}, (*naiveproxy.Client).Close)
@@ -197,7 +198,11 @@ func (d countingDialer) DialContext(ctx context.Context, network, address string
 	if err != nil {
 		return nil, err
 	}
-	return &countingConn{Conn: N.NewLenientConn(conn), received: d.received}, nil
+	conn = N.NewLenientConn(conn)
+	if addrPort, err := netip.ParseAddrPort(address); err == nil {
+		conn = N.NewAnswerConn(conn, watchAnswers(addrPort.Addr()))
+	}
+	return &countingConn{Conn: conn, received: d.received}, nil
 }
 
 // countingConn has no ReaderReplaceable: reads past it would not be counted.
