@@ -590,10 +590,73 @@ func keepIPTables(cfg *config.Config) bool {
 	return true
 }
 
-func updateIPTables(cfg *config.Config, reload bool) {
-	if keepIPTables(cfg) {
-		return
+// iptablesInterval is how often it is checked that the rules are still there.
+const iptablesInterval = 20 * time.Second
+
+var (
+	iptablesAccess sync.Mutex    // to be locked after mux
+	iptablesStop   chan struct{} // nil unless they are watched
+)
+
+func stopIPTablesWatch() {
+	if iptablesStop != nil {
+		close(iptablesStop)
+		iptablesStop = nil
 	}
+}
+
+func updateIPTables(cfg *config.Config, reload bool) {
+	iptablesAccess.Lock()
+	defer iptablesAccess.Unlock()
+	stopIPTablesWatch()
+	if !keepIPTables(cfg) {
+		setIPTables(cfg, reload)
+	}
+	if runtime.GOOS == "linux" && cfg.IPTables.Enable && !cfg.General.Tun.Enable {
+		iptablesStop = make(chan struct{})
+		go watchIPTables(&config.Config{General: cfg.General, IPTables: cfg.IPTables, DNS: cfg.DNS}, iptablesStop)
+	}
+}
+
+// watchIPTables puts the rules back when something removed them, like a firewall that starts
+// again. Nothing was proxied until the next reload otherwise.
+func watchIPTables(cfg *config.Config, stop <-chan struct{}) {
+	// check returns false when the rules are missing.
+	check := func(missing func()) bool {
+		mux.Lock() // a new config changes the routing mark
+		defer mux.Unlock()
+		iptablesAccess.Lock()
+		defer iptablesAccess.Unlock()
+		select {
+		case <-stop:
+			return true
+		default:
+		}
+		if keepIPTables(cfg) {
+			return true
+		}
+		missing()
+		return false
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		case <-time.After(iptablesInterval):
+		}
+		if check(func() {}) {
+			continue
+		}
+		// It can't tell while another program changes the rules.
+		time.Sleep(2 * time.Second)
+		check(func() {
+			log.Warnln("[IPTABLES] The rules were removed by another program, setting them again")
+			setIPTables(cfg, true)
+		})
+	}
+}
+
+func setIPTables(cfg *config.Config, reload bool) {
 	tproxy.CleanupTProxyIPTables()
 
 	iptables := cfg.IPTables
@@ -673,7 +736,10 @@ func closeSmart() {
 
 func Shutdown() {
 	listener.Cleanup()
+	iptablesAccess.Lock()
+	stopIPTablesWatch()
 	tproxy.CleanupTProxyIPTables()
+	iptablesAccess.Unlock()
 	resolver.StoreFakePoolState()
 
 	closeSmart()

@@ -5,12 +5,14 @@ package sing_tun
 import (
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/log"
 
 	mdnetlink "github.com/mdlayher/netlink"
+	"github.com/metacubex/nftables"
 	tun "github.com/metacubex/sing-tun"
 	"github.com/sagernet/netlink"
 	"golang.org/x/sys/unix"
@@ -22,14 +24,18 @@ const downGrace = 3 * time.Second
 // deviceWatch tells when the device of the TUN is of no use any more: when another program
 // removed it, set it down, or took its routes or addresses away. The system drops the routes
 // of a device that is set down, so the restart of a network service that knows the device is
-// enough. From then on no connection reached the TUN until this program started again.
+// enough. From then on no connection reached the TUN until this program started again. The
+// same goes for the rules of auto-redirect, which a restarted firewall often removes together
+// with all others.
 type deviceWatch struct {
-	events *mdnetlink.Conn
-	lost   func(reason string)
-	index  int
-	family int
-	table  int
-	start  deviceState
+	events   *mdnetlink.Conn
+	nft      *mdnetlink.Conn // nil without auto-redirect
+	nftTable string
+	lost     func(reason string)
+	index    int
+	family   int
+	table    int
+	start    deviceState
 
 	access sync.Mutex
 	down   time.Time
@@ -38,8 +44,9 @@ type deviceWatch struct {
 
 type deviceState struct{ exists, up, address, routes bool }
 
-// watchDevice calls lost once, at most, and not any more after Close.
-func watchDevice(options tun.Options, lost func(reason string)) *deviceWatch {
+// watchDevice calls lost once, at most, and not any more after Close. nftTable is empty without
+// auto-redirect.
+func watchDevice(options tun.Options, nftTable string, lost func(reason string)) *deviceWatch {
 	link, err := netlink.LinkByName(options.Name)
 	if err != nil {
 		log.Debugln("[TUN] not watching the device: %s", err)
@@ -65,14 +72,49 @@ func watchDevice(options tun.Options, lost func(reason string)) *deviceWatch {
 		}
 		return nil
 	}
-	go w.watch()
+	if nftTable != "" && nftTableExists(nftTable) {
+		w.nftTable = nftTable
+		w.nft, err = mdnetlink.Dial(unix.NETLINK_NETFILTER, nil)
+		if err == nil {
+			err = w.nft.JoinGroup(unix.NFNLGRP_NFTABLES)
+		}
+		if err == nil {
+			go w.watch(w.nft, w.checkTable)
+		} else {
+			log.Debugln("[TUN] not watching nftables: %s", err)
+		}
+	}
+	go w.watch(w.events, w.check)
 	return w
 }
 
-func (w *deviceWatch) watch() {
-	check := later(w.check, checkDelay)
+// nftTableExists returns true when it can't tell.
+func nftTableExists(name string) bool {
+	nft, err := nftables.New()
+	if err != nil {
+		return true
+	}
+	defer nft.CloseLasting()
+	_, err = nft.ListTableOfFamily(name, nftables.TableFamilyINet)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+func (w *deviceWatch) checkTable() {
+	if nftTableExists(w.nftTable) {
+		return
+	}
+	w.access.Lock()
+	defer w.access.Unlock()
+	if !w.closed {
+		w.closeLocked()
+		go w.lost("lost its nftables rules")
+	}
+}
+
+func (w *deviceWatch) watch(events *mdnetlink.Conn, f func()) {
+	check := later(f, checkDelay)
 	for {
-		_, err := w.events.Receive()
+		_, err := events.Receive()
 		if w.isClosed() {
 			return
 		}
@@ -149,9 +191,16 @@ func (w *deviceWatch) check() {
 		w.down = time.Time{}
 	}
 	if reason != "" {
-		w.closed = true
-		_ = w.events.Close()
+		w.closeLocked()
 		go w.lost(reason)
+	}
+}
+
+func (w *deviceWatch) closeLocked() {
+	w.closed = true
+	_ = w.events.Close()
+	if w.nft != nil {
+		_ = w.nft.Close()
 	}
 }
 
@@ -161,9 +210,8 @@ func (w *deviceWatch) Close() error {
 	}
 	w.access.Lock()
 	defer w.access.Unlock()
-	if w.closed {
-		return nil
+	if !w.closed {
+		w.closeLocked()
 	}
-	w.closed = true
-	return w.events.Close()
+	return nil
 }

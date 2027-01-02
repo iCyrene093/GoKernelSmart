@@ -713,9 +713,14 @@ func (l *Listener) Close() error {
 // WatchDevice has lost called, once, when the device can't be used any more and the listener
 // is to be replaced. Call it at most once and not together with Close.
 func (l *Listener) WatchDevice(lost func(reason string)) {
-	if l.tunIf != nil && l.options.FileDescriptor == 0 {
-		l.deviceWatch = watchDevice(l.deviceOptions, lost)
+	if l.tunIf == nil || l.options.FileDescriptor != 0 {
+		return
 	}
+	nftTable := ""
+	if l.autoRedirect != nil {
+		nftTable = autoRedirectTable
+	}
+	l.deviceWatch = watchDevice(l.deviceOptions, nftTable, lost)
 }
 
 func (l *Listener) Config() LC.Tun {

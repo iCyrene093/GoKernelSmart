@@ -161,8 +161,11 @@ func CleanupTProxyIPTables() {
 
 	dialer.DefaultRoutingMark.CompareAndSwap(2158, 0)
 
+	execCmd := execCmd
 	if _, err := cmd.ExecCmd("iptables -t mangle -L mihomo_divert"); err != nil {
-		return
+		// Something else removed rules, but maybe not those in the other tables. Left there
+		// they would send the DNS queries of the network to a port that nobody listens on.
+		execCmd = tryCmd
 	}
 
 	// clean route
@@ -236,6 +239,13 @@ func addLocalnetworkToChain(chain string, bypass []string) {
 	execCmd(fmt.Sprintf("iptables -t mangle -A %s -d 224.0.0.0/4 -j RETURN", chain))
 	execCmd(fmt.Sprintf("iptables -t mangle -A %s -d 240.0.0.0/4 -j RETURN", chain))
 	execCmd(fmt.Sprintf("iptables -t mangle -A %s -d 255.255.255.255/32 -j RETURN", chain))
+}
+
+// tryCmd is for what may fail as expected.
+func tryCmd(cmdStr string) {
+	if _, err := cmd.ExecCmd(cmdStr); err != nil {
+		log.Debugln("[IPTABLES] %s: %v", cmdStr, err)
+	}
 }
 
 func execCmd(cmdStr string) {
