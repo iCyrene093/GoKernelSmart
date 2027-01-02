@@ -345,6 +345,13 @@ func TestInboundVless_JLS(t *testing.T) {
 		JLSOpts:    outbound.JLSOptions{Username: username, Password: password},
 	}
 	testInboundVlessUTLS(t, inboundOptions, outboundOptions)
+	t.Run("grpc", func(t *testing.T) {
+		inboundOptions, outboundOptions := inboundOptions, outboundOptions
+		inboundOptions.GrpcServiceName = "GunService"
+		outboundOptions.Network = "grpc"
+		outboundOptions.GrpcOpts = outbound.GrpcOptions{GrpcServiceName: "GunService"}
+		testInboundVlessUTLS(t, inboundOptions, outboundOptions)
+	})
 }
 
 func TestInboundVless_Reality(t *testing.T) {
