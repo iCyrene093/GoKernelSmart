@@ -179,6 +179,7 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 }
 
 type yamuxStream interface {
+	SetReadDeadline(t time.Time) error
 	CloseWrite() error
 	Reset() error
 }
@@ -202,7 +203,9 @@ func newYamuxConn(conn net.Conn) net.Conn {
 func (c *yamuxConn) CloseWrite() error { return c.stream.CloseWrite() }
 
 func (c *yamuxConn) Close() error {
-	_ = c.stream.CloseWrite() // first, or the server could drop what was written
+	// The others wait for as long as the connection takes nothing more, like on a dead path.
+	_ = c.stream.SetReadDeadline(time.Unix(1, 0))
+	_ = c.stream.CloseWrite() // before the reset, or the server could drop what was written
 	_ = c.stream.Reset()      // does nothing if the server has finished too
 	return c.ExtendedConn.Close()
 }

@@ -78,6 +78,44 @@ func TestYamuxConnHalfClose(t *testing.T) {
 	require.NoError(t, client.Close())
 }
 
+func TestYamuxConnCloseEndsReadOnDeadPath(t *testing.T) {
+	local, remote := net.Pipe() // takes nothing
+	t.Cleanup(func() {
+		_ = local.Close()
+		_ = remote.Close()
+	})
+	config := yamux.DefaultConfig()
+	config.LogOutput = io.Discard
+	session, err := yamux.Client(local, config, nil)
+	require.NoError(t, err)
+	stream, err := session.OpenStream(context.Background())
+	require.NoError(t, err)
+	upload, err := session.OpenStream(context.Background())
+	require.NoError(t, err)
+	go func() { // fills the queue of the session
+		for {
+			if _, err := upload.Write([]byte{0}); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	client := newYamuxConn(stream)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Read(make([]byte, 1))
+		done <- err
+	}()
+	go client.Close()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		require.Fail(t, "the read still waits")
+	}
+}
+
 type muxServer struct{}
 
 func (muxServer) NewConnection(_ context.Context, conn net.Conn, _ M.Metadata) error {
