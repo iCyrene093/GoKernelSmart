@@ -21,9 +21,11 @@ func TestTProxyIPTablesInPlace(t *testing.T) {
 	dir := t.TempDir()
 	calls := filepath.Join(dir, "calls")
 	missing := filepath.Join(dir, "missing")
+	locked := filepath.Join(dir, "locked") // once
 	for _, name := range []string{"iptables", "ip"} {
 		script := "#!/bin/sh\n" +
 			"echo \"" + name + " $*\" >> " + calls + "\n" +
+			"[ -e " + locked + " ] && { rm " + locked + "; echo 'Another app is currently holding the xtables lock' >&2; exit 4; }\n" +
 			"[ -e " + missing + " ] && case \" $* \" in *\" -C \"*) exit 1;; esac\n" +
 			"case \"$*\" in\n" +
 			"*'rule list') echo '32765: from all fwmark 0x2d0 lookup 720';;\n" +
@@ -56,6 +58,11 @@ func TestTProxyIPTablesInPlace(t *testing.T) {
 	require.False(t, TProxyIPTablesInPlace("lo", bypass, 7893, false, 0, 2158))
 	require.False(t, TProxyIPTablesInPlace("lo", bypass, 7893, true, 1054, 2158))
 	require.False(t, TProxyIPTablesInPlace("lo", bypass, 7893, true, 1053, 1))
+
+	// someone else changes other rules
+	require.NoError(t, os.WriteFile(locked, nil, 0o644))
+	require.True(t, inPlace())
+	require.NoFileExists(t, locked)
 
 	// removed by someone else
 	require.NoError(t, os.WriteFile(missing, nil, 0o644))

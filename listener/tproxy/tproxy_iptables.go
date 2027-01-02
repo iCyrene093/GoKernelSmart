@@ -6,6 +6,7 @@ import (
 	"net"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/metacubex/mihomo/common/cmd"
 	"github.com/metacubex/mihomo/component/dialer"
@@ -48,7 +49,7 @@ func TProxyIPTablesInPlace(ifname string, bypass []string, tport uint16, dnsredi
 		checks = append(checks, "iptables -t nat -C OUTPUT -p udp --dport 53 -j mihomo_dns_output")
 	}
 	for _, check := range checks {
-		if _, err := cmd.ExecCmd(check); err != nil {
+		if _, err := run(check); err != nil {
 			return false
 		}
 	}
@@ -162,7 +163,7 @@ func CleanupTProxyIPTables() {
 	dialer.DefaultRoutingMark.CompareAndSwap(2158, 0)
 
 	execCmd := execCmd
-	if _, err := cmd.ExecCmd("iptables -t mangle -L mihomo_divert"); err != nil {
+	if _, err := run("iptables -t mangle -L mihomo_divert"); err != nil {
 		// Something else removed rules, but maybe not those in the other tables. Left there
 		// they would send the DNS queries of the network to a port that nobody listens on.
 		execCmd = tryCmd
@@ -241,9 +242,21 @@ func addLocalnetworkToChain(chain string, bypass []string) {
 	execCmd(fmt.Sprintf("iptables -t mangle -A %s -d 255.255.255.255/32 -j RETURN", chain))
 }
 
+// run waits up to 2 seconds while another program changes the tables. iptables fails at once
+// with this status then, unless it is told to wait, which old versions can't.
+func run(cmdStr string) (out string, err error) {
+	for i := 0; i < 20; i++ {
+		if out, err = cmd.ExecCmd(cmdStr); err == nil || !strings.HasPrefix(err.Error(), "exit status 4,") {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return out, err
+}
+
 // tryCmd is for what may fail as expected.
 func tryCmd(cmdStr string) {
-	if _, err := cmd.ExecCmd(cmdStr); err != nil {
+	if _, err := run(cmdStr); err != nil {
 		log.Debugln("[IPTABLES] %s: %v", cmdStr, err)
 	}
 }
@@ -251,7 +264,7 @@ func tryCmd(cmdStr string) {
 func execCmd(cmdStr string) {
 	log.Debugln("[IPTABLES] %s", cmdStr)
 
-	_, err := cmd.ExecCmd(cmdStr)
+	_, err := run(cmdStr)
 	if err != nil {
 		log.Warnln("[IPTABLES] exec cmd: %v", err)
 	}
