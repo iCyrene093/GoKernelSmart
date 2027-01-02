@@ -3,6 +3,7 @@ package cachefile
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -58,7 +59,19 @@ func verifyFile(path string) error {
 		return nil // can't tell
 	}
 	defer file.Close()
-	return verify(file)
+	if err = verify(file); errors.Is(err, errDamaged) {
+		return err
+	}
+	return nil
+}
+
+// readAt only calls the file damaged if it ends too early.
+func readAt(file io.ReaderAt, b []byte, offset int64) error {
+	_, err := file.ReadAt(b, offset)
+	if errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: too short", errDamaged)
+	}
+	return err
 }
 
 func verify(file io.ReaderAt) error {
@@ -83,8 +96,10 @@ func readMeta(file io.ReaderAt) (root, freelist uint64, v *verifier, err error) 
 	}
 	for i, offset := range offsets {
 		b := make([]byte, pageHeaderSize+metaSize)
-		if _, err := file.ReadAt(b, offset); err != nil {
+		if err = readAt(file, b, offset); errors.Is(err, errDamaged) {
 			continue
+		} else if err != nil {
+			return 0, 0, nil, err
 		}
 		meta := b[pageHeaderSize:]
 		checksum := fnv.New64a()
@@ -107,9 +122,8 @@ func readMeta(file io.ReaderAt) (root, freelist uint64, v *verifier, err error) 
 	if v.end < 3 || v.end > 1<<36 {
 		return 0, 0, nil, fmt.Errorf("%w: %d pages", errDamaged, v.end)
 	}
-	last := make([]byte, 1)
-	if _, err = file.ReadAt(last, int64(v.end)*int64(v.pageSize)-1); err != nil {
-		return 0, 0, nil, fmt.Errorf("%w: too short", errDamaged)
+	if err = readAt(file, make([]byte, 1), int64(v.end)*int64(v.pageSize)-1); err != nil {
+		return 0, 0, nil, err
 	}
 	v.used = make([]bool, v.end)
 	v.used[0], v.used[1] = true, true
@@ -136,8 +150,8 @@ func (v *verifier) read(id uint64) (p pageData, err error) {
 	}
 	offset := int64(id) * int64(v.pageSize)
 	p.data = make([]byte, v.pageSize)
-	if _, err = v.file.ReadAt(p.data, offset); err != nil {
-		return p, fmt.Errorf("%w: page %d: %v", errDamaged, id, err)
+	if err = readAt(v.file, p.data, offset); err != nil {
+		return p, err
 	}
 	overflow := nativeEndian.Uint32(p.data[12:])
 	if nativeEndian.Uint64(p.data) != id || overflow > maxPageOverflow {
@@ -148,8 +162,8 @@ func (v *verifier) read(id uint64) (p pageData, err error) {
 	}
 	if overflow > 0 {
 		p.data = append(p.data, make([]byte, int(overflow)*v.pageSize)...)
-		if _, err = v.file.ReadAt(p.data[v.pageSize:], offset+int64(v.pageSize)); err != nil {
-			return p, fmt.Errorf("%w: page %d: %v", errDamaged, id, err)
+		if err = readAt(v.file, p.data[v.pageSize:], offset+int64(v.pageSize)); err != nil {
+			return p, err
 		}
 	}
 	p.flags, p.count = nativeEndian.Uint16(p.data[8:]), int(nativeEndian.Uint16(p.data[10:]))

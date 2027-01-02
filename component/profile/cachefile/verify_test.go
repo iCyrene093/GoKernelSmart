@@ -124,3 +124,34 @@ func TestVerifyLostWrites(t *testing.T) {
 	}
 	require.Greater(t, damaged, 10)
 }
+
+type brokenDisk struct {
+	*bytes.Reader
+	behind int64
+}
+
+func (d brokenDisk) ReadAt(b []byte, offset int64) (int, error) {
+	if offset >= d.behind {
+		return 0, errors.New("input/output error")
+	}
+	return d.Reader.ReadAt(b, offset)
+}
+
+// The file must not be replaced when it can't be read now.
+func TestVerifyReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	db, err := bbolt.Open(path, 0o600, &bbolt.Options{NoSync: true, PageSize: 4096})
+	require.NoError(t, err)
+	randomWrites(t, db, rand.New(rand.NewSource(1)), 5, 300)
+	require.NoError(t, db.Close())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	for _, behind := range []int64{0, 4096, 8192, 20000} {
+		err = verify(brokenDisk{bytes.NewReader(data), behind})
+		require.Error(t, err)
+		require.NotErrorIs(t, err, errDamaged)
+	}
+	require.NoError(t, verify(bytes.NewReader(data)))
+	require.ErrorIs(t, verify(bytes.NewReader(data[:9000])), errDamaged)
+	require.ErrorIs(t, verify(bytes.NewReader(nil)), errDamaged)
+}
