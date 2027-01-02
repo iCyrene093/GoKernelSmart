@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -71,4 +72,31 @@ func TestRelayKeepsWhatArrived(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "data", string(b))
 	<-done
+}
+
+// stuckConn can't end a Read, like an HTTP/2 stream on a connection whose path is dead.
+type stuckConn struct{ N.ExtendedConn }
+
+func (c stuckConn) Read(b []byte) (int, error) {
+	n, err := c.ExtendedConn.Read(b)
+	if err != nil {
+		select {}
+	}
+	return n, err
+}
+
+func (stuckConn) Close() error { return nil }
+
+func TestAbortDoesNotWaitForRead(t *testing.T) {
+	inbound, client := net.Pipe()
+	defer client.Close()
+	local, server := net.Pipe()
+	defer server.Close()
+	tracker := statistic.NewTCPTracker(testConn{ExtendedConn: N.NewExtendedConn(stuckConn{N.NewExtendedConn(local)})}, statistic.DefaultManager, &C.Metadata{}, nil, 0, 0, false)
+	go handleSocket(inbound, tracker)
+	_ = tracker.Close() // the timeout of Close is running already
+	require.NoError(t, tracker.Abort())
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(releaseTimeout/4)))
+	_, err := client.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
 }

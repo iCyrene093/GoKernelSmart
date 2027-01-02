@@ -15,7 +15,7 @@ type closeTestTracker struct {
 	closed chan struct{}
 }
 
-func (c *closeTestTracker) Close() error {
+func (c *closeTestTracker) Abort() error {
 	if c.blocks != nil {
 		<-c.blocks
 	}

@@ -20,6 +20,9 @@ import (
 type Tracker interface {
 	ID() string
 	Close() error
+	// Abort is Close for a connection that is lost or unwanted: what arrived on it and the
+	// application didn't read yet doesn't matter much anymore, but not to wait for the rest does.
+	Abort() error
 	Info() *TrackerInfo
 	C.Connection
 }
@@ -66,6 +69,7 @@ type tcpTracker struct {
 	halfClose     *time.Timer
 	halfCloseSeen int64
 	closed        bool
+	aborted       bool
 	release       func() // see AfterClose
 	releaseAfter  time.Duration
 	releaseTimer  *time.Timer
@@ -182,6 +186,9 @@ func (tt *tcpTracker) AfterClose(timeout time.Duration, f func()) (stop func()) 
 	tt.halfCloseMu.Lock()
 	defer tt.halfCloseMu.Unlock()
 	tt.release, tt.releaseAfter = f, timeout
+	if tt.aborted {
+		tt.releaseAfter = abortTimeout
+	}
 	if tt.closed {
 		tt.releaseLocked()
 	}
@@ -199,6 +206,25 @@ func (tt *tcpTracker) releaseLocked() {
 	if tt.release != nil && tt.releaseTimer == nil {
 		tt.releaseTimer = time.AfterFunc(tt.releaseAfter, tt.release)
 	}
+}
+
+// abortTimeout replaces the timeout of AfterClose once the connection is aborted.
+const abortTimeout = time.Second
+
+// Abort doesn't rely on Close to end a blocked Read. An HTTP/2 stream with new data first
+// reports that to the server, and waits as long as the shared connection takes nothing more.
+// If its path is dead, that is until the connection times out.
+func (tt *tcpTracker) Abort() error {
+	tt.halfCloseMu.Lock()
+	tt.aborted = true
+	if tt.releaseAfter > abortTimeout {
+		tt.releaseAfter = abortTimeout
+	}
+	if tt.release != nil && tt.releaseTimer != nil && tt.releaseTimer.Stop() {
+		tt.releaseTimer.Reset(abortTimeout)
+	}
+	tt.halfCloseMu.Unlock()
+	return tt.Close()
 }
 
 func (tt *tcpTracker) Close() error {
@@ -311,6 +337,8 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 	ut.TrackerInfo.MaxUploadRate.Store(ut.uploadBucketWindow.updateMaxRate(upload))
 	return n, err
 }
+
+func (ut *udpTracker) Abort() error { return ut.Close() }
 
 func (ut *udpTracker) Close() error {
 	ut.manager.Leave(ut) // like for TCP

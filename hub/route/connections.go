@@ -102,7 +102,7 @@ func closeTrackers(trackers ...statistic.Tracker) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = c.Close()
+			_ = c.Abort()
 		}()
 	}
 	done := make(chan struct{})

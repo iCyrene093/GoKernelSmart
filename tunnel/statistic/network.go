@@ -217,7 +217,7 @@ func (m *Manager) checkNetwork(addrs *lostAddrs, notified bool) (next time.Durat
 			local := localAddrPort(conn.LocalAddr())
 			if addrs.gone(local.Addr(), now) && !mptcp.HasOtherPath(local) {
 				count++
-				go c.Close() // may block on writing to the dead connection
+				go c.Abort() // may block on writing to the dead connection
 			}
 			return true
 		})
