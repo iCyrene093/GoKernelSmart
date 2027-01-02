@@ -57,7 +57,8 @@ const (
 	// sshSlowOpen is how long a stream takes to open until the connection gets probed.
 	sshSlowOpen = 2 * time.Second
 	// sshSlowAnswer is how long a probe takes on a connection that has no use for new streams.
-	sshSlowAnswer = 3 * time.Second
+	// That is known before the stream gives up, so that the next one gets another connection.
+	sshSlowAnswer = 2500 * time.Millisecond
 )
 
 // sshConnecting is what the streams wait for that need a connection.
