@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -77,8 +78,9 @@ func (l ListenConfig) Listen(ctx context.Context, network, address string) (net.
 	return NewRetryListener(listener), nil
 }
 
-// retryListener waits out temporary errors, such as running out of file
-// descriptors. Many of the users of a listener stop for good on any error.
+// retryListener waits out all errors, such as running out of file descriptors or memory. Many
+// of the users of a listener stop for good on any, or on one that isn't called temporary: the
+// system also reports there what is wrong with a single new connection.
 type retryListener struct {
 	net.Listener
 }
@@ -92,14 +94,14 @@ func (l *retryListener) Accept() (net.Conn, error) {
 	for {
 		conn, err := l.Listener.Accept()
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Temporary() {
-				if delay = delay*2 + 5*time.Millisecond; delay > time.Second {
-					delay = time.Second
-				}
-				time.Sleep(delay)
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				return nil, err
 			}
-			return nil, err
+			if delay = delay*2 + 5*time.Millisecond; delay > time.Second {
+				delay = time.Second
+			}
+			time.Sleep(delay)
+			continue
 		}
 		return conn, nil
 	}
