@@ -68,7 +68,7 @@ func (c *pooledClient) refused(now time.Time) {
 
 // use is called for each new stream.
 func (c *pooledClient) use(now time.Time) {
-	if received := c.PacketsReceived(); received == 0 || received != c.seen {
+	if received := c.Acknowledged(); received == 0 || received != c.seen {
 		c.seen, c.since = received, now
 	}
 	c.SetLastVisited(now)
@@ -82,7 +82,7 @@ func (c *pooledClient) stalled(now time.Time) bool {
 }
 
 func (c *pooledClient) silent(now time.Time) bool {
-	received := c.PacketsReceived() // 0 without a connection, there is nothing to replace then
+	received := c.Acknowledged() // 0 without a connection, there is nothing to replace then
 	return received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
 }
 
@@ -291,7 +291,7 @@ func (t *PoolClient) getClient(udp bool) (*pooledClient, error) {
 			// Its streams go on if the path recovers, only new ones avoid it. The path of one
 			// that wasn't used after another stalled is most likely dead as well, and it
 			// would take the timeout again to find out.
-			if !client.stalled(now) && (silence.IsZero() || client.since.After(silence) || client.PacketsReceived() == 0) {
+			if !client.stalled(now) && (silence.IsZero() || client.since.After(silence) || client.Acknowledged() == 0) {
 				if client.streams.Exhausted(stallTimeout) {
 					exhausted = append(exhausted, client)
 				} else {

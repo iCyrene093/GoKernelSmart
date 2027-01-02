@@ -66,10 +66,17 @@ func (c *Client) createConn(ctx context.Context, dial DialFn) (*smux.Session, er
 	}
 
 	config := c.config
+	var watch SessionWatch
+	if config.Watch != nil {
+		conn, watch = config.Watch(conn)
+	}
 	convid := randv2.Uint32()
 	kcpconn, err := kcp.NewConn4(convid, addr, c.block, config.DataShard, config.ParityShard, true, conn)
 	if err != nil {
 		_ = conn.Close()
+		if watch.Closed != nil {
+			watch.Closed()
+		}
 		return nil, err
 	}
 	kcpconn.SetStreamMode(true)
@@ -93,17 +100,17 @@ func (c *Client) createConn(ctx context.Context, dial DialFn) (*smux.Session, er
 		smuxConfig.KeepAliveTimeout = 3 * smuxConfig.KeepAliveInterval
 	}
 
-	if err := smux.VerifyConfig(smuxConfig); err != nil {
-		_ = kcpconn.Close()
-		return nil, err
-	}
-
-	if config.OnProgress != nil {
-		config.OnProgress()
-	}
-	var netConn net.Conn = &sessionConn{UDPSession: kcpconn, onRead: config.OnProgress}
+	var netConn net.Conn = &sessionConn{UDPSession: kcpconn, watch: watch}
 	if !config.NoComp {
 		netConn = NewCompStream(netConn)
+	}
+	if watch.Read != nil {
+		netConn = newSmuxConn(netConn, watch.Read)
+	}
+
+	if err := smux.VerifyConfig(smuxConfig); err != nil {
+		_ = netConn.Close()
+		return nil, err
 	}
 	// stream multiplex
 	return smux.Client(netConn, smuxConfig)

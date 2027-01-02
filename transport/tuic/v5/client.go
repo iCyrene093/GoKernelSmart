@@ -57,9 +57,9 @@ func (t *clientImpl) OpenStreams() int64 {
 	return t.openStreams.Load()
 }
 
-func (t *clientImpl) PacketsReceived() uint64 {
+func (t *clientImpl) Acknowledged() uint64 {
 	if quicConn := t.statsConn.Load(); quicConn != nil {
-		return quicConn.ConnectionStats().PacketsReceived
+		return uint64(quicConn.ConnectionStats().LatestRTT)
 	}
 	return 0
 }

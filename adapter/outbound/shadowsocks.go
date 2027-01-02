@@ -476,7 +476,10 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 
 		kcptunClient, err = newSharedClient(func(watch *pathWatch) (*kcptun.Client, error) {
 			return kcptun.NewClient(kcptun.Config{
-				OnProgress:   func() { watch.progress.Add(1) },
+				Watch: func(pc net.PacketConn) (net.PacketConn, kcptun.SessionWatch) {
+					read, written, closed := watch.watchSession()
+					return watch.watchPacketConn(pc), kcptun.SessionWatch{Read: read, Written: written, Closed: closed}
+				},
 				Key:          kcptunOpt.Key,
 				Crypt:        kcptunOpt.Crypt,
 				Mode:         kcptunOpt.Mode,

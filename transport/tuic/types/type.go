@@ -24,8 +24,8 @@ type Client interface {
 	DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error)
 	ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error)
 	OpenStreams() int64
-	PacketsReceived() uint64 // 0 without a connection
-	BytesReceived() uint64   // the same
+	Acknowledged() uint64  // changes when the peer acknowledges something, 0 without a connection
+	BytesReceived() uint64 // 0 without a connection
 	LastVisited() time.Time
 	SetLastVisited(last time.Time)
 	Close()

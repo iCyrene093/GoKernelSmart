@@ -18,7 +18,7 @@ type fakeClient struct {
 	visited           time.Time
 }
 
-func (c *fakeClient) PacketsReceived() uint64    { return uint64(c.received) }
+func (c *fakeClient) Acknowledged() uint64       { return uint64(c.received) }
 func (c *fakeClient) BytesReceived() uint64      { return uint64(c.received) * 1500 }
 func (c *fakeClient) OpenStreams() int64         { return int64(c.streams) }
 func (c *fakeClient) LastVisited() time.Time     { return c.visited }
@@ -130,7 +130,7 @@ func TestPoolHandoverDuringDial(t *testing.T) {
 			return c.Client
 		}
 		first := get()
-		require.Zero(t, first.PacketsReceived())
+		require.Zero(t, first.Acknowledged())
 		require.Same(t, first, get(), "concurrent requests share the pending dial")
 		iface.NotifyChange()
 		next := get()

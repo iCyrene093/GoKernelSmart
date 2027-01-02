@@ -28,25 +28,28 @@ func (w *AnswerWait) Begin() bool {
 	return !w.begun.Load() && w.begun.CompareAndSwap(false, true)
 }
 
-// Watch calls end if the path is dead, unless Done was called before. That takes that nothing
-// arrives on the connection from now on, which received counts, and that dead agrees. It gets
-// for how long nothing must have arrived. Once something did, the path worked, and the answer
-// may take its time.
-func (w *AnswerWait) Watch(received func() uint64, dead func(d time.Duration) bool, end func()) {
-	seen := received()
+// Watch calls end if the path is dead, unless Done was called before. That takes that dead
+// agrees. It gets for how long nothing that was sent must have got there, and whether
+// something arrived meanwhile, which received counts. That may have been a keepalive of the
+// peer, while only the other direction is dead. Otherwise the path worked, and the answer may
+// take its time.
+func (w *AnswerWait) Watch(received func() uint64, dead func(d time.Duration, arrived bool) bool, end func()) {
+	seen, timeout := received(), answerTimeout
 	var check func()
 	wait := func() {
-		timer := time.AfterFunc(answerTimeout, check)
+		timer := time.AfterFunc(timeout, check)
 		w.timer.Store(timer)
 		if w.done.Load() {
 			timer.Stop()
 		}
 	}
 	check = func() {
+		arrived := received() != seen
 		switch {
-		case w.done.Load() || received() != seen:
-		case dead(answerTimeout):
+		case w.done.Load():
+		case dead(timeout*4/5, arrived): // it takes a while to see that nothing gets there
 			end()
+		case arrived:
 		default:
 			wait()
 		}

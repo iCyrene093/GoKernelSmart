@@ -14,14 +14,16 @@ func TestAnswerWait(t *testing.T) {
 	answerTimeout = 50 * time.Millisecond
 
 	tests := []struct {
-		name  string
-		dead  bool
-		then  func(w *AnswerWait, received *atomic.Uint64)
-		ended bool
+		name   string
+		dead   bool
+		oneWay bool
+		then   func(w *AnswerWait, received *atomic.Uint64)
+		ended  bool
 	}{
 		{name: "dead path", dead: true, ended: true},
 		{name: "slow destination"},
 		{name: "answered", dead: true, then: func(w *AnswerWait, _ *atomic.Uint64) { w.Done() }},
+		{name: "dead in one direction", oneWay: true, then: func(_ *AnswerWait, received *atomic.Uint64) { received.Add(1) }, ended: true},
 		{name: "something else arrived", dead: true, then: func(_ *AnswerWait, received *atomic.Uint64) { received.Add(1) }},
 	}
 	for _, test := range tests {
@@ -32,7 +34,7 @@ func TestAnswerWait(t *testing.T) {
 			ended := make(chan struct{})
 			require.True(t, w.Begin())
 			require.False(t, w.Begin())
-			w.Watch(received.Load, func(time.Duration) bool { return test.dead }, func() { close(ended) })
+			w.Watch(received.Load, func(_ time.Duration, arrived bool) bool { return test.dead && !arrived || test.oneWay }, func() { close(ended) })
 			if test.then != nil {
 				test.then(&w, &received)
 			}

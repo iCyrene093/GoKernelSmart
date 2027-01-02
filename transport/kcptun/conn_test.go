@@ -74,3 +74,52 @@ func TestBrokenSocketEndsStreams(t *testing.T) {
 		require.NoError(t, err, "a new session works")
 	}
 }
+
+// The keepalives of the server don't tell whether anything gets there.
+func TestSessionWatch(t *testing.T) {
+	for _, noComp := range []bool{false, true} {
+		config := Config{NoComp: noComp, KeepAlive: 1}
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer pc.Close()
+		go NewServer(config).Serve(pc, func(conn net.Conn) {
+			_, _ = io.Copy(conn, conn)
+		})
+
+		var read, written, closed atomic.Int64
+		config.Watch = func(conn net.PacketConn) (net.PacketConn, SessionWatch) {
+			return conn, SessionWatch{
+				Read:    func() { read.Add(1) },
+				Written: func() { written.Add(1) },
+				Closed:  func() { closed.Add(1) },
+			}
+		}
+		client := NewClient(config)
+		defer client.Close()
+		stream, err := client.OpenStream(context.Background(), func(context.Context) (net.PacketConn, net.Addr, error) {
+			conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+			return conn, pc.LocalAddr(), err
+		})
+		require.NoError(t, err)
+		b := []byte("x")
+		_, err = stream.Write(b)
+		require.NoError(t, err)
+		_, err = io.ReadFull(stream, b)
+		require.NoError(t, err)
+		require.Positive(t, read.Load())
+		require.Positive(t, written.Load())
+
+		before := read.Load()
+		time.Sleep(2500 * time.Millisecond)
+		require.Equal(t, before, read.Load())
+		_, err = stream.Write(b)
+		require.NoError(t, err)
+		_, err = io.ReadFull(stream, b)
+		require.NoError(t, err)
+		require.Greater(t, read.Load(), before)
+
+		require.Zero(t, closed.Load())
+		require.NoError(t, client.Close())
+		require.Eventually(t, func() bool { return closed.Load() > 0 }, time.Second, 10*time.Millisecond)
+	}
+}

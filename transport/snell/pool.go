@@ -77,7 +77,7 @@ func (p *Pool) GetContext(ctx context.Context) (net.Conn, error) {
 		conn.unanswered.Store(true)
 		p.wait()
 		if elm.Transport != nil {
-			conn.answer.Watch(func() uint64 { return 0 }, func(d time.Duration) bool {
+			conn.answer.Watch(func() uint64 { return 0 }, func(d time.Duration, _ bool) bool {
 				return N.Unacknowledged(elm.Transport) >= d
 			}, func() { _ = elm.Transport.Close() })
 		}

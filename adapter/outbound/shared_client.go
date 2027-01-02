@@ -534,7 +534,7 @@ type pathWatch struct {
 	mu           sync.Mutex
 	seen         uint64        // the progress at since
 	since        time.Time     // of the first stream that saw no progress
-	received     func() uint64 // packets, by the latest QUIC connection
+	received     func() uint64 // changes when something arrives on the latest QUIC connection
 	lastReceived uint64
 	bytes        func() uint64 // received by the same connection
 	acks         bool          // the peer answers each packet, whatever becomes of its data
@@ -579,7 +579,8 @@ func (w *pathWatch) stalled(now time.Time) bool {
 			connStalled = true
 		}
 	}
-	if connStalled {
+	// Keepalives of the peer may still arrive when only the other direction is dead.
+	if connStalled || w.deadSockets(stallTimeout) > 0 {
 		return true
 	}
 	progress := w.currentLocked()
@@ -609,21 +610,27 @@ func (w *pathWatch) currentLocked() uint64 {
 	return w.progress.Load()
 }
 
-// dead tells whether nothing arrived for d because the path is dead, when something was sent
-// and there was no progress since. Without packets that the peer has to answer, only the
-// system knows.
-func (w *pathWatch) dead(d time.Duration) bool {
+// dead tells whether nothing got to the peer for d because the path is dead, when something
+// was sent, and whether there was progress since. Without packets that the peer has to answer,
+// only the system knows. If there was progress, one of the connections may still work.
+func (w *pathWatch) dead(d time.Duration, progress bool) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.acks {
-		return true
+		return !progress
 	}
+	dead := w.deadSockets(d)
+	return dead > 0 && (!progress || dead == len(w.sockets))
+}
+
+// deadSockets must be called with w.mu held.
+func (w *pathWatch) deadSockets(d time.Duration) (count int) {
 	for conn := range w.sockets {
 		if N.Unacknowledged(conn.socket) >= d {
-			return true
+			count++
 		}
 	}
-	return false
+	return count
 }
 
 // unanswered is called when a stream ends that sent something at since, when the progress
@@ -636,8 +643,11 @@ func (w *pathWatch) unanswered(seen uint64, since time.Time) {
 	}
 }
 
+// watchQUIC takes the latest measurement of the RTT for progress. Each packet that the peer
+// acknowledges brings a new one. It also sends keepalives, which may still arrive when only
+// the other direction is dead.
 func (w *pathWatch) watchQUIC(conn *quic.Conn) {
-	w.watchPackets(func() uint64 { return conn.ConnectionStats().PacketsReceived })
+	w.watchPackets(func() uint64 { return uint64(conn.ConnectionStats().LatestRTT) })
 	w.watchBytes(func() uint64 { return conn.ConnectionStats().BytesReceived })
 }
 
@@ -685,6 +695,14 @@ func (w *pathWatch) watchMuxConn(conn net.Conn) net.Conn {
 	w.addActivity(c.activity)
 	w.addSocket(c)
 	return c
+}
+
+// watchSession is watchMuxConn for a session over a conn from watchPacketConn. The caller
+// tells what it reads and writes, as that includes keepalives.
+func (w *pathWatch) watchSession() (read, written, closed func()) {
+	a := &connActivity{}
+	w.addActivity(a)
+	return func() { a.reads.Add(1) }, func() { a.writes.Add(1) }, func() { w.removeActivity(a) }
 }
 
 func (w *pathWatch) watchMuxPacketConn(conn net.PacketConn) net.PacketConn {

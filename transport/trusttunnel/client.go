@@ -72,12 +72,14 @@ type Client struct {
 // opened on it, before it is taken as stalled.
 const stallTimeout = 5 * time.Second
 
+// received changes when something arrives. It is 0 without a connection.
 func (c *Client) received() uint64 {
-	n := c.reads.Load()
 	if quicConn := c.quicConn.Load(); quicConn != nil {
-		n += quicConn.ConnectionStats().PacketsReceived
+		// Each packet that the peer acknowledges brings a new measurement. It also sends
+		// keepalives, which may still arrive when only the other direction is dead.
+		return uint64(quicConn.ConnectionStats().LatestRTT)
 	}
-	return n
+	return c.reads.Load()
 }
 
 // use is called for each new stream.
@@ -95,21 +97,24 @@ func (c *Client) use(now time.Time) {
 // notice, and a new connection would work meanwhile.
 func (c *Client) stalled(now time.Time) bool {
 	received := c.received() // 0 without a connection, there is nothing to replace then
-	return received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
+	return received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout || c.quicConn.Load() == nil && c.dead(stallTimeout, false)
 }
 
-// dead tells whether nothing arrived for d because the path is dead, when something was sent
-// and nothing was received since.
-func (c *Client) dead(d time.Duration) bool {
+// dead tells whether nothing got to the server for d because the path is dead, when something
+// was sent, and whether something arrived since. Then one of the connections may still work.
+func (c *Client) dead(d time.Duration, arrived bool) bool {
 	if c.quicConn.Load() != nil { // the server answers each packet
-		return true
+		return !arrived
 	}
-	dead := false
+	conns, dead := 0, 0
 	c.tcpConns.Range(func(conn, _ any) bool {
-		dead = N.Unacknowledged(conn.(*readCounter)) >= d
-		return !dead
+		conns++
+		if N.Unacknowledged(conn.(*readCounter)) >= d {
+			dead++
+		}
+		return true
 	})
-	return dead
+	return dead > 0 && (!arrived || dead == conns)
 }
 
 // retire closes the client after its last stream, which may go on if the path recovers.

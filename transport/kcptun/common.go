@@ -3,6 +3,7 @@ package kcptun
 import (
 	"crypto/sha1"
 	"math"
+	"net"
 
 	"github.com/metacubex/mihomo/log"
 
@@ -46,7 +47,12 @@ type Config struct {
 	StreamBuf    int    `json:"streambuf"`
 	KeepAlive    int    `json:"keepalive"`
 
-	OnProgress func() `json:"-"` // optional, for the client: a connection was made or received data
+	Watch func(net.PacketConn) (net.PacketConn, SessionWatch) `json:"-"` // optional, for the conn of each session of a client
+}
+
+// SessionWatch gets told what the streams of a session read and wrote.
+type SessionWatch struct {
+	Read, Written, Closed func()
 }
 
 func (config *Config) FillDefaults() {

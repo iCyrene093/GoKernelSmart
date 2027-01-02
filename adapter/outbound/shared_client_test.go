@@ -571,7 +571,7 @@ func TestSharedClientStreamLimitBurst(t *testing.T) {
 
 func TestPathWatchDead(t *testing.T) {
 	w := &pathWatch{}
-	require.False(t, w.dead(time.Second), "without a connection")
+	require.False(t, w.dead(time.Second, false), "without a connection")
 
 	pipe := func() net.Conn {
 		c, _ := net.Pipe()
@@ -579,20 +579,25 @@ func TestPathWatchDead(t *testing.T) {
 	}
 	silent := &silentPeerConn{}
 	conn, mux := w.watchConn(pipe()), w.watchMuxConn(pipe())
-	require.False(t, w.dead(time.Second), "nothing known about the connections")
+	require.False(t, w.dead(time.Second, false), "nothing known about the connections")
 	other := w.watchConnOver(pipe(), silent)
-	require.False(t, w.dead(time.Second))
+	require.False(t, w.dead(time.Second, false))
 	silent.since.Store(int64(time.Second))
-	require.True(t, w.dead(time.Second), "the peer acknowledges nothing on one of them")
-	require.False(t, w.dead(2*time.Second))
+	require.True(t, w.dead(time.Second, false), "the peer acknowledges nothing on one of them")
+	require.False(t, w.dead(2*time.Second, false))
+	require.False(t, w.dead(time.Second, true), "the others may work")
+	require.False(t, w.stalled(time.Now()))
+	silent.since.Store(int64(stallTimeout))
+	require.True(t, w.stalled(time.Now()))
 	for _, c := range []net.Conn{conn, mux, other} {
 		_ = c.Close()
 	}
 	require.Empty(t, w.sockets)
-	require.False(t, w.dead(time.Second), "closed")
+	require.False(t, w.dead(time.Second, false), "closed")
 
 	w.watchPackets(func() uint64 { return 1 })
-	require.True(t, w.dead(time.Second), "QUIC acknowledges each packet")
+	require.True(t, w.dead(time.Second, false), "QUIC acknowledges each packet")
+	require.False(t, w.dead(time.Second, true))
 }
 
 type silentPeerConn struct {
