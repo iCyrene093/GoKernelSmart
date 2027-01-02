@@ -54,6 +54,7 @@ type Listener struct {
 
 	networkUpdateMonitor    tun.NetworkUpdateMonitor
 	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
+	ruleKeeper              *ruleKeeper
 	packageManager          tun.PackageManager
 	autoRedirect            tun.AutoRedirect
 	autoRedirectOutputMark  int32
@@ -514,6 +515,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		EnforceBindInterface:   EnforceBindInterface,
 	}
 	l.tunIf = tunIf
+	l.ruleKeeper = keepRules(tunOptions)
 
 	tunStack, err := tun.NewStack(strings.ToLower(options.Stack.String()), stackOptions)
 	if err != nil {
@@ -693,6 +695,7 @@ func (l *Listener) Close() error {
 	}
 	return common.Close(
 		l.ruleUpdateCallbackCloser,
+		l.ruleKeeper,
 		l.tunStack,
 		l.tunIf,
 		l.autoRedirect,
