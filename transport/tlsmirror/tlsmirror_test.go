@@ -103,6 +103,104 @@ func TestTLSMirrorRoundTrip(t *testing.T) {
 	}
 }
 
+// The site only sees a connection on which nothing happens, and closes it after a while.
+func TestTLSMirrorSiteCloses(t *testing.T) {
+	tls12 := func(config *tls.Config) {
+		config.MinVersion = tls.VersionTLS12
+		config.MaxVersion = tls.VersionTLS12
+		config.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
+	}
+	h2 := func(config *tls.Config) { config.NextProtos = []string{"h2"} }
+	generator := &TrafficGenerator{Steps: []TrafficStep{{
+		Host:     "localhost",
+		Path:     "/",
+		Method:   "GET",
+		NextStep: []TrafficTransferCandidate{{Weight: 1, GotoLocation: 0}},
+	}}}
+	for _, tc := range []struct {
+		name      string
+		cfg       Config
+		configure func(*tls.Config)
+		alpn      []string
+	}{
+		{name: "tls13", configure: func(*tls.Config) {}},
+		{name: "tls12", configure: tls12, cfg: Config{ExplicitNonceCipherSuites: RecommendedExplicitNonceCipherSuites}},
+		{name: "watermark", configure: func(*tls.Config) {}, cfg: Config{SequenceWatermarkingEnabled: true}},
+		{name: "generator http1", configure: func(*tls.Config) {}, cfg: Config{EmbeddedTrafficGenerator: generator}},
+		{name: "generator h2", configure: h2, alpn: []string{"h2"}, cfg: Config{EmbeddedTrafficGenerator: generator}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.PrimaryKey = testPrimaryKey
+			closeSite := make(chan struct{})
+			siteClosed := make(chan struct{})
+			forwardAddr := startTestForwardTLSHandler(t, func(conn net.Conn) {
+				_ = conn.(*tls.Conn).Handshake()
+				go func() { _, _ = io.Copy(io.Discard, conn) }()
+				<-closeSite
+				_ = conn.Close()
+				close(siteClosed)
+			}, tc.configure)
+			serverLn, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = serverLn.Close() })
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			serverDone := make(chan error, 1)
+			go func() {
+				carrier, err := serverLn.Accept()
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				forward, err := net.Dial("tcp", forwardAddr)
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				conn, err := ServeConnReady(ctx, carrier, forward, tc.cfg)
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				_, err = io.Copy(conn, conn)
+				_ = conn.Close()
+				serverDone <- err
+			}()
+
+			raw, err := net.Dial("tcp", serverLn.Addr().String())
+			require.NoError(t, err)
+			client, err := Dial(ctx, raw, ClientConfig{Config: tc.cfg, ServerName: "localhost", SkipCertVerify: true, ALPN: tc.alpn})
+			require.NoError(t, err)
+			require.NoError(t, client.SetDeadline(time.Now().Add(10*time.Second)))
+
+			echo := func(size int) {
+				payload := bytes.Repeat([]byte{7}, size)
+				go func() { _, _ = client.Write(payload) }()
+				got := make([]byte, size)
+				_, err := io.ReadFull(client, got)
+				require.NoError(t, err)
+				require.Equal(t, payload, got)
+			}
+			echo(1000)
+			close(closeSite)
+			<-siteClosed
+			for i := 0; i < 10; i++ {
+				time.Sleep(20 * time.Millisecond)
+				echo(100000)
+			}
+
+			require.NoError(t, client.Close())
+			select {
+			case err := <-serverDone:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the server didn't notice the end")
+			}
+		})
+	}
+}
+
 // What was written before Close must arrive, although the peer reads slowly.
 func TestTLSMirrorCloseFlushes(t *testing.T) {
 	cfg := Config{PrimaryKey: testPrimaryKey}

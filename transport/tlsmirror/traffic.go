@@ -45,6 +45,13 @@ func (t *trafficHTTP2Transport) RoundTrip(req *http.Request) (*http.Response, er
 	return t.ClientConn.RoundTrip(req)
 }
 
+// sharedCarrier stays open when the HTTP/2 client is done with it, for the hidden connection.
+type sharedCarrier struct {
+	net.Conn
+}
+
+func (sharedCarrier) Close() error { return nil }
+
 func newTrafficHTTPTransport(ctx context.Context, conn net.Conn, alpn string) (trafficHTTPTransport, error) {
 	switch alpn {
 	case "h2":
@@ -52,7 +59,7 @@ func newTrafficHTTPTransport(ctx context.Context, conn net.Conn, alpn string) (t
 		protocols.SetUnencryptedHTTP2(true)
 		transport := &http.Transport{
 			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return conn, nil
+				return sharedCarrier{conn}, nil
 			},
 			Protocols:          protocols,
 			DisableCompression: true,

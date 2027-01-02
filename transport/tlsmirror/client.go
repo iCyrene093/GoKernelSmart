@@ -3,6 +3,7 @@ package tlsmirror
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 
@@ -115,10 +116,13 @@ func Dial(ctx context.Context, rawConn net.Conn, cfg ClientConfig) (*Conn, error
 	}
 	done := make(chan struct{})
 	go func() {
-		defer close(done)
 		runTrafficGenerator(hidden.ctx, carrierTLS, cfg.EmbeddedTrafficGenerator, carrierALPN, func() {
 			close(ready)
 		}, recall)
+		close(done)
+		// It gives up when a request fails. What still arrives would block the hidden
+		// connection if nobody read it.
+		_, _ = io.Copy(io.Discard, carrierTLS)
 	}()
 	if trafficGeneratorWaitsForReady(cfg.EmbeddedTrafficGenerator) {
 		select {

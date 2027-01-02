@@ -57,6 +57,11 @@ type mirrorConn struct {
 	s2cExplicitNonce  explicitNonceGenerator
 	c2sEOF            atomic.Bool // the client ended its direction
 	s2cEOF            atomic.Bool
+
+	// On the server, once the hidden connection is in use: the site that serverConn leads to
+	// closes connections that are idle from its point of view, often after a minute or less.
+	outlivesServer atomic.Bool
+	serverGone     atomic.Bool
 }
 
 func newMirrorConn(ctx context.Context, clientConn, serverConn net.Conn, cfg Config, onC2S, onS2C, onC2STx, onS2CTx messageHook) *mirrorConn {
@@ -120,6 +125,19 @@ func (m *mirrorConn) closeAfter(ch chan<- writeTask) {
 			m.cancel()
 		}
 	}()
+}
+
+// loseServer reports if the connection goes on although serverConn ended.
+func (m *mirrorConn) loseServer() bool {
+	if !m.outlivesServer.Load() {
+		return false
+	}
+	m.serverGone.Store(true)
+	m.s2cReadyOnce.Do(func() {
+		close(m.s2cReady)
+	})
+	_ = m.serverConn.Close()
+	return true
 }
 
 func (m *mirrorConn) handshakeRandom() ([32]byte, [32]byte, error) {
@@ -287,6 +305,11 @@ func (m *mirrorConn) s2cWorker() {
 	explicitNonceSessionAndChangeCipherSpecWasLastMessage := false
 	for m.ctx.Err() == nil {
 		rec, raw, err := readRecord(serverReader)
+		if err != nil || rec.recordType == recordTypeAlert {
+			if m.loseServer() {
+				return
+			}
+		}
 		if err != nil {
 			m.s2cEOF.Store(err == io.EOF)
 			m.fallbackQueuedCopy(m.s2cInsert, serverReader, nil, raw)
@@ -455,6 +478,9 @@ func (m *mirrorConn) recordWriter(writer *bufio.Writer, ch <-chan writeTask, hoo
 			}
 			rec := task.rec
 			if rec != nil {
+				if c2s && rec.recordType != recordTypeAlert && m.serverGone.Load() {
+					continue
+				}
 				m.fillExplicitNonce(rec, c2s)
 				if hook != nil {
 					drop, err := hook(rec)
@@ -467,6 +493,9 @@ func (m *mirrorConn) recordWriter(writer *bufio.Writer, ch <-chan writeTask, hoo
 					}
 				}
 				if err := writeRecord(writer, rec); err != nil {
+					if c2s && rec.recordType != recordTypeAlert && m.loseServer() {
+						continue
+					}
 					m.cancel()
 					return
 				}

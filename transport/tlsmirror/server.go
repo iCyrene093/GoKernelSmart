@@ -45,6 +45,7 @@ func serveConn(ctx context.Context, carrierConn net.Conn, forwardConn net.Conn, 
 			if drop {
 				if !activated {
 					activated = true
+					hidden.mirror.outlivesServer.Store(true)
 					onReady(hidden)
 				}
 			}
