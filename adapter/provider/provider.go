@@ -48,6 +48,7 @@ type baseProvider struct {
 	proxies     []C.Proxy
 	healthCheck *HealthCheck
 	version     uint32
+	replaced    adapter.TestResults // of the provider that this one replaces, until the first update
 }
 
 // Smart can validate a snapshot spanning multiple providers and commit feedback
@@ -109,11 +110,26 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
 }
 
+// Replace is for a provider that takes the place of one with these proxies.
+func (bp *baseProvider) Replace(proxies []C.Proxy) {
+	bp.mutex.Lock()
+	defer bp.mutex.Unlock()
+	if bp.healthCheck.auto() {
+		bp.replaced = adapter.NewTestResults(proxies)
+		bp.replaced.Apply(bp.proxies)
+	}
+}
+
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	proxyMembership.Lock()
 	defer proxyMembership.Unlock()
 	bp.mutex.Lock()
 	defer bp.mutex.Unlock()
+	if bp.healthCheck.auto() { // or nothing would correct the results if they don't hold any more
+		adapter.NewTestResults(bp.proxies).Apply(proxies)
+		bp.replaced.Apply(proxies)
+		bp.replaced = adapter.TestResults{}
+	}
 	bp.proxies = proxies
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)

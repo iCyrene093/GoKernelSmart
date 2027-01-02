@@ -41,6 +41,8 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp/ntp"
 	"github.com/metacubex/mihomo/tunnel"
+
+	"golang.org/x/exp/maps"
 )
 
 var (
@@ -391,6 +393,14 @@ func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 }
 
 func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
+	adapter.NewTestResults(maps.Values(tunnel.Proxies())).Apply(maps.Values(proxies))
+	running := tunnel.Providers()
+	for name, provider := range providers {
+		old, ok := running[name]
+		if provider, replaces := provider.(interface{ Replace([]C.Proxy) }); ok && replaces {
+			provider.Replace(old.Proxies())
+		}
+	}
 	tunnel.UpdateProxies(proxies, providers)
 }
 

@@ -301,6 +301,83 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	return
 }
 
+// TestResults are those of proxies that will be replaced.
+type TestResults struct {
+	byName map[string]testResult
+	dead   map[testedServer]testResult // the servers of which no proxy worked
+}
+
+type testedServer struct {
+	adapterType C.AdapterType
+	addr        string
+}
+
+type testResult struct {
+	testedServer
+	alive   bool
+	history []C.DelayHistory
+	extra   map[string]C.ProxyState
+}
+
+func NewTestResults(proxies []C.Proxy) TestResults {
+	results := TestResults{byName: make(map[string]testResult, len(proxies)), dead: map[testedServer]testResult{}}
+	works := map[testedServer]bool{}
+	for _, proxy := range proxies {
+		p, ok := proxy.(*Proxy)
+		if !ok || p.history.Len() == 0 {
+			continue
+		}
+		result := testResult{
+			testedServer: testedServer{p.Type(), p.Addr()},
+			alive:        p.alive.Load(),
+			history:      p.history.Copy(),
+			extra:        p.ExtraDelayHistories(),
+		}
+		results.byName[p.Name()] = result
+		alive := result.alive
+		for _, state := range result.extra {
+			alive = alive || state.Alive
+		}
+		if alive {
+			works[result.testedServer] = true
+		} else {
+			results.dead[result.testedServer] = result
+		}
+	}
+	for server := range works {
+		delete(results.dead, server)
+	}
+	return results
+}
+
+// Apply gives the results to the proxies that replace those with one, unless they were tested
+// themselves already. Without them the groups take a proxy for one that works, and would use
+// one known to be dead, until a new test of it has timed out. The name can be a new one each
+// time, many subscriptions begin with an entry that only tells how much traffic is left.
+func (r TestResults) Apply(proxies []C.Proxy) {
+	for _, proxy := range proxies {
+		p, ok := proxy.(*Proxy)
+		if !ok || p.history.Len() != 0 {
+			continue
+		}
+		server := testedServer{p.Type(), p.Addr()}
+		result, ok := r.byName[p.Name()]
+		if !ok && server.addr != "" {
+			result, ok = r.dead[server]
+		}
+		if !ok || result.testedServer != server {
+			continue
+		}
+		p.alive.Store(result.alive)
+		p.history.Put(result.history...)
+		for url, state := range result.extra {
+			history := queue.New[C.DelayHistory](defaultHistoriesNum)
+			history.Put(state.History...)
+			p.extra.Store(url, &internalProxyState{alive: atomic.NewBool(state.Alive), history: history})
+		}
+	}
+}
+
 func NewProxy(adapter C.ProxyAdapter) *Proxy {
 	return &Proxy{
 		ProxyAdapter: adapter,

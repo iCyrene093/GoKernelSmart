@@ -3,10 +3,15 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 
@@ -80,4 +85,49 @@ func TestHealthCheckOfNewProxies(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	require.Equal(t, 10, secondTests())
 	require.Equal(t, 10, thirdTests())
+}
+
+// A group must not use a proxy that is known to be dead just because the subscription
+// was updated or the config loaded again.
+func TestResultsOfReplacedProxies(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+	closed := httptest.NewServer(nil)
+	closed.Close()
+	newProxy := func(name, addr string) C.Proxy {
+		return adapter.NewProxy(&dialedAdapter{Base: outbound.NewBase(outbound.BaseOption{Name: name, Addr: addr, Type: C.Shadowsocks})})
+	}
+	newProvider := func() *baseProvider {
+		return &baseProvider{healthCheck: NewHealthCheck(nil, server.URL, 1000, 300, false, nil)}
+	}
+	dead, good := closed.Listener.Addr().String(), server.Listener.Addr().String()
+
+	old := newProvider()
+	old.setProxies([]C.Proxy{newProxy("dead", dead), newProxy("moved", dead), newProxy("good", good)})
+	old.healthCheck.check()
+	require.False(t, old.proxies[0].AliveForTestUrl(server.URL))
+
+	replaces := newProvider()
+	replaces.Replace(old.Proxies())
+	for name, bp := range map[string]*baseProvider{"update": old, "reload": replaces} {
+		bp.healthCheck.url = "" // no test of the new ones
+		proxies := []C.Proxy{newProxy("dead", dead), newProxy("moved", good), newProxy("good", good), newProxy("renamed", dead), newProxy("new", good)}
+		bp.setProxies(proxies)
+		require.False(t, proxies[0].AliveForTestUrl(server.URL), name)
+		require.Len(t, proxies[0].DelayHistoryForTestUrl(server.URL), 1, name)
+		require.True(t, proxies[1].AliveForTestUrl(server.URL), name)
+		require.Less(t, proxies[2].LastDelayForTestUrl(server.URL), uint16(1000), name)
+		require.False(t, proxies[3].AliveForTestUrl(server.URL), name)
+		require.Empty(t, proxies[4].DelayHistory(), name)
+	}
+}
+
+type dialedAdapter struct{ *outbound.Base }
+
+func (d *dialedAdapter) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", d.Addr())
+	if err != nil {
+		return nil, err
+	}
+	return outbound.NewConn(c, d), nil
 }
