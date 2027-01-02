@@ -418,6 +418,7 @@ func (c *Client) newSession() (*requestClientSession, error) {
 		maxWriteDelay:          c.cfg.MaxWriteDelay,
 		writerChan:             make(chan []byte, 256),
 		readerChan:             make(chan []byte, 256),
+		room:                   make(chan struct{}, 1),
 		deadlines:              newPipeDeadlines(),
 		rt:                     c.rt,
 	}
@@ -487,8 +488,9 @@ type requestClientSession struct {
 	currentPollingInterval int
 	maxRequestSize         int
 	maxWriteDelay          int
-	inFlight               atomic.Int64 // requests
-	waiting                atomic.Int64 // those that wait for a connection
+	inFlight               atomic.Int64  // requests
+	waiting                atomic.Int64  // those that wait for a connection
+	room                   chan struct{} // has a token after one of both went down
 	writerChan             chan []byte
 	readerChan             chan []byte
 	nextWrite              []byte
@@ -549,17 +551,52 @@ copyFromChan:
 		}
 	}
 
+	if requestBody.Len() == 0 && s.waiting.Load() > 0 {
+		return // it only asks for packets, and those that wait will do that too
+	}
+	if !s.awaitRoom(requestBody) {
+		return
+	}
 	s.inFlight.Add(1)
+	s.waiting.Add(1)
 	go func() {
+		defer s.signalRoom()
 		defer s.inFlight.Add(-1)
 		s.roundTrip(requestBody.Bytes())
 	}()
+}
+
+// awaitRoom holds a request back while too many are under way, and adds what comes meanwhile.
+// When the path is dead, each retransmission would otherwise make one more, and with the
+// many connections that applications try to open, hundreds of thousands. Once the path
+// works again, nothing new gets through before all of them are done.
+func (s *requestClientSession) awaitRoom(requestBody *bytes.Buffer) bool {
+	for s.waiting.Load() >= maxWaiting || s.inFlight.Load() >= 2*maxInFlight {
+		select {
+		case <-s.ctx.Done():
+			return false
+		case <-s.room:
+		case packet := <-s.writerChan:
+			if s.nextWrite == nil && requestBody.Len() < maxHeld { // else it is lost, and mkcp sends it again
+				s.writePacket(requestBody, packet)
+			}
+		}
+	}
+	return true
+}
+
+func (s *requestClientSession) signalRoom() {
+	select {
+	case s.room <- struct{}{}:
+	default:
+	}
 }
 
 const (
 	defaultMaxWriteDelay = 80 * time.Millisecond
 	maxWaiting           = 16
 	maxInFlight          = 256
+	maxHeld              = 64 << 10 // bytes
 )
 
 // writeDelay is how long a request waits for more packets after the first. The server
@@ -588,10 +625,15 @@ func (s *requestClientSession) writePacket(requestBody *bytes.Buffer, packet []b
 	return true
 }
 
+// roundTrip is for a request that waiting has counted.
 func (s *requestClientSession) roundTrip(body []byte) {
-	s.waiting.Add(1)
 	var once sync.Once
-	gotConn := func() { once.Do(func() { s.waiting.Add(-1) }) }
+	gotConn := func() {
+		once.Do(func() {
+			s.waiting.Add(-1)
+			s.signalRoom()
+		})
+	}
 	defer gotConn()
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {

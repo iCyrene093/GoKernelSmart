@@ -110,3 +110,24 @@ func TestLatency(t *testing.T) {
 	}
 	require.LessOrEqual(t, dials.Load(), int32(32))
 }
+
+// While the server can't be reached, retransmissions and polls must not add requests without
+// end, as all of them would be sent once it is back.
+func TestOutage(t *testing.T) {
+	c, err := NewClient(context.Background(), func(ctx context.Context) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}, Config{URL: "https://a.test/"})
+	require.NoError(t, err)
+	defer c.Close()
+	conn, err := c.Dial(context.Background())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write(make([]byte, 100_000))
+	require.NoError(t, err)
+	raw := conn.(*clientConn).raw
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		require.LessOrEqual(t, raw.inFlight.Load(), int64(maxWaiting))
+	}
+	require.NotZero(t, raw.inFlight.Load())
+}
