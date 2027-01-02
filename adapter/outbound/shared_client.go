@@ -489,6 +489,9 @@ func (c *leasedConn) Close() (err error) {
 // LocalAddr tells from which address of this host the stream leaves, also for streams that
 // don't know. Without it, a stream would not be closed when the host loses that address.
 func (c *leasedConn) LocalAddr() net.Addr {
+	if c.silence.watch.moves {
+		return &net.TCPAddr{}
+	}
 	addr := c.ExtendedConn.LocalAddr()
 	if !hasIP(addr) {
 		if local := c.silence.watch.localAddr(); local != nil {
@@ -497,6 +500,9 @@ func (c *leasedConn) LocalAddr() net.Addr {
 	}
 	return addr
 }
+
+// Detached is for N.Detached.
+func (c *leasedConn) Detached() (detached, known bool) { return c.silence.watch.detached() }
 
 // Upstream has no ReaderReplaceable and WriterReplaceable with it: a relay that reads and
 // writes past the conn would not be seen.
@@ -530,6 +536,7 @@ func (c *leasedPacketConn) WriterReplaceable() bool { return true }
 type pathWatch struct {
 	progress atomic.Uint64 // connections made and reads that returned data
 	clogged  atomic.Bool   // what arrives is late, so that new streams would open too slowly
+	moves    bool          // streams go on over new connections by themselves
 
 	mu           sync.Mutex
 	seen         uint64        // the progress at since
@@ -623,10 +630,27 @@ func (w *pathWatch) dead(d time.Duration, progress bool) bool {
 	return dead > 0 && (!progress || dead == len(w.sockets))
 }
 
+// detached is N.Detached for all that the streams of the client go over.
+func (w *pathWatch) detached() (detached, known bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.moves || w.acks { // UDP sockets are watched themselves, see serverPacketConn
+		return false, true
+	}
+	for conn := range w.sockets {
+		if detached, known = N.Detached(conn.socket); !detached {
+			return
+		}
+	}
+	return
+}
+
 // deadSockets must be called with w.mu held.
 func (w *pathWatch) deadSockets(d time.Duration) (count int) {
 	for conn := range w.sockets {
 		if N.Unacknowledged(conn.socket) >= d {
+			count++
+		} else if detached, _ := N.Detached(conn.socket); detached {
 			count++
 		}
 	}

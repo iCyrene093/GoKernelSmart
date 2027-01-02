@@ -298,7 +298,11 @@ func TestMasqueRecovery(t *testing.T) {
 		server := newMasqueTestServer(t)
 		m := newTestMasque(t, server.addr, server.pubKey, "")
 		ctx, cancel := context.WithCancel(context.Background())
-		time.AfterFunc(time.Millisecond, cancel)
+		defer cancel()
+		m.dialer = dialingDialer{Dialer: m.dialer, dialing: func() {
+			cancel()
+			time.Sleep(50 * time.Millisecond) // or it may be connected before this is noticed
+		}}
 		require.Error(t, m.run(ctx))
 		require.Eventually(t, m.running.Load, 5*time.Second, time.Millisecond)
 	})
@@ -312,6 +316,16 @@ func TestMasqueRecovery(t *testing.T) {
 		server.mu.Unlock()
 		require.Less(t, recoveryTime(m, 20*time.Second), 3*time.Second)
 	})
+}
+
+type dialingDialer struct {
+	C.Dialer
+	dialing func()
+}
+
+func (d dialingDialer) ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
+	d.dialing()
+	return d.Dialer.ListenPacket(ctx, network, address, rAddrPort)
 }
 
 // A reload makes a second adapter. Sessions of the first one must go on, on one tunnel.

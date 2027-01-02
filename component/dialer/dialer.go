@@ -119,15 +119,8 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
 	if DefaultSocketHook != nil { // ignore interfaceName, routingMark when DefaultSocketHook not null (in CMFA)
 		socketHookToListenConfig(lc)
 	} else {
-		if opt.interfaceName == "" {
-			opt.interfaceName = DefaultInterface.Load()
-		}
-		if opt.interfaceName == "" {
-			if finder := DefaultInterfaceFinder.Load(); finder != nil {
-				opt.interfaceName = finder.FindInterfaceName(rAddrPort.Addr().Unmap())
-			}
-		}
-		if rAddrPort.Addr().Unmap().IsLoopback() || listenAddressIsLoopback(address) {
+		opt.interfaceName = listenInterface(opt, rAddrPort.Addr().Unmap())
+		if listenAddressIsLoopback(address) {
 			// avoid "The requested address is not valid in its context."
 			opt.interfaceName = ""
 		}
@@ -151,6 +144,23 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
 	}
 
 	return lc, address, nil
+}
+
+// listenInterface returns the name of the interface to bind a socket for remote to, or "".
+func listenInterface(opt option, remote netip.Addr) string {
+	if remote.IsLoopback() {
+		return ""
+	}
+	if opt.interfaceName != "" {
+		return opt.interfaceName
+	}
+	if name := DefaultInterface.Load(); name != "" {
+		return name
+	}
+	if finder := DefaultInterfaceFinder.Load(); finder != nil {
+		return finder.FindInterfaceName(remote)
+	}
+	return ""
 }
 
 func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {
@@ -575,6 +585,20 @@ func (d Dialer) DialContext(ctx context.Context, network, address string) (net.C
 
 func (d Dialer) ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
 	return ListenPacket(ctx, ParseNetwork(network, rAddrPort.Addr()), address, rAddrPort, WithOption(d.Opt))
+}
+
+// InterfaceTo returns the name of the interface that ListenPacket binds a socket for remote
+// to, or "".
+func (d Dialer) InterfaceTo(remote netip.Addr) string {
+	if DefaultSocketHook != nil {
+		return ""
+	}
+	return listenInterface(d.Opt, remote.Unmap())
+}
+
+// BindsInterface tells whether sockets are bound to an interface without an option for it.
+func BindsInterface() bool {
+	return DefaultSocketHook == nil && (DefaultInterface.Load() != "" || DefaultInterfaceFinder.Load() != nil)
 }
 
 func NewDialer(options ...Option) Dialer {

@@ -41,6 +41,7 @@ type ObfsUDPHopClientPacketConn struct {
 	recvQueue chan *udpPacket
 	closeChan chan struct{}
 	closed    bool
+	lost      chan struct{} // currentConn was closed by somebody else
 
 	bufPool sync.Pool
 }
@@ -91,6 +92,7 @@ func NewObfsUDPHopClientPacketConn(server string, serverPorts string, hopInterva
 		addrIndex:   randv2.IntN(len(serverAddrs)),
 		recvQueue:   make(chan *udpPacket, packetQueueSize),
 		closeChan:   make(chan struct{}),
+		lost:        make(chan struct{}, 1),
 		bufPool: sync.Pool{
 			New: func() interface{} {
 				return make([]byte, udpBufferSize)
@@ -120,6 +122,15 @@ func (c *ObfsUDPHopClientPacketConn) recvRoutine(conn net.PacketConn) {
 		buf := c.bufPool.Get().([]byte)
 		n, addr, err := conn.ReadFrom(buf)
 		if err != nil {
+			c.connMutex.RLock()
+			lost := conn == c.currentConn && !c.closed
+			c.connMutex.RUnlock()
+			if lost && errors.Is(err, net.ErrClosed) { // as its interface is gone
+				select {
+				case c.lost <- struct{}{}:
+				default:
+				}
+			}
 			return
 		}
 		select {
@@ -137,6 +148,8 @@ func (c *ObfsUDPHopClientPacketConn) hopRoutine(dialer utils.PacketDialer, rAddr
 	for {
 		select {
 		case <-ticker.C:
+			c.hop(dialer, rAddr)
+		case <-c.lost:
 			c.hop(dialer, rAddr)
 		case <-c.closeChan:
 			return
@@ -229,7 +242,11 @@ func (c *ObfsUDPHopClientPacketConn) WriteTo(b []byte, addr net.Addr) (int, erro
 		}
 	*/
 	// Skip the check for now, always write to the server
-	return c.currentConn.WriteTo(b, c.serverAddrs[c.addrIndex])
+	n, err := c.currentConn.WriteTo(b, c.serverAddrs[c.addrIndex])
+	if errors.Is(err, net.ErrClosed) {
+		return len(b), nil // lost, there will be another socket soon
+	}
+	return n, err
 }
 
 func (c *ObfsUDPHopClientPacketConn) Close() error {

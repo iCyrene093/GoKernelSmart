@@ -215,7 +215,7 @@ func (d quicDialer) ListenPacket(ctx context.Context, network, address string, r
 	if err != nil {
 		return nil, err
 	}
-	return N.NewAnswerPacketConn(N.NewLenientPacketConn(pc), watchAnswers(rAddrPort.Addr())), nil
+	return serverPacketConn(d.Dialer, pc, rAddrPort.Addr()), nil
 }
 
 func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {

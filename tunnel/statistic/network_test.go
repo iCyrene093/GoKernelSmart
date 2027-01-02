@@ -60,6 +60,27 @@ func TestLostAddrsElsewhere(t *testing.T) {
 	require.True(t, l.elsewhere(a, b))
 }
 
+func TestAddrHomes(t *testing.T) {
+	a, b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	h := make(addrHomes)
+	start := time.Now()
+	require.False(t, h.update(map[netip.Addr][]int{a: {1}, b: {2, 3}}, start))
+	require.False(t, h.moved(a, start.Add(-time.Hour)), "nothing is known about before")
+
+	now := start.Add(time.Second)
+	require.False(t, h.update(map[netip.Addr][]int{b: {3}}, now), "b is still on one of them")
+	require.False(t, h.moved(b, start))
+
+	now = now.Add(time.Second)
+	require.True(t, h.update(map[netip.Addr][]int{a: {4}, b: {3}}, now))
+	require.True(t, h.moved(a, start))
+	require.False(t, h.moved(a, now), "made on the new interface")
+	require.False(t, h.moved(b, start))
+	require.False(t, h.moved(netip.Addr{}, start))
+	require.False(t, h.update(map[netip.Addr][]int{a: {4}}, now.Add(homeMemory)))
+	require.Len(t, h, 1)
+}
+
 func TestLocalAddr(t *testing.T) {
 	require.Equal(t, "192.0.2.1", localAddr(&net.TCPAddr{IP: net.ParseIP("192.0.2.1")}).String())
 	require.False(t, localAddr(nil).IsValid())

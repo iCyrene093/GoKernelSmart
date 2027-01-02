@@ -2,6 +2,7 @@ package net
 
 import (
 	"net"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/common/sockopt"
@@ -39,6 +40,27 @@ func LimitUnsent(conn net.Conn) {
 			_ = sockopt.RawConnLimitUnsent(rawConn) // the connection works without it
 		}
 	}
+}
+
+// Detached is sockopt.RawConnDetached for the socket below conn. It is not known if none is
+// found. A connection over something else may have a method for it.
+func Detached(conn any) (detached, known bool) {
+	if c, ok := FindUpstream[interface{ Detached() (bool, bool) }](conn, nil); ok {
+		return c.Detached()
+	}
+	var socket syscall.Conn
+	if tcpConn, ok := FindUpstream[*net.TCPConn](conn, nil); ok && tcpConn != nil {
+		socket = tcpConn
+	} else if udpConn, ok := FindUpstream[*net.UDPConn](conn, nil); ok && udpConn != nil {
+		socket = udpConn
+	} else {
+		return false, false
+	}
+	rawConn, err := socket.SyscallConn()
+	if err != nil {
+		return false, false
+	}
+	return sockopt.RawConnDetached(rawConn)
 }
 
 // Unacknowledged is sockopt.RawConnUnacknowledged for the TCP connection below conn. It is 0

@@ -57,7 +57,7 @@ func (pd mieruPacketDialer) ListenPacket(ctx context.Context, network, laddr, ra
 		return nil, err
 	}
 	N.GrowSocketBuffers(pc)
-	return pd.watch.watchMuxPacketConn(N.NewAnswerPacketConn(N.NewLenientPacketConn(pc), watchAnswers(rAddrPort.Addr()))), nil
+	return pd.watch.watchMuxPacketConn(serverPacketConn(pd.Dialer, pc, rAddrPort.Addr())), nil
 }
 
 type mieruDNSResolver struct {

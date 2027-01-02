@@ -54,23 +54,36 @@ func SetChangeListener(listener func()) {
 	changeListener.Store(&listener)
 }
 
-// LocalAddrs looks up the unicast addresses of all interfaces that are up.
-func LocalAddrs() (map[netip.Addr]struct{}, error) {
+// Local is what this host can send from.
+type Local struct {
+	Addrs map[netip.Addr]struct{}
+	Links map[Link]struct{}
+	On    map[netip.Addr][]int // the indexes of the interfaces with an address
+}
+
+// LookupLocal looks up the unicast addresses of all interfaces that are up.
+func LookupLocal() (*Local, error) {
 	FlushCache()
 	ifaces, err := Interfaces()
 	if err != nil {
 		return nil, err
 	}
-	addrs := make(map[netip.Addr]struct{})
+	local := &Local{
+		Addrs: make(map[netip.Addr]struct{}),
+		Links: make(map[Link]struct{}),
+		On:    make(map[netip.Addr][]int),
+	}
 	for _, i := range ifaces {
 		if i.Flags&net.FlagUp == 0 {
 			continue
 		}
 		for _, prefix := range i.Addresses {
 			if addr := prefix.Addr().Unmap(); addr.IsGlobalUnicast() {
-				addrs[addr] = struct{}{}
+				local.Addrs[addr] = struct{}{}
+				local.Links[Link{Name: i.Name, Is4: addr.Is4()}] = struct{}{}
+				local.On[addr] = append(local.On[addr], i.Index)
 			}
 		}
 	}
-	return addrs, nil
+	return local, nil
 }

@@ -257,7 +257,7 @@ func (ss *ShadowSocks) listenKcpTun(ctx context.Context) (net.PacketConn, net.Ad
 	if err != nil {
 		return nil, nil, err
 	}
-	return N.NewAnswerPacketConn(N.NewLenientPacketConn(pc), watchAnswers(addr.AddrPort().Addr())), addr, nil
+	return serverPacketConn(ss.dialer, pc, addr.AddrPort().Addr()), addr, nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter

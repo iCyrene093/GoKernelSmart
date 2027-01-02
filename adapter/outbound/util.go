@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
@@ -77,6 +78,18 @@ func resolveUDPAddr(ctx context.Context, network, address string, prefer C.DNSPr
 // are preferred for a while if this one doesn't answer.
 func watchAnswers(ip netip.Addr) *N.AnswerWatch {
 	return N.NewAnswerWatch(func(answers bool) { resolver.NoteAnswer(ip, answers) })
+}
+
+// serverPacketConn is for a socket of d to one server, and a protocol that sends lost packets
+// again itself.
+func serverPacketConn(d C.Dialer, pc net.PacketConn, server netip.Addr) net.PacketConn {
+	watch := watchAnswers(server)
+	if d, ok := d.(interface{ InterfaceTo(netip.Addr) string }); ok {
+		if name := d.InterfaceTo(server); name != "" {
+			watch.OnClose(iface.WatchSocket(iface.Link{Name: name, Is4: server.Unmap().Is4()}, pc))
+		}
+	}
+	return N.NewAnswerPacketConn(N.NewLenientPacketConn(pc), watch)
 }
 
 // serverDialer is for a library that resolves the server itself and connects to a single

@@ -16,6 +16,7 @@ const answerTime = 2 * time.Second
 // the peer does, and false when it doesn't for a while.
 type AnswerWatch struct {
 	report   func(answers bool)
+	onClose  func() // may be nil
 	answered atomic.Bool
 	silent   atomic.Bool
 	since    atomic.Int64 // when the first packet was sent, or 0
@@ -44,6 +45,16 @@ func (w *AnswerWatch) Check() {
 	since := time.Duration(w.since.Load())
 	if since != 0 && time.Since(lenientEpoch)-since >= answerTime && !w.answered.Load() && !w.silent.Swap(true) {
 		w.report(false)
+	}
+}
+
+// OnClose sets what is called when the socket is closed, maybe more than once.
+func (w *AnswerWatch) OnClose(f func()) { w.onClose = f }
+
+func (w *AnswerWatch) closed() {
+	w.Check()
+	if w.onClose != nil {
+		w.onClose()
 	}
 }
 
@@ -79,7 +90,7 @@ func (c *answerPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func (c *answerPacketConn) Close() error {
-	c.watch.Check()
+	c.watch.closed()
 	return c.PacketConn.Close()
 }
 
@@ -103,7 +114,7 @@ type answerUDPConn struct {
 }
 
 func (c *answerUDPConn) Close() error {
-	c.watch.Check()
+	c.watch.closed()
 	return c.lenientUDPConn.Close()
 }
 
@@ -201,6 +212,6 @@ func (c *answerConn) Write(b []byte) (int, error) {
 }
 
 func (c *answerConn) Close() error {
-	c.watch.Check()
+	c.watch.closed()
 	return c.Conn.Close()
 }

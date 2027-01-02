@@ -589,6 +589,7 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 			cfg.URL = "https://" + v.addr
 		}
 		v.mekyaClient, err = newSharedClient(func(watch *pathWatch) (*mekya.Client, error) {
+			watch.moves = true // the requests of a session go over any connection
 			return mekya.NewClient(context.Background(), func(ctx context.Context) (net.Conn, error) {
 				rawConn, err := v.dialer.DialContext(dialer.WithPeerTimeout(ctx, muxPeerTimeout), "tcp", v.addr)
 				if err != nil {

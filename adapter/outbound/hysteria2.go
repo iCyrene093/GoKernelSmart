@@ -358,7 +358,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 					return nil, lerr
 				}
 				pc = hyRealm.Unwrap(pc) // the queries are done
-				pc = N.NewAnswerPacketConn(N.NewLenientPacketConn(pc), watchAnswers(rAddrPort.Addr()))
+				pc = serverPacketConn(outbound.dialer, pc, rAddrPort.Addr())
 				if webrtcSecret != "" {
 					pc = webrtcobfs.WrapClientPacketConnWithConfig(pc, webrtcobfs.ClientConfig{
 						STUNSecret: webrtcSecret,

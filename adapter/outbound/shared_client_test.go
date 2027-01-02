@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -13,6 +14,7 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/iface"
+	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/sing/common"
@@ -606,3 +608,26 @@ type silentPeerConn struct {
 }
 
 func (c *silentPeerConn) Unacknowledged() time.Duration { return time.Duration(c.since.Load()) }
+
+type boundDialer struct{ C.Dialer }
+
+func (boundDialer) InterfaceTo(netip.Addr) string { return "test-if" }
+
+func TestServerPacketConnInterface(t *testing.T) {
+	listen := func() net.PacketConn {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		return pc
+	}
+	lost := func(link iface.Link, _ net.PacketConn) bool { return link == iface.Link{Name: "test-if", Is4: true} }
+	server := netip.MustParseAddr("192.0.2.1")
+
+	_ = serverPacketConn(boundDialer{}, listen(), server).Close()
+	require.Zero(t, iface.CloseSockets(lost), "forgotten when closed")
+
+	pc := serverPacketConn(boundDialer{}, listen(), server)
+	defer pc.Close()
+	require.Equal(t, 1, iface.CloseSockets(lost))
+	_, _, err := pc.ReadFrom(make([]byte, 1))
+	require.ErrorIs(t, err, net.ErrClosed)
+}
