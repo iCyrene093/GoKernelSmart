@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/transport/hysteria/obfs"
 	"github.com/metacubex/mihomo/transport/hysteria/utils"
 
@@ -31,6 +32,7 @@ type ObfsUDPHopClientPacketConn struct {
 	connMutex   sync.RWMutex
 	prevConn    net.PacketConn
 	currentConn net.PacketConn
+	socket      net.PacketConn // currentConn without the obfuscation, only used by hop
 	addrIndex   int
 
 	readBufferSize  int
@@ -99,6 +101,7 @@ func NewObfsUDPHopClientPacketConn(server string, serverPorts string, hopInterva
 	if err != nil {
 		return nil, err
 	}
+	conn.socket = curConn
 	if obfs != nil {
 		conn.currentConn = NewObfsUDPConn(curConn, obfs)
 	} else {
@@ -142,16 +145,19 @@ func (c *ObfsUDPHopClientPacketConn) hopRoutine(dialer utils.PacketDialer, rAddr
 }
 
 func (c *ObfsUDPHopClientPacketConn) hop(dialer utils.PacketDialer, rAddr net.Addr) {
-	c.connMutex.Lock()
-	defer c.connMutex.Unlock()
-	if c.closed {
-		return
-	}
-	newConn, err := dialer.ListenPacket(rAddr)
+	newConn, err := dialer.ListenPacket(rAddr) // may block for a proxy, go on sending meanwhile
 	if err != nil {
 		// Skip this hop if failed to listen
 		return
 	}
+	c.connMutex.Lock()
+	defer c.connMutex.Unlock()
+	if c.closed {
+		_ = newConn.Close()
+		return
+	}
+	N.ReplaceLenient(c.socket, newConn)
+	c.socket = newConn
 	// Close prevConn,
 	// prevConn <- currentConn
 	// currentConn <- newConn

@@ -60,6 +60,13 @@ type answerPacketConn struct {
 	watch *AnswerWatch
 }
 
+func (c *answerPacketConn) state() *outage {
+	if conn, ok := c.PacketConn.(interface{ state() *outage }); ok {
+		return conn.state()
+	}
+	return &outage{}
+}
+
 func (c *answerPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	n, addr, err = c.PacketConn.ReadFrom(b)
 	c.watch.Received(n)

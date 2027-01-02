@@ -75,6 +75,22 @@ func (o *outage) hides(err error, now time.Duration) bool {
 	return now-time.Duration(o.since.Load()) < outageTolerance
 }
 
+func (o *outage) state() *outage { return o }
+
+// ReplaceLenient tells a new socket that it replaces the one of a running connection, which
+// would otherwise end when this happens during an outage.
+func ReplaceLenient(old, new net.PacketConn) {
+	from, ok := old.(interface{ state() *outage })
+	if !ok {
+		return
+	}
+	if to, ok := new.(interface{ state() *outage }); ok {
+		from, to := from.state(), to.state()
+		to.since.Store(from.since.Load())
+		to.used.Store(from.used.Load())
+	}
+}
+
 func (o *outage) wrote(n int, err error, b []byte) (int, error) {
 	if o.hides(err, time.Since(lenientEpoch)) {
 		return len(b), nil

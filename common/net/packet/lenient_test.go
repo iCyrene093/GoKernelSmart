@@ -52,3 +52,45 @@ func TestLenientPacketConn(t *testing.T) {
 		t.Fatal("a closed socket must say so", err)
 	}
 }
+
+type downPacketConn struct {
+	net.PacketConn
+	err error
+}
+
+func (c *downPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) { return len(b), c.err }
+
+func TestReplaceLenient(t *testing.T) {
+	down := &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendmsg", outageErrors[1])}
+	wrap := func(pc net.PacketConn) net.PacketConn {
+		return NewAnswerPacketConn(NewLenientPacketConn(pc), NewAnswerWatch(func(bool) {}))
+	}
+	socket := &downPacketConn{}
+	old := wrap(socket)
+	if _, err := old.WriteTo([]byte("test"), nil); err != nil {
+		t.Fatal(err)
+	}
+	socket.err = down
+	if _, err := old.WriteTo([]byte("test"), nil); err != nil {
+		t.Fatal(err)
+	}
+	next := wrap(&downPacketConn{err: down})
+	if _, err := next.WriteTo([]byte("test"), nil); err == nil {
+		t.Fatal("the first socket must fail at once")
+	}
+	ReplaceLenient(old, next)
+	if _, err := next.WriteTo([]byte("test"), nil); err != nil {
+		t.Fatal("the connection ended since the socket was replaced during an outage", err)
+	}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	udpConn := wrap(pc)
+	ReplaceLenient(next, udpConn)
+	if !udpConn.(*answerUDPConn).used.Load() {
+		t.Fatal("not told to a UDP socket")
+	}
+	ReplaceLenient(pc, udpConn) // others don't matter
+}

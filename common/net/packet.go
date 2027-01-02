@@ -13,6 +13,7 @@ var NewEnhancePacketConn = packet.NewEnhancePacketConn
 var NewThreadSafePacketConn = packet.NewThreadSafePacketConn
 var NewRefPacketConn = packet.NewRefPacketConn
 var NewLenientPacketConn = packet.NewLenientPacketConn
+var ReplaceLenient = packet.ReplaceLenient
 var NewLenientConn = packet.NewLenientConn
 var NewAnswerPacketConn = packet.NewAnswerPacketConn
 var NewAnswerConn = packet.NewAnswerConn
