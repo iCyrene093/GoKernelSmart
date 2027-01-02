@@ -137,7 +137,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	session.beginRequest()
 	defer session.endRequest()
-	if err := session.ingest(body); err != nil {
+	if err := session.ingest(body); err != nil && session.ctx.Err() == nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -209,6 +209,7 @@ type serverSession struct {
 	queue                          [][]byte      // for the client, not allocated up front: the limit is large
 	queueReady                     chan struct{} // holds a token while queue isn't empty
 	queueLimit                     int
+	last                           []byte // packet that was written
 	readerChan                     chan []byte
 	maxWriteSize                   int
 	maxWriteDuration               time.Duration
@@ -246,6 +247,7 @@ func (s *serverSession) idleSince(now time.Time) time.Duration {
 func (s *serverSession) enqueue(packet []byte) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
+	s.last = packet
 	if len(s.queue) < s.queueLimit || len(s.queue) == 0 {
 		s.queue = append(s.queue, packet)
 		s.signalQueueLocked()
@@ -268,6 +270,14 @@ func (s *serverSession) dequeue() []byte {
 		s.queue = nil
 	}
 	return packet
+}
+
+// dropQueue returns the last packet that was written.
+func (s *serverSession) dropQueue() []byte {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	s.queue = nil
+	return s.last
 }
 
 func (s *serverSession) signalQueueLocked() {
@@ -349,8 +359,16 @@ func (s *serverSession) writeResponse(ctx context.Context, w http.ResponseWriter
 		case <-writeCtx.Done():
 			return
 		case <-s.ctx.Done():
+			// The last packet of mkcp says that the connection ended. On a slow path it may
+			// be behind thousands of others. A client that only got those would never end it.
+			if packet := s.dropQueue(); packet != nil {
+				_ = writePacketBundle(w, packet)
+			}
 			return
 		case <-s.queueReady:
+			if s.ctx.Err() != nil {
+				continue
+			}
 			packet := s.dequeue()
 			if packet == nil {
 				continue

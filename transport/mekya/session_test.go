@@ -1,12 +1,16 @@
 package mekya
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/metacubex/http"
+	"github.com/metacubex/http/httptest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -124,4 +128,37 @@ func TestServerDefaults(t *testing.T) {
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, err = io.ReadFull(conn, data)
 	require.NoError(t, err)
+}
+
+// A client on a slow path must still learn that the connection ended, although lots of
+// other packets are queued for it. It would stay there forever if it only got those.
+func TestEndOvertakesQueue(t *testing.T) {
+	packetConn := newWrappedPacketConn(context.Background(), &net.TCPAddr{})
+	defer packetConn.Close()
+	s := newServer(context.Background(), Config{}, packetConn)
+	id := []byte("session")
+	session, err := s.getSession(context.Background(), id, &net.TCPAddr{})
+	require.NoError(t, err)
+	for i := 0; i < 1000; i++ {
+		_, err = session.Write([]byte("data"))
+		require.NoError(t, err)
+	}
+	_, err = session.Write([]byte("end"))
+	require.NoError(t, err)
+	packetConn.Release(session)
+
+	var body bytes.Buffer
+	require.NoError(t, writePacketBundle(&body, []byte("poll")))
+	for i := 0; i < 20; i++ {
+		request := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body.Bytes()))
+		request.Header.Set("X-Session-ID", base64.RawURLEncoding.EncodeToString(id))
+		response := httptest.NewRecorder()
+		s.ServeHTTP(response, request)
+		require.Equal(t, http.StatusOK, response.Code)
+		packet, err := readPacketBundle(response.Body)
+		require.NoError(t, err)
+		require.Equal(t, "end", string(packet))
+		_, err = readPacketBundle(response.Body)
+		require.Equal(t, io.EOF, err)
+	}
 }
