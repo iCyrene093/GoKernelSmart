@@ -5,12 +5,13 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/log"
 )
 
 // listenRetryDelays are the waits before listeners that failed to start are tried again,
-// the last one repeats. The address may only appear later, at boot for example, or the
-// port may still be in use. Nobody could connect until the next reload otherwise.
+// the last one repeats. The address may only appear later, at boot for example, which ends the
+// wait, or the port may still be in use. Nobody could connect until the next reload otherwise.
 var listenRetryDelays = []time.Duration{5 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute}
 
 var listenFailures atomic.Int64
@@ -52,12 +53,16 @@ func (r *Retry) run(create func(), generation, attempt int) {
 	}
 	delay := listenRetryDelays[attempt]
 	log.Warnln("Will try to start the failed listeners again in %s", delay)
-	time.AfterFunc(delay, func() {
+	iface.AfterChange(delay, func(changed bool) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.generation == generation {
-			r.run(create, generation, attempt+1)
+		if r.generation != generation {
+			return
 		}
+		if changed { // a new IPv6 address can't be used at once
+			attempt = -1
+		}
+		r.run(create, generation, attempt+1)
 	})
 }
 

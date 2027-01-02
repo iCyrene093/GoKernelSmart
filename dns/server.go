@@ -10,6 +10,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/sockopt"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -26,8 +27,8 @@ var (
 )
 
 // listenRetryDelays are the waits before trying to listen again, the last one repeats. The
-// address may only appear later, at boot for example, or another DNS server still has the
-// port. Nobody could resolve anything until the next reload otherwise.
+// address may only appear later, at boot for example, which ends the wait, or another DNS
+// server still has the port. Nobody could resolve anything until the next reload otherwise.
 var listenRetryDelays = []time.Duration{5 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute}
 
 type Server struct {
@@ -207,11 +208,15 @@ func (s *Server) listen(addr string, lc C.InboundListenConfig, attempt int) {
 	}
 	delay := listenRetryDelays[attempt]
 	log.Warnln("Will try to start the DNS server again in %s", delay)
-	time.AfterFunc(delay, func() {
+	iface.AfterChange(delay, func(changed bool) {
 		serverMu.Lock()
 		defer serverMu.Unlock()
-		if server == s { // not replaced since
-			s.listen(addr, lc, attempt+1)
+		if server != s { // replaced since
+			return
 		}
+		if changed { // a new IPv6 address can't be used at once
+			attempt = -1
+		}
+		s.listen(addr, lc, attempt+1)
 	})
 }

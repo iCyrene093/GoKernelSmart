@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,9 +15,11 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/iface"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
@@ -89,7 +92,11 @@ func (c Cors) Apply(r chi.Router) {
 	}).Handler)
 }
 
+// current is the last config, servers of another one don't try to listen any longer.
+var current atomic.Pointer[Config]
+
 func ReCreateServer(cfg *Config) {
+	current.Store(cfg)
 	go start(cfg)
 	go startTLS(cfg)
 	go startUnix(cfg)
@@ -159,6 +166,35 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 	return r
 }
 
+const maxListenDelay = 2 * time.Minute
+
+// listen tries until it can. The address may only appear later, at boot for example, or the port
+// may still be in use. Nobody could manage this program until the next start otherwise. It
+// returns nil when there is no point in going on.
+func (cfg *Config) listen(name, addr string) net.Listener {
+	lc := inbound.NewListenConfig()
+	lc.SetRouteMark(cfg.RoutingMark)
+	for delay := 5 * time.Second; ; {
+		l, err := lc.Listen(context.Background(), "tcp", addr)
+		if err == nil {
+			return l
+		}
+		log.Errorln("%s listen error: %s", name, err)
+		if syscallErr := (*os.SyscallError)(nil); !errors.As(err, &syscallErr) {
+			return nil
+		}
+		log.Warnln("Will try to start the %s again in %s", name, delay)
+		if iface.WaitChange(delay) {
+			delay = 5 * time.Second // a new IPv6 address can't be used at once
+		} else if delay *= 2; delay > maxListenDelay {
+			delay = maxListenDelay
+		}
+		if current.Load() != cfg {
+			return nil
+		}
+	}
+}
+
 func start(cfg *Config) {
 	// first stop existing server
 	if httpServer != nil {
@@ -168,11 +204,8 @@ func start(cfg *Config) {
 
 	// handle addr
 	if len(cfg.Addr) > 0 {
-		lc := inbound.NewListenConfig()
-		lc.SetRouteMark(cfg.RoutingMark)
-		l, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
-		if err != nil {
-			log.Errorln("External controller listen error: %s", err)
+		l := cfg.listen("External controller", cfg.Addr)
+		if l == nil {
 			return
 		}
 		log.Infoln("RESTful API listening at: %s", l.Addr().String())
@@ -181,7 +214,7 @@ func start(cfg *Config) {
 			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
 		}
 		httpServer = server
-		if err = server.Serve(l); err != nil {
+		if err := server.Serve(l); err != nil {
 			log.Errorln("External controller serve error: %s", err)
 		}
 	}
@@ -202,11 +235,8 @@ func startTLS(cfg *Config) {
 			return
 		}
 
-		lc := inbound.NewListenConfig()
-		lc.SetRouteMark(cfg.RoutingMark)
-		l, err := lc.Listen(context.Background(), "tcp", cfg.TLSAddr)
-		if err != nil {
-			log.Errorln("External controller tls listen error: %s", err)
+		l := cfg.listen("External controller tls", cfg.TLSAddr)
+		if l == nil {
 			return
 		}
 
