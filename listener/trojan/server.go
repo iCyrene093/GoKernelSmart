@@ -279,7 +279,7 @@ func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 	defer conn.Close()
 
 	if l.pickCipher != nil {
-		conn = l.pickCipher.StreamConn(conn)
+		conn = N.NewDeadlineConn(l.pickCipher.StreamConn(conn)) // embed ss can't handle readDeadline correctly
 	}
 
 	var key [trojan.KeyLength]byte

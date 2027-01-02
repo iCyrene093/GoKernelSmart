@@ -8,11 +8,17 @@ import (
 	"time"
 	"unsafe"
 
+	N "github.com/metacubex/mihomo/common/net"
+
 	tls "github.com/metacubex/restls-client-go"
 )
 
-// answerTimeout is how long it may take to answer a record of the client.
-const answerTimeout = 5 * time.Millisecond
+const (
+	// answerTimeout is how long it may take to answer a record of the client.
+	answerTimeout = 5 * time.Millisecond
+	// waitTimeout is how long a writer waits at most after the last record of the client.
+	waitTimeout = time.Second
+)
 
 // noteClientRecord lets a writer go on that waits for a record of the client.
 //
@@ -24,6 +30,13 @@ func noteClientRecord(state unsafe.Pointer)
 // record asks for an answer, and then it reads no further ones: if it had taken a record
 // just before the writer began to wait, both of them would wait forever. The writer goes on
 // without the record then, which the client doesn't mind.
+//
+// The writer also begins to wait only after it has sent its record. The answer of the client
+// may have come by then, and there is no other one.
+//
+// A read deadline that ends a read in the middle of a record would lose the part that was
+// read already, and the connection with it. The tunnel does so to most connections while
+// it dials, so the result can't be a serverConn itself.
 func Server(ctx context.Context, conn net.Conn, config *ServerConfig) (net.Conn, error) {
 	raw := &serverRawConn{Conn: conn}
 	inbound := net.Conn(raw)
@@ -37,7 +50,7 @@ func Server(ctx context.Context, conn net.Conn, config *ServerConfig) (net.Conn,
 	if state := serverState(server); state != nil {
 		raw.answering.start(func() { noteClientRecord(state) })
 	}
-	return &serverConn{Conn: server, raw: raw}, nil
+	return N.NewDeadlineConn(&serverConn{Conn: server, raw: raw}), nil
 }
 
 func serverState(server net.Conn) unsafe.Pointer {
@@ -51,11 +64,16 @@ func serverState(server net.Conn) unsafe.Pointer {
 	return nil
 }
 
-// answering calls a function again and again while the reader is busy with a record.
+// answering calls a function again and again while the reader is busy with a record. It also
+// does so once after a record of the client that came after the last one to the client, and
+// once more later on. The last one to the client can be from the target, and then there is
+// no way to tell if the client has answered the one before.
 type answering struct {
-	mu    sync.Mutex
-	timer *time.Timer // nil before start and after stop
-	busy  bool
+	mu       sync.Mutex
+	timer    *time.Timer // nil before start and after stop
+	busy     bool
+	answered bool
+	waited   bool // the next call is the last one
 }
 
 func (a *answering) start(release func()) {
@@ -65,9 +83,17 @@ func (a *answering) start(release func()) {
 	a.timer = time.AfterFunc(answerTimeout, func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.busy && a.timer != nil {
+		if a.timer == nil {
+			return
+		}
+		if a.busy || a.answered || a.waited {
 			release()
+		}
+		if a.busy {
 			a.timer.Reset(answerTimeout)
+		} else if !a.waited {
+			a.waited = true
+			a.timer.Reset(waitTimeout)
 		}
 	})
 }
@@ -85,13 +111,23 @@ func (a *answering) set(busy bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.busy = busy
-	if a.timer == nil {
-		return
-	}
-	if busy {
+	if busy && a.timer != nil {
+		a.waited = false
 		a.timer.Reset(answerTimeout)
-	} else {
-		a.timer.Stop()
+	}
+}
+
+func (a *answering) received() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.answered = true
+}
+
+func (a *answering) writing() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.busy { // else it may be what the client has asked for
+		a.answered = false
 	}
 }
 
@@ -106,8 +142,16 @@ type serverRawConn struct {
 func (c *serverRawConn) Read(p []byte) (int, error) {
 	c.answering.set(false)
 	n, err := c.Conn.Read(p)
-	c.answering.set(err == nil)
+	if err == nil {
+		c.answering.received()
+		c.answering.set(true)
+	}
 	return n, err
+}
+
+func (c *serverRawConn) Write(p []byte) (int, error) {
+	c.answering.writing()
+	return c.Conn.Write(p)
 }
 
 type serverRawCloseWriter struct{ *serverRawConn }
