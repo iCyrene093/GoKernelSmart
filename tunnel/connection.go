@@ -89,7 +89,9 @@ func (s *packetSender) checkWrite() {
 	if stuck < unansweredAfterChange || (stuck < unansweredTimeout && !iface.LastChange().After(s.created)) {
 		return
 	}
-	if conn := s.conn.Load(); conn != nil && s.writing.CompareAndSwap(since, 0) {
+	// It still counts as stuck: when the other direction works, the next packet from there
+	// sets a new deadline, and the packet after this one has to end the session again.
+	if conn := s.conn.Load(); conn != nil && s.writing.CompareAndSwap(since, since-1) {
 		log.Debugln("[UDP] sending is stuck, reconnecting")
 		_ = (*conn).SetReadDeadline(time.Now()) // like for unanswered packets
 	}
