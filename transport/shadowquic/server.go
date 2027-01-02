@@ -36,7 +36,19 @@ type Server struct {
 }
 
 func NewServer(option *ServerOption, pc net.PacketConn) (*Server, error) {
-	listener, err := quic.ListenEarly(pc, option.TLSConfig, option.QUICConfig)
+	ids, err := newConnIDs()
+	if err != nil {
+		return nil, err
+	}
+	config := option.QUICConfig.Clone()
+	if config.JLSConfig != nil && config.JLSConfig.PacketDialer != nil {
+		jlsConfig := *config.JLSConfig
+		jlsConfig.PacketDialer = ids.wrapDialer(jlsConfig.PacketDialer)
+		config.JLSConfig = &jlsConfig
+	}
+	transport := &quic.Transport{Conn: pc, ConnectionIDGenerator: ids}
+	transport.SetSingleUse(true) // closes with the listener
+	listener, err := transport.ListenEarly(option.TLSConfig, config)
 	if err != nil {
 		return nil, err
 	}
