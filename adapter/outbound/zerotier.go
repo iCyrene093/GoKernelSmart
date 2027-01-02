@@ -479,7 +479,7 @@ func (z *ZeroTier) startLocked() error {
 	if err != nil {
 		return err
 	}
-	wireTransport, err := ZTTransport.New(wireConfig)
+	wire, wireTransport, err := newZeroTierWire(z.Name(), wireConfig, z.option.EncryptedHello)
 	if err != nil {
 		return err
 	}
@@ -492,7 +492,7 @@ func (z *ZeroTier) startLocked() error {
 	node, err := ZT.NewNode(ZT.NodeConfig{
 		Identity: z.configuredIdentity,
 		Store:    z.stateStore,
-		Sender:   wireTransport,
+		Sender:   wire,
 		Planet:   z.planet,
 		OnEvent: func(event ZT.Event) {
 			z.handleNodeEvent(runtime, event)
@@ -573,6 +573,11 @@ func (z *ZeroTier) startLocked() error {
 		go z.runInboundFrames()
 	}
 	runtime.startBackgroundTasks()
+	runtime.workers.Add(1)
+	go func() {
+		defer runtime.workers.Done()
+		wire.run(runtimeCtx, node, z.networkID)
+	}()
 	return nil
 }
 
