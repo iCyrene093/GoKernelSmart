@@ -392,7 +392,7 @@ func (t *Transport) Dial() (net.Conn, error) {
 		initFn: func(addr *httputils.NetAddr) (io.ReadCloser, error) {
 			close(initStarted)
 			request = request.WithContext(httputils.NewAddrContext(addr, request.Context()))
-			response, err := t.transport.RoundTrip(request)
+			response, err := httputils.RoundTripUpload(t.transport, request)
 			if err != nil {
 				return nil, err
 			}

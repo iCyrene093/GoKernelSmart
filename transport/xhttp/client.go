@@ -439,7 +439,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	wrc := NewWaitReadCloser()
 
 	go func() {
-		resp, err := transport.RoundTrip(req)
+		resp, err := httputils.RoundTripUpload(transport, req)
 		if err != nil {
 			wrc.CloseWithError(err)
 			close(gotConn)
@@ -594,7 +594,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	// already processed the GET and created the session. This preserves the
 	// original ordering (download before upload) while still being async.
 	go func() {
-		resp, err := uploadTransport.RoundTrip(uploadReq)
+		resp, err := httputils.RoundTripUpload(uploadTransport, uploadReq)
 		if err != nil {
 			_ = pw.CloseWithError(err)
 			return

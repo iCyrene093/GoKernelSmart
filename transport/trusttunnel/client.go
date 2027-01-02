@@ -283,7 +283,7 @@ func (c *Client) roundTrip(ctx context.Context, request *http.Request, conn *htt
 	answer.Watch(c.received, c.dead, cancel)
 	go func() {
 		request = request.WithContext(streamCtx)
-		response, err := c.roundTripper.RoundTrip(request)
+		response, err := httputils.RoundTripUpload(c.roundTripper, request)
 		answer.Done()
 		if err != nil {
 			requestErr.Store(err)

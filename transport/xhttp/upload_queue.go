@@ -48,6 +48,10 @@ func (q *UploadQueue) Push(p Packet) error {
 		return errors.New("uploadQueue.reader already exists")
 	}
 
+	if p.Reader == nil && p.Seq < q.nextSeq {
+		return nil // came twice, and would count as waiting for good
+	}
+
 	if p.Reader != nil {
 		q.reader = p.Reader
 		q.condPushed.Broadcast()

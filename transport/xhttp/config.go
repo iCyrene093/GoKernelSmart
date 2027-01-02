@@ -535,7 +535,12 @@ func (c *Config) FillPacketRequest(request *http.Request, sessionId string, seqS
 
 	if dataPlacement == PlacementBody || dataPlacement == PlacementAuto {
 		request.Header = c.GetRequestHeader()
-		request.Body = io.NopCloser(bytes.NewReader(data))
+		// The server may refuse a request that is already on its way, see
+		// httputils.RoundTripUpload, and one packet less breaks the whole connection.
+		request.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}
+		request.Body, _ = request.GetBody()
 		request.ContentLength = int64(len(data))
 	} else {
 		request.Body = nil
@@ -585,6 +590,10 @@ func (c *Config) FillPacketRequest(request *http.Request, sessionId string, seqS
 
 	c.ApplyXPaddingToRequest(request, config)
 	c.ApplyMetaToRequest(request, sessionId, seqStr)
+	// The sequence number lets the server tell a packet that comes twice, so the transport
+	// may repeat one when the server closes an idle connection at this moment. Without a
+	// value this isn't sent.
+	request.Header["Idempotency-Key"] = nil
 
 	return nil
 }
