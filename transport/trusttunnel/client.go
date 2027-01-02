@@ -189,6 +189,10 @@ func NewClient(ctx context.Context, options ClientOptions) (client *Client, err 
 // connection behind for good when the server accepts and then stays silent.
 var dialTimeout = 10 * time.Second
 
+// peerTimeout leaves the system the time to go on after an outage: it may retransmit only
+// after twice as long as that took. New streams avoid a dead connection long before.
+const peerTimeout = 60 * time.Second
+
 func (c *Client) h2RoundTripper(tlsConfig *vmess.TLSConfig) {
 	// use h2c mode to disallow the net/http fallback to http1.1
 	//
@@ -201,8 +205,8 @@ func (c *Client) h2RoundTripper(tlsConfig *vmess.TLSConfig) {
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 			defer cancel()
-			// Streams share the connection, and nothing else notices when it died.
-			conn, err := c.dialer.DialContext(dialer.WithPeerTimeout(ctx, DefaultSessionTimeout), network, c.server)
+			// Streams share the connection, and nothing else ends them when it died.
+			conn, err := c.dialer.DialContext(dialer.WithPeerTimeout(ctx, peerTimeout), network, c.server)
 			if err != nil {
 				return nil, err
 			}

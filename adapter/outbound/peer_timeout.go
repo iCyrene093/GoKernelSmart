@@ -11,11 +11,11 @@ import (
 )
 
 const (
-	// muxPeerTimeout is for multiplexed connections with flow control per stream,
-	// where the peer always keeps reading.
+	// muxPeerTimeout is for connections that can be replaced without their streams.
 	muxPeerTimeout = 30 * time.Second
-	// sharedPeerTimeout is for those where one slow stream can stop the peer from
-	// reading the connection for a while.
+	// sharedPeerTimeout is for those that take their streams with them. New streams don't
+	// stay on a dead one, see sharedClient. After an outage of up to half a minute, the
+	// system may need the same time again until it retransmits something.
 	sharedPeerTimeout = 60 * time.Second
 )
 

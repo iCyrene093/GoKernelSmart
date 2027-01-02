@@ -360,7 +360,7 @@ func NewTrojan(option TrojanOption) (*Trojan, error) {
 
 	if option.Network == "grpc" {
 		dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
-			c, err := t.dialer.DialContext(dialer.WithPeerTimeout(ctx, muxPeerTimeout), "tcp", t.addr)
+			c, err := t.dialer.DialContext(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), "tcp", t.addr)
 			if err != nil {
 				return nil, fmt.Errorf("%s connect error: %s", t.addr, err.Error())
 			}
