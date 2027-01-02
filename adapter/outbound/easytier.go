@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -22,6 +23,7 @@ import (
 	"github.com/metacubex/mihomo/log"
 
 	corehost "github.com/easytier/easytier/easytier-go"
+	rand "github.com/metacubex/randv2"
 	D "github.com/miekg/dns"
 )
 
@@ -481,7 +483,7 @@ func (e *EasyTier) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 	if err != nil {
 		return nil, err
 	}
-	pc, err := instance.ListenPacket("udp4", ":0")
+	pc, err := listenEasyTierPacket(instance.ListenPacket)
 	if err != nil {
 		return nil, err
 	}
@@ -489,6 +491,29 @@ func (e *EasyTier) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 		return nil, errors.New("packetConn is nil")
 	}
 	return NewPacketConn(pc, e), nil
+}
+
+const (
+	easyTierMinUDPPort    = 20000
+	easyTierUDPPorts      = 1<<16 - easyTierMinUDPPort
+	easyTierUDPPortsTried = 16
+)
+
+var easyTierLastUDPPort = atomic.NewUint32(rand.Uint32())
+
+// listenEasyTierPacket chooses the source port. An instance would take the same ones in the
+// same order after each start. The node that forwards the packets has those of the former
+// instance on record for minutes, or for as long as packets arrive, and sends the replies to
+// that one. So after a restart or a reload the first sessions never got any.
+func listenEasyTierPacket(listen func(network, address string) (net.PacketConn, error)) (pc net.PacketConn, err error) {
+	for i := 0; i < easyTierUDPPortsTried; i++ {
+		port := easyTierMinUDPPort + easyTierLastUDPPort.Add(1)%easyTierUDPPorts
+		pc, err = listen("udp4", fmt.Sprintf(":%d", port))
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			break
+		}
+	}
+	return pc, err
 }
 
 func (e *EasyTier) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
