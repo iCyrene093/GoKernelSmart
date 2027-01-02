@@ -152,14 +152,26 @@ func (c *lenientUDPConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int,
 	return c.wrote(n, err, b)
 }
 
+// quic-go always answers by the interface that the first packet of a connection came from. That
+// is given up when it doesn't work anymore, as a new one may have the same address.
 func (c *lenientUDPConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oobn int, err error) {
 	n, oobn, err = c.UDPConn.WriteMsgUDP(b, oob, addr)
+	if err != nil {
+		if oob := withoutInterface(oob, err); oob != nil {
+			n, oobn, err = c.UDPConn.WriteMsgUDP(b, oob, addr)
+		}
+	}
 	n, err = c.wrote(n, err, b)
 	return
 }
 
 func (c *lenientUDPConn) WriteMsgUDPAddrPort(b, oob []byte, addr netip.AddrPort) (n, oobn int, err error) {
 	n, oobn, err = c.UDPConn.WriteMsgUDPAddrPort(b, oob, addr)
+	if err != nil {
+		if oob := withoutInterface(oob, err); oob != nil {
+			n, oobn, err = c.UDPConn.WriteMsgUDPAddrPort(b, oob, addr)
+		}
+	}
 	n, err = c.wrote(n, err, b)
 	return
 }
