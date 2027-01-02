@@ -83,6 +83,7 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 		IdleTimeout: 30 * time.Second,
 		Protocols:   new(http.Protocols),
 		HTTP2:       httputils.TunnelHTTP2Config(),
+		ConnContext: httputils.TunnelConnContext,
 	}
 	tlsConfig := &tls.Config{Time: ntp.Now}
 	var shadowTLSBuilder *shadowtls.Builder

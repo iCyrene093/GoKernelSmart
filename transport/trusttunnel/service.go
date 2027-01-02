@@ -87,8 +87,9 @@ func (s *Service) Start(tcpListener net.Listener, udpConn net.PacketConn, tlsCon
 			BaseContext: func(net.Listener) context.Context {
 				return s.ctx
 			},
-			Protocols: protocols,
-			HTTP2:     httputils.TunnelHTTP2Config(),
+			Protocols:   protocols,
+			HTTP2:       httputils.TunnelHTTP2Config(),
+			ConnContext: httputils.TunnelConnContext,
 		}
 		listener := tcpListener
 		s.tcpListener = tcpListener

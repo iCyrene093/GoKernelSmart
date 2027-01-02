@@ -1,9 +1,12 @@
 package httputils
 
 import (
+	"context"
+	"net"
 	"time"
 
 	"github.com/metacubex/mihomo/common/contextutils"
+	N "github.com/metacubex/mihomo/common/net"
 
 	"github.com/metacubex/http"
 )
@@ -13,6 +16,13 @@ import (
 // to read would block all others on the connection.
 func TunnelHTTP2Config() *http.HTTP2Config {
 	return &http.HTTP2Config{MaxReceiveBufferPerConnection: 16 << 20}
+}
+
+// TunnelConnContext is the ConnContext of such a server. Many tunnels share a connection, and a
+// new one would wait for all that the system took from a download.
+func TunnelConnContext(ctx context.Context, conn net.Conn) context.Context {
+	N.LimitUnsent(conn)
+	return ctx
 }
 
 // drainTimeout is how long a tunnel can still deliver what it got before the client left.

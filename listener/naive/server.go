@@ -199,10 +199,7 @@ func New(config LC.NaiveServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			MaxHeaderBytes:    maxHeaderBytes,
 			IdleTimeout:       idleTimeout,
 			HTTP2:             httputils.TunnelHTTP2Config(),
-			ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
-				N.LimitUnsent(conn)
-				return ctx
-			},
+			ConnContext:       httputils.TunnelConnContext,
 		}
 		for _, lis := range sl.listeners {
 			go func(lis net.Listener) {
