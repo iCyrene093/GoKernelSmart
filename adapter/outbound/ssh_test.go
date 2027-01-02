@@ -173,7 +173,19 @@ func TestSshStreamsSurviveOutage(t *testing.T) {
 	require.NoError(t, err)
 	defer stream.Close()
 
+	closed, err := dial(5 * time.Second)
+	require.NoError(t, err)
+
 	down.Lock()
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_ = closed.Close()
+	}()
+	start := time.Now()
+	_, err = closed.Read(make([]byte, 1))
+	require.Error(t, err)
+	require.Less(t, time.Since(start), time.Second, "the end of a stream must not wait for the server")
+
 	for start := time.Now(); time.Since(start) < 2*C.DefaultTCPTimeout+2*time.Second; {
 		if _, err := dial(time.Second); err == nil {
 			t.Error("a stream while the path is down")

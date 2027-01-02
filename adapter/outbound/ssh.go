@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -103,7 +104,37 @@ func (s *sshClient) dial(ctx context.Context, address string) (net.Conn, error) 
 		}
 		return nil, err
 	}
-	return c, nil
+	return newSshStream(c), nil
+}
+
+// sshStream ends its reads when it is closed. Those of an SSH channel only end when the server
+// confirms that, or with the whole connection, and neither comes soon when the path is dead.
+type sshStream struct {
+	net.Conn
+	reader *io.PipeReader
+}
+
+func newSshStream(conn net.Conn) *sshStream {
+	reader, writer := io.Pipe()
+	go func() {
+		_, err := io.Copy(writer, conn)
+		_ = writer.CloseWithError(err) // EOF without one
+	}()
+	return &sshStream{Conn: conn, reader: reader}
+}
+
+func (s *sshStream) Read(p []byte) (int, error) { return s.reader.Read(p) }
+
+func (s *sshStream) CloseWrite() error {
+	if conn, ok := s.Conn.(interface{ CloseWrite() error }); ok {
+		return conn.CloseWrite()
+	}
+	return s.Close()
+}
+
+func (s *sshStream) Close() error {
+	_ = s.reader.Close()
+	return s.Conn.Close()
 }
 
 // probe makes the server send something, which it doesn't for a stream whose destination is
