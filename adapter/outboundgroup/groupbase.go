@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -297,11 +298,33 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 // A health check can take long to get to this member, and as long as it counts as alive
 // the group may stay with it. So it also gets a test of its own.
 func (gb *GroupBase) memberFailed(proxy C.Proxy, err error, testUrl, expectedStatus string, healthCheck func()) {
-	gb.lastResort.dialFailed(proxy.Name(), err, time.Now())
+	now := time.Now()
+	gb.lastResort.dialFailed(proxy.Name(), err, now)
+	// With little traffic it takes long until there are enough failures for a health check,
+	// and each of them cost an application the whole timeout. So see after the first one.
+	if isTimeout(err) && isRemote(proxy) && testUrl != "" && proxy.AliveForTestUrl(testUrl) && gb.udpSilenceTests.allow(proxy.Name(), now) {
+		go func() {
+			gb.testMember(proxy, testUrl, expectedStatus)
+			if !proxy.AliveForTestUrl(testUrl) {
+				log.Warnln("because %s in %s timed out and failed a test, activate health check", proxy.Name(), gb.Name())
+				gb.checkSilentGroup(testUrl, healthCheck)
+			}
+		}()
+	}
 	gb.onDialFailed(proxy.Type(), err, func() {
 		go gb.testMember(proxy, testUrl, expectedStatus)
 		healthCheck()
 	})
+}
+
+// isTimeout also looks at the text, as some proxies don't wrap the error of their dial.
+func isTimeout(err error) bool {
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	text := err.Error()
+	return strings.Contains(text, "deadline exceeded") || strings.Contains(text, "timeout")
 }
 
 func (gb *GroupBase) testMember(proxy C.Proxy, testUrl, expectedStatus string) {

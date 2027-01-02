@@ -171,3 +171,47 @@ func TestGroupTestsFailedMember(t *testing.T) {
 		})
 	}
 }
+
+// With little traffic there are hardly ever enough failures for a health check.
+func TestGroupLeavesDeadMember(t *testing.T) {
+	groups := map[string]func(option GroupCommonOption, pd []P.ProxyProvider) (C.ProxyAdapter, error){
+		"url-test": func(option GroupCommonOption, pd []P.ProxyProvider) (C.ProxyAdapter, error) {
+			return NewURLTest(option, URLTestOption{}, compatibleProxy{}, pd)
+		},
+		"fallback": func(option GroupCommonOption, pd []P.ProxyProvider) (C.ProxyAdapter, error) {
+			return NewFallback(option, FallbackOption{}, compatibleProxy{}, pd)
+		},
+	}
+	for name, newGroup := range groups {
+		for _, dead := range []bool{true, false} { // or only the destination is
+			a, b := &member{name: "a", kind: C.Vless}, &member{name: "b", kind: C.Vless}
+			a.alive.Store(true)
+			b.alive.Store(true)
+			b.works.Store(true)
+			var first C.Proxy = a
+			if !dead {
+				first = unreachable{a}
+				a.works.Store(true)
+			}
+			group, err := newGroup(GroupCommonOption{Name: name, URL: "http://test"}, []P.ProxyProvider{memberProvider{proxies: []C.Proxy{first, b}}})
+			require.NoError(t, err)
+			use := func() string { return group.Unwrap(request("", "example.com"), true).Name() }
+			require.Equal(t, "a", use())
+			_, err = group.DialContext(context.Background(), request("", "example.com"))
+			require.Error(t, err)
+			if dead {
+				require.Eventually(t, func() bool { return use() == "b" }, time.Second, time.Millisecond, name)
+			} else {
+				time.Sleep(50 * time.Millisecond)
+				require.Equal(t, "a", use(), name)
+			}
+		}
+	}
+}
+
+// unreachable passes every test, but gets no connection to the destination.
+type unreachable struct{ *member }
+
+func (unreachable) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
+	return nil, context.DeadlineExceeded
+}
