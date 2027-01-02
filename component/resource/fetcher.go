@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/filewatch"
 	"github.com/metacubex/mihomo/component/slowdown"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
 
-	"github.com/metacubex/fswatch"
 	"github.com/samber/lo"
 )
 
@@ -32,7 +32,7 @@ type Fetcher[V any] struct {
 	parser       Parser[V]
 	interval     time.Duration
 	onUpdate     func(V)
-	watcher      *fswatch.Watcher
+	watcher      *filewatch.Watcher
 	loadBufMutex sync.Mutex
 	backoff      slowdown.Backoff
 }
@@ -65,10 +65,7 @@ func (f *Fetcher[V]) Initial() (V, error) {
 		}
 
 		if err == nil {
-			err = f.startPullLoop(time.Since(modTime) > f.interval)
-			if err != nil {
-				return lo.Empty[V](), err
-			}
+			f.startPullLoop(time.Since(modTime) > f.interval)
 			return contents, nil
 		}
 	}
@@ -88,10 +85,7 @@ func (f *Fetcher[V]) Initial() (V, error) {
 
 			if err == nil {
 				log.Infoln("[Provider] %s extract successful from bundle file", f.Name())
-				err = f.startPullLoop(time.Since(modTime) > f.interval)
-				if err != nil {
-					return lo.Empty[V](), err
-				}
+				f.startPullLoop(time.Since(modTime) > f.interval)
 				return contents, nil
 			}
 			log.Warnln("[Provider] %s read bundle file error: %s", f.Name(), err.Error())
@@ -104,10 +98,7 @@ func (f *Fetcher[V]) Initial() (V, error) {
 	contents, _, updateErr := f.Update()
 
 	// start the pull loop even if f.Update() failed
-	err := f.startPullLoop(false)
-	if err != nil {
-		return lo.Empty[V](), err
-	}
+	f.startPullLoop(false)
 
 	if updateErr != nil {
 		if f.vehicle.Type() != P.File && f.interval <= 0 {
@@ -260,28 +251,16 @@ func (f *Fetcher[V]) retryLoop() {
 	}
 }
 
-func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
+func (f *Fetcher[V]) startPullLoop(forceUpdate bool) {
 	// pull contents automatically
 	if f.vehicle.Type() == P.File {
-		f.watcher, err = fswatch.NewWatcher(fswatch.Options{
-			Path:     []string{f.vehicle.Path()},
-			Callback: f.updateCallback,
-		})
-		if err != nil {
-			return err
-		}
-		err = f.watcher.Start()
-		if err != nil {
-			return err
-		}
+		f.watcher = filewatch.New(func() bool {
+			f.updateWithLog()
+			return true
+		}, f.vehicle.Path())
 	} else if f.interval > 0 {
 		go f.pullLoop(forceUpdate)
 	}
-	return
-}
-
-func (f *Fetcher[V]) updateCallback(path string) {
-	f.updateWithLog()
 }
 
 func (f *Fetcher[V]) updateWithLog() {

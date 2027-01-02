@@ -11,9 +11,9 @@ import (
 	"runtime"
 	"sync"
 
+	"github.com/metacubex/mihomo/component/filewatch"
 	C "github.com/metacubex/mihomo/constant"
 
-	"github.com/metacubex/fswatch"
 	"github.com/metacubex/tls"
 	"golang.org/x/crypto/cryptobyte"
 )
@@ -134,21 +134,23 @@ func LoadECHKey(key string, tlsConfig *tls.Config) error {
 	}
 	gcFlag := new(os.File) // tiny (on the order of 16 bytes or less) and pointer-free objects may never run the finalizer, so we choose new an os.File
 	updateMutex := sync.RWMutex{}
-	if watcher, err := fswatch.NewWatcher(fswatch.Options{Path: []string{key}, Callback: func(path string) {
+	watcher := filewatch.New(func() bool {
+		echKey, err := os.ReadFile(key)
+		if err != nil {
+			return false
+		}
+		newEchKeys, err := loadECHKey(echKey)
+		if err != nil {
+			return false
+		}
 		updateMutex.Lock()
 		defer updateMutex.Unlock()
-		if echKey, err := os.ReadFile(key); err == nil {
-			if newEchKeys, err := loadECHKey(echKey); err == nil {
-				echKeys = newEchKeys
-			}
-		}
-	}}); err == nil {
-		if err = watcher.Start(); err == nil {
-			runtime.SetFinalizer(gcFlag, func(f *os.File) {
-				_ = watcher.Close()
-			})
-		}
-	}
+		echKeys = newEchKeys
+		return true
+	}, key)
+	runtime.SetFinalizer(gcFlag, func(f *os.File) {
+		_ = watcher.Close()
+	})
 	tlsConfig.GetEncryptedClientHelloKeys = func(info *tls.ClientHelloInfo) ([]tls.EncryptedClientHelloKey, error) {
 		defer runtime.KeepAlive(gcFlag)
 		updateMutex.RLock()

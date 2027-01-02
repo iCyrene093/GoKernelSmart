@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/component/filewatch"
 	C "github.com/metacubex/mihomo/constant"
 
-	"github.com/metacubex/fswatch"
 	"github.com/metacubex/tls"
 )
 
@@ -54,24 +54,25 @@ func NewTLSKeyPairLoader(certificate, privateKey string) (func() (*tls.Certifica
 	}
 	gcFlag := new(os.File) // tiny (on the order of 16 bytes or less) and pointer-free objects may never run the finalizer, so we choose new an os.File
 	updateMutex := sync.RWMutex{}
-	if watcher, err := fswatch.NewWatcher(fswatch.Options{Path: []string{certificate, privateKey}, Callback: func(path string) {
+	watcher := filewatch.New(func() bool {
+		newCert, err := tls.LoadX509KeyPair(certificate, privateKey)
+		if err != nil {
+			return false
+		}
 		updateMutex.Lock()
 		defer updateMutex.Unlock()
-		if newCert, err := tls.LoadX509KeyPair(certificate, privateKey); err == nil {
-			cert = newCert
-		}
-	}}); err == nil {
-		if err = watcher.Start(); err == nil {
-			runtime.SetFinalizer(gcFlag, func(f *os.File) {
-				_ = watcher.Close()
-			})
-		}
-	}
+		cert = newCert
+		return true
+	}, certificate, privateKey)
+	runtime.SetFinalizer(gcFlag, func(f *os.File) {
+		_ = watcher.Close()
+	})
 	return func() (*tls.Certificate, error) {
 		defer runtime.KeepAlive(gcFlag)
 		updateMutex.RLock()
 		defer updateMutex.RUnlock()
-		return &cert, nil
+		current := cert // the caller reads it later
+		return &current, nil
 	}, nil
 }
 
