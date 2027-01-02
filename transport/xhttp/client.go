@@ -55,7 +55,11 @@ type PacketUpWriter struct {
 	flushErr             error
 	onBroken             func() // called when a request got no response, its data is lost
 	onRejected           func() // the same when the server refused it
+	answered             bool   // a request got a response
 }
+
+// packetRepeatTime is how long a packet is sent again while its requests get no response.
+var packetRepeatTime = 30 * time.Second
 
 func (c *PacketUpWriter) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
@@ -110,32 +114,17 @@ func (c *PacketUpWriter) flush() {
 }
 
 func (c *PacketUpWriter) write(b []byte) (int, error) {
-	u := url.URL{
-		Scheme: "https",
-		Host:   c.cfg.Host,
-		Path:   c.cfg.NormalizedPath(),
-	}
-
-	req, err := http.NewRequestWithContext(c.ctx, c.cfg.GetNormalizedUplinkHTTPMethod(), u.String(), nil)
-	if err != nil {
-		return 0, err
-	}
-
 	seqStr := strconv.FormatUint(c.seq, 10)
 	c.seq++
 
-	if err := c.cfg.FillPacketRequest(req, c.sessionID, seqStr, b); err != nil {
-		return 0, err
-	}
-	req.Host = c.cfg.Host
-
-	resp, err := c.transport.RoundTrip(req)
+	resp, err := c.post(seqStr, b)
 	if err != nil {
 		if c.onBroken != nil {
 			c.onBroken()
 		}
 		return 0, err
 	}
+	c.answered = true
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 
@@ -147,6 +136,49 @@ func (c *PacketUpWriter) write(b []byte) (int, error) {
 	}
 
 	return len(b), nil
+}
+
+// post sends a packet until it gets a response.
+//
+// With a download elsewhere, the connection of the upload is idle between the packets. Servers
+// close it then, and after an outage we learn that only from the packet that fails. One that
+// is lost breaks the whole connection, while the server skips those that come twice.
+func (c *PacketUpWriter) post(seqStr string, b []byte) (*http.Response, error) {
+	u := url.URL{
+		Scheme: "https",
+		Host:   c.cfg.Host,
+		Path:   c.cfg.NormalizedPath(),
+	}
+	start := time.Now()
+	for delay := 100 * time.Millisecond; ; {
+		var reused atomic.Bool
+		ctx := httptrace.WithClientTrace(c.ctx, &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+		})
+		req, err := http.NewRequestWithContext(ctx, c.cfg.GetNormalizedUplinkHTTPMethod(), u.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.cfg.FillPacketRequest(req, c.sessionID, seqStr, b); err != nil {
+			return nil, err
+		}
+		req.Host = c.cfg.Host
+
+		resp, err := c.transport.RoundTrip(req)
+		if err == nil || !c.answered && !reused.Load() || time.Since(start) > packetRepeatTime {
+			return resp, err
+		}
+		timer := time.NewTimer(delay) // if the download broke as well, we are closed meanwhile
+		select {
+		case <-timer.C:
+		case <-c.ctx.Done():
+			timer.Stop()
+			return nil, err
+		}
+		if delay *= 2; delay > time.Second {
+			delay = time.Second
+		}
+	}
 }
 
 func (c *PacketUpWriter) Close() error {

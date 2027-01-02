@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"path"
+	"strconv"
 	"testing"
 	"time"
 
@@ -122,6 +124,63 @@ func TestPacketUpUploadRefused(t *testing.T) {
 		require.Error(t, err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("still waiting for an answer")
+	}
+}
+
+// The server may have closed the connection of the upload while it was idle. Packets have a
+// number, so they can be sent again, except when there is nothing that ever worked.
+func TestPacketUpRepeats(t *testing.T) {
+	errLost := errors.New("lost")
+	for _, test := range []struct {
+		lost   int // the packet
+		reused bool
+		want   string
+	}{{0, false, ""}, {0, true, "01"}, {1, false, "01"}} {
+		tcp, other := net.Pipe()
+		defer other.Close()
+		body, server := io.Pipe()
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				httptrace.ContextClientTrace(req.Context()).GotConn(httptrace.GotConnInfo{Conn: tcp})
+				go func() {
+					<-req.Context().Done()
+					_ = body.CloseWithError(req.Context().Err())
+				}()
+				return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+			}
+			httptrace.ContextClientTrace(req.Context()).GotConn(httptrace.GotConnInfo{Reused: test.reused})
+			data, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			if path.Base(req.URL.Path) != string(data) {
+				t.Errorf("%s has %q", req.URL.Path, data)
+			}
+			if string(data) == strconv.Itoa(test.lost) {
+				test.lost = -1
+				return nil, errLost
+			}
+			go server.Write(data)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})
+		client, err := NewClient(&Config{Path: "/x", Host: "example.com", Mode: "packet-up"}, func() http.RoundTripper { return rt }, nil, false)
+		require.NoError(t, err)
+		conn, err := client.DialPacketUp(context.Background())
+		require.NoError(t, err)
+		var got []byte
+		for _, data := range []string{"0", "1"} {
+			if _, err = conn.Write([]byte(data)); err != nil {
+				break
+			}
+			answer := make([]byte, 1)
+			if _, err = io.ReadFull(conn, answer); err != nil {
+				break
+			}
+			got = append(got, answer...)
+		}
+		require.Equal(t, test.want, string(got))
+		_ = conn.Close()
+		_ = client.Close()
 	}
 }
 
