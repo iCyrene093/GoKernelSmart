@@ -447,7 +447,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			TunOptions:             &tunOptions,
 			Context:                ctx,
 			Handler:                handler.TypeMutation(C.REDIR),
-			Logger:                 log.SingLogger,
+			Logger:                 redirectLogger{log.SingLogger},
 			NetworkMonitor:         l.networkUpdateMonitor,
 			InterfaceFinder:        interfaceFinder,
 			TableName:              autoRedirectTable,
@@ -528,6 +528,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	}
 	l.tunStack = tunStack
 	gvisor.DisableRACK(tunStack)
+	keepAccepting(ctx, tunStack, handler)
 
 	if l.autoRedirect != nil {
 		if len(l.options.RouteAddressSet) > 0 && len(l.routeAddressSet) == 0 {
