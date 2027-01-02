@@ -54,6 +54,10 @@ const (
 	// maxSshHandshakes is how many go on at a time. Another one starts when there is no
 	// result after C.DefaultTCPTimeout, as the path may have died meanwhile.
 	maxSshHandshakes = 3
+	// sshSlowOpen is how long a stream takes to open until the connection gets probed.
+	sshSlowOpen = 2 * time.Second
+	// sshSlowAnswer is how long a probe takes on a connection that has no use for new streams.
+	sshSlowAnswer = 3 * time.Second
 )
 
 // sshConnecting is what the streams wait for that need a connection.
@@ -97,6 +101,8 @@ func (s *sshClient) dial(ctx context.Context, address string) (net.Conn, error) 
 	if err != nil {
 		return nil, err
 	}
+	timer := time.AfterFunc(sshSlowOpen, func() { s.probe(client) })
+	defer timer.Stop()
 	c, err := client.DialContext(ctx, "tcp", address)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -141,14 +147,31 @@ func (s *sshStream) Close() error {
 // slow to answer. The shared client would take that for a dead path. If the path is dead
 // indeed, the shared client uses another connection for new streams, and this one stays for
 // the streams that it has: they go on when the path recovers before TCP gives up.
+//
+// It also does so when the answer takes long. On a slow path the server has megabytes of a
+// download queued in front of it, and for all of that time no stream would open soon enough.
 func (s *sshClient) probe(client *ssh.Client) {
 	if !s.probing.CompareAndSwap(false, true) {
 		return
 	}
+	answered := make(chan struct{})
 	go func() {
-		defer s.probing.Store(false)
+		defer close(answered)
 		// Any reply will do, a server that does not know the request rejects it.
 		_, _, _ = client.SendRequest("keepalive@openssh.com", true, nil)
+	}()
+	go func() {
+		defer s.probing.Store(false)
+		timer := time.NewTimer(sshSlowAnswer)
+		defer timer.Stop()
+		select {
+		case <-answered:
+			return
+		case <-timer.C:
+		}
+		s.watch.clogged.Store(true)
+		<-answered
+		s.watch.clogged.Store(false)
 	}()
 }
 

@@ -518,6 +518,7 @@ func (c *leasedPacketConn) WriterReplaceable() bool { return true }
 // pathWatch tells whether anything still arrives on the connections of a client.
 type pathWatch struct {
 	progress atomic.Uint64 // connections made and reads that returned data
+	clogged  atomic.Bool   // what arrives is late, so that new streams would open too slowly
 
 	mu           sync.Mutex
 	seen         uint64        // the progress at since
@@ -554,6 +555,9 @@ func (a *connActivity) stalled(now time.Time) bool {
 // something, two of them without any progress in between mean that the first one got
 // no reaction. Without a connection there is nothing to replace.
 func (w *pathWatch) stalled(now time.Time) bool {
+	if w.clogged.Load() {
+		return true
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	connStalled := false

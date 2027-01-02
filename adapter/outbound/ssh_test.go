@@ -200,6 +200,93 @@ func TestSshStreamsSurviveOutage(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// On a slow path, what the server answers to a new stream is behind the megabytes that it has
+// queued for a download. New streams must not wait for that until the download is over.
+func TestSshAvoidsCloggedConnection(t *testing.T) {
+	t.Parallel()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(key)
+	require.NoError(t, err)
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	var conns atomic.Int32
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			clogged := conns.Add(1) == 1
+			go func() {
+				_, channels, requests, err := ssh.NewServerConn(conn, config)
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+				if !clogged { // the client gets no answer otherwise
+					go ssh.DiscardRequests(requests)
+				}
+				for first := true; ; first = false {
+					c, ok := <-channels
+					if !ok {
+						return
+					}
+					if clogged && !first {
+						continue
+					}
+					channel, requests, err := c.Accept()
+					if err != nil {
+						return
+					}
+					go ssh.DiscardRequests(requests)
+					go func() {
+						for {
+							if _, err := channel.Write([]byte("x")); err != nil {
+								return
+							}
+							time.Sleep(100 * time.Millisecond)
+						}
+					}()
+				}
+			}()
+		}
+	}()
+
+	_, port, _ := net.SplitHostPort(l.Addr().String())
+	portNumber, _ := strconv.Atoi(port)
+	s, err := NewSsh(SshOption{Name: "ssh", Server: "127.0.0.1", Port: portNumber, UserName: "user"})
+	require.NoError(t, err)
+	defer s.Close()
+	dial := func() (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
+		defer cancel()
+		return s.DialContext(ctx, &C.Metadata{NetWork: C.TCP, Host: "example.com", DstPort: 80})
+	}
+	download, err := dial()
+	require.NoError(t, err)
+	defer download.Close()
+	go func() { // what arrives for it is progress
+		_, _ = io.Copy(io.Discard, download)
+	}()
+
+	start := time.Now()
+	for {
+		conn, err := dial()
+		if err == nil {
+			_ = conn.Close()
+			break
+		}
+		require.Less(t, time.Since(start), 2*C.DefaultTCPTimeout)
+	}
+	require.EqualValues(t, 2, conns.Load())
+	_, err = download.Write([]byte("x"))
+	require.NoError(t, err, "only new streams move")
+}
+
 // gatedConn lets the server read nothing before open is closed.
 type gatedConn struct {
 	net.Conn
