@@ -4,6 +4,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/atomic"
+
 	tun "github.com/metacubex/sing-tun"
 	"github.com/metacubex/sing/common/x/list"
 )
@@ -51,5 +53,18 @@ func spaced(f func(), interval time.Duration) func() {
 		}
 		last = time.Now()
 		f()
+	}
+}
+
+// later returns a function that has f called after delay. Calls until then count as one.
+func later(f func(), delay time.Duration) func() {
+	pending := atomic.NewBool(false)
+	return func() {
+		if pending.CompareAndSwap(false, true) {
+			time.AfterFunc(delay, func() {
+				pending.Store(false)
+				f()
+			})
+		}
 	}
 }

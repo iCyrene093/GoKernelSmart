@@ -67,3 +67,16 @@ func TestSpacedMonitor(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, finder.updates.Load(), started+2)
 }
+
+func TestLater(t *testing.T) {
+	calls := atomic.NewInt32(0)
+	f := later(func() { calls.Add(1) }, 50*time.Millisecond)
+	f()
+	f()
+	require.EqualValues(t, 0, calls.Load())
+	time.Sleep(150 * time.Millisecond)
+	require.EqualValues(t, 1, calls.Load())
+	f()
+	time.Sleep(150 * time.Millisecond)
+	require.EqualValues(t, 2, calls.Load())
+}

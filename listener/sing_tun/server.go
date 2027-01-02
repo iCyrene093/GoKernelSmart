@@ -40,6 +40,8 @@ import (
 var InterfaceName = "Meta"
 var EnforceBindInterface = false
 
+const autoRedirectTable = "mihomo"
+
 type Listener struct {
 	closed  bool
 	options LC.Tun
@@ -447,7 +449,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			Logger:                 log.SingLogger,
 			NetworkMonitor:         l.networkUpdateMonitor,
 			InterfaceFinder:        interfaceFinder,
-			TableName:              "mihomo",
+			TableName:              autoRedirectTable,
 			DisableNFTables:        dErr == nil && disableNFTables,
 			RouteAddressSet:        &l.routeAddressSet,
 			RouteExcludeAddressSet: &l.routeExcludeAddressSet,
@@ -537,6 +539,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			err = E.Cause(err, "auto redirect")
 			return
 		}
+		watchLocalAddresses(l.networkUpdateMonitor, autoRedirectTable)
 		if tunOptions.AutoRedirectMarkMode {
 			l.autoRedirectOutputMark = int32(outputMark)
 			if !dialer.DefaultRoutingMark.CompareAndSwap(0, l.autoRedirectOutputMark) {

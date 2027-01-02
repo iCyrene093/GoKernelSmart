@@ -28,6 +28,7 @@ type routeMonitor struct {
 	network          tun.NetworkUpdateMonitor
 	finder           control.InterfaceFinder
 	defaultInterface atomic.Pointer[control.Interface]
+	checkLater       func()
 
 	checkAccess sync.Mutex
 	checked     bool // guarded by checkAccess
@@ -35,12 +36,13 @@ type routeMonitor struct {
 	access    sync.Mutex
 	element   *list.Element[tun.NetworkUpdateCallback]
 	callbacks list.List[tun.DefaultInterfaceUpdateCallback]
-	timer     *time.Timer // of the next check
 	closed    bool
 }
 
 func newDefaultInterfaceMonitor(network tun.NetworkUpdateMonitor, _ logger.Logger, options tun.DefaultInterfaceMonitorOptions) (tun.DefaultInterfaceMonitor, error) {
-	return &routeMonitor{network: network, finder: options.InterfaceFinder}, nil
+	m := &routeMonitor{network: network, finder: options.InterfaceFinder}
+	m.checkLater = later(m.check, checkDelay)
+	return m, nil
 }
 
 func (m *routeMonitor) Start() error {
@@ -57,9 +59,6 @@ func (m *routeMonitor) Close() error {
 	element := m.element
 	m.element = nil
 	m.closed = true
-	if m.timer != nil {
-		m.timer.Stop()
-	}
 	m.access.Unlock()
 	if element != nil {
 		m.network.UnregisterCallback(element)
@@ -67,26 +66,15 @@ func (m *routeMonitor) Close() error {
 	return nil
 }
 
-func (m *routeMonitor) checkLater() {
-	m.access.Lock()
-	defer m.access.Unlock()
-	if m.timer != nil || m.closed {
-		return
-	}
-	m.timer = time.AfterFunc(checkDelay, func() {
-		m.access.Lock()
-		m.timer = nil
-		closed := m.closed
-		m.access.Unlock()
-		if !closed {
-			m.check()
-		}
-	})
-}
-
 func (m *routeMonitor) check() {
 	m.checkAccess.Lock()
 	defer m.checkAccess.Unlock()
+	m.access.Lock()
+	closed := m.closed
+	m.access.Unlock()
+	if closed {
+		return
+	}
 	next, err := m.find()
 	if err != nil {
 		log.Errorln("[TUN] check interface: %s", err)

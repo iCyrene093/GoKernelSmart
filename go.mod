@@ -124,7 +124,7 @@ require (
 	github.com/metacubex/hkdf v0.1.2 // indirect
 	github.com/metacubex/hpke v0.1.2 // indirect
 	github.com/metacubex/jsonv2 v0.0.0-20260721082349-16b4998c8f89 // indirect
-	github.com/metacubex/nftables v0.0.0-20260426003805-208c2c1ba2cb // indirect
+	github.com/metacubex/nftables v0.0.0-20260426003805-208c2c1ba2cb
 	github.com/metacubex/qpack v0.6.0 // indirect
 	github.com/metacubex/sha3 v0.1.1 // indirect
 	github.com/metacubex/tailscale-wireguard-go v0.0.0-20260725073821-e61ab99cede2 // indirect
