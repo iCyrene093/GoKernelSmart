@@ -3,6 +3,8 @@ package inbound
 import (
 	"encoding"
 	"net/netip"
+	"sync"
+	"time"
 
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
@@ -82,8 +84,11 @@ func (o TunOption) Equal(config C.InboundConfig) bool {
 type Tun struct {
 	*Base
 	config *TunOption
-	l      *sing_tun.Listener
 	tun    LC.Tun
+
+	mu     sync.Mutex
+	l      *sing_tun.Listener
+	closed bool
 }
 
 func NewTun(options *TunOption) (*Tun, error) {
@@ -161,23 +166,87 @@ func (t *Tun) Config() C.InboundConfig {
 
 // Address implements constant.InboundListener
 func (t *Tun) Address() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.l == nil {
+		return ""
+	}
 	return t.l.Address()
 }
 
 // Listen implements constant.InboundListener
 func (t *Tun) Listen(tunnel C.Tunnel) error {
-	var err error
-	t.l, err = sing_tun.New(t.tun, tunnel, t.Additions()...)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closed = false
+	return t.start(tunnel, 0)
+}
+
+const (
+	minTunDelay = 5 * time.Second
+	maxTunDelay = 2 * time.Minute
+	tunStable   = time.Minute
+)
+
+// start must be called with mu held. If the device doesn't last, delay is before the next
+// attempt.
+func (t *Tun) start(tunnel C.Tunnel, delay time.Duration) error {
+	l, err := sing_tun.New(t.tun, tunnel, t.Additions()...)
 	if err != nil {
 		return err
 	}
-	log.Infoln("Tun[%s] proxy listening at: %s", t.Name(), t.Address())
+	t.l = l
+	log.Infoln("Tun[%s] proxy listening at: %s", t.Name(), l.Address())
+	started := time.Now()
+	l.WatchDevice(func(reason string) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.l != l {
+			return
+		}
+		log.Warnln("Tun[%s] The device %s, probably another program did that", t.Name(), reason)
+		t.l = nil
+		_ = l.Close()
+		if delay > 0 && time.Since(started) < tunStable {
+			t.startLater(tunnel, delay)
+		} else if err := t.start(tunnel, minTunDelay); err != nil {
+			log.Errorln("Tun[%s] listen err: %s", t.Name(), err)
+			t.startLater(tunnel, minTunDelay)
+		}
+	})
 	return nil
+}
+
+func (t *Tun) startLater(tunnel C.Tunnel, delay time.Duration) {
+	log.Warnln("Tun[%s] Will try to start again in %s", t.Name(), delay)
+	time.AfterFunc(delay, func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.closed || t.l != nil {
+			return
+		}
+		next := delay * 2
+		if next > maxTunDelay {
+			next = maxTunDelay
+		}
+		if err := t.start(tunnel, next); err != nil {
+			log.Errorln("Tun[%s] listen err: %s", t.Name(), err)
+			t.startLater(tunnel, next)
+		}
+	})
 }
 
 // Close implements constant.InboundListener
 func (t *Tun) Close() error {
-	return t.l.Close()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closed = true
+	if t.l == nil {
+		return nil
+	}
+	l := t.l
+	t.l = nil
+	return l.Close()
 }
 
 var _ C.InboundListener = (*Tun)(nil)

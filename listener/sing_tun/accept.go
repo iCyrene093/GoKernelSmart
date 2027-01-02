@@ -5,14 +5,12 @@ import (
 	"errors"
 	"net"
 	"reflect"
-	"time"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/log"
 
 	tun "github.com/metacubex/sing-tun"
-	L "github.com/metacubex/sing/common/logger"
 	M "github.com/metacubex/sing/common/metadata"
 	N "github.com/metacubex/sing/common/network"
 )
@@ -67,18 +65,5 @@ func acceptLoop(ctx context.Context, listener net.Listener, nat *tun.TCPNat, han
 			}
 			_ = conn.Close()
 		}()
-	}
-}
-
-// redirectLogger slows down the accept loop of auto-redirect, which tries again at once and logs
-// each time while there are no file descriptors left.
-type redirectLogger struct{ L.ContextLogger }
-
-func (l redirectLogger) Error(args ...any) {
-	l.ContextLogger.Error(args...)
-	for _, arg := range args {
-		if err, ok := arg.(*net.OpError); ok && err.Op == "accept" && err.Temporary() {
-			time.Sleep(200 * time.Millisecond)
-		}
 	}
 }

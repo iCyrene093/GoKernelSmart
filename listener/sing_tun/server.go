@@ -55,6 +55,8 @@ type Listener struct {
 	networkUpdateMonitor    tun.NetworkUpdateMonitor
 	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
 	ruleKeeper              *ruleKeeper
+	deviceOptions           tun.Options
+	deviceWatch             *deviceWatch
 	packageManager          tun.PackageManager
 	autoRedirect            tun.AutoRedirect
 	autoRedirectOutputMark  int32
@@ -447,7 +449,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			TunOptions:             &tunOptions,
 			Context:                ctx,
 			Handler:                handler.TypeMutation(C.REDIR),
-			Logger:                 redirectLogger{log.SingLogger},
+			Logger:                 patientLogger{log.SingLogger},
 			NetworkMonitor:         l.networkUpdateMonitor,
 			InterfaceFinder:        interfaceFinder,
 			TableName:              autoRedirectTable,
@@ -508,7 +510,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		UDPTimeout:             udpTimeout,
 		ICMPTimeout:            icmpTimeout,
 		Handler:                handler,
-		Logger:                 log.SingLogger,
+		Logger:                 patientLogger{log.SingLogger},
 		ForwarderBindInterface: forwarderBindInterface,
 		InterfaceFinder:        interfaceFinder,
 		TCPCongestionControl:   options.CongestionController,
@@ -516,6 +518,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	}
 	l.tunIf = tunIf
 	l.ruleKeeper = keepRules(tunOptions)
+	l.deviceOptions = tunOptions
 
 	tunStack, err := tun.NewStack(strings.ToLower(options.Stack.String()), stackOptions)
 	if err != nil {
@@ -696,6 +699,7 @@ func (l *Listener) Close() error {
 	}
 	return common.Close(
 		l.ruleUpdateCallbackCloser,
+		l.deviceWatch,
 		l.ruleKeeper,
 		l.tunStack,
 		l.tunIf,
@@ -704,6 +708,14 @@ func (l *Listener) Close() error {
 		l.networkUpdateMonitor,
 		l.packageManager,
 	)
+}
+
+// WatchDevice has lost called, once, when the device can't be used any more and the listener
+// is to be replaced. Call it at most once and not together with Close.
+func (l *Listener) WatchDevice(lost func(reason string)) {
+	if l.tunIf != nil && l.options.FileDescriptor == 0 {
+		l.deviceWatch = watchDevice(l.deviceOptions, lost)
+	}
 }
 
 func (l *Listener) Config() LC.Tun {

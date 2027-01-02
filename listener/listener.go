@@ -546,25 +546,49 @@ func reCreateTun(tunConf LC.Tun, tunnel C.Tunnel, generation int64, attempt int)
 		log.Errorln("Start TUN listening error: %s", err.Error())
 		// a file descriptor is gone after the first attempt
 		if tunConf.FileDescriptor == 0 {
-			if attempt >= len(tunRetryDelays) {
-				attempt = len(tunRetryDelays) - 1
-			}
-			delay, retryConf := tunRetryDelays[attempt], tunConf
-			log.Warnln("[TUN] Will try to start again in %s", delay)
-			time.AfterFunc(delay, func() {
-				tunMux.Lock()
-				defer tunMux.Unlock()
-				if tunGeneration.Load() == generation {
-					reCreateTun(retryConf, tunnel, generation, attempt+1)
-				}
-			})
+			retryTun(tunConf, tunnel, generation, attempt)
 		}
 		tunConf.Enable = false
 		return
 	}
 	tunLister = lister
+	started := time.Now()
+	lister.WatchDevice(func(reason string) {
+		tunMux.Lock()
+		defer tunMux.Unlock()
+		if tunLister != lister {
+			return
+		}
+		log.Warnln("[TUN] The device %s, probably another program did that", reason)
+		closeTunListener()
+		LastTunConf.Enable = false
+		if attempt == 0 || time.Since(started) >= tunStable {
+			reCreateTun(tunConf, tunnel, tunGeneration.Load(), 1)
+		} else {
+			retryTun(tunConf, tunnel, tunGeneration.Load(), attempt)
+		}
+	})
 
 	log.Infoln("[TUN] Tun adapter listening at: %s", tunLister.Address())
+}
+
+// tunStable is after how long TUN that loses its device once more starts again at once. Before
+// that another program might do it each time.
+const tunStable = time.Minute
+
+func retryTun(tunConf LC.Tun, tunnel C.Tunnel, generation int64, attempt int) {
+	if attempt >= len(tunRetryDelays) {
+		attempt = len(tunRetryDelays) - 1
+	}
+	delay := tunRetryDelays[attempt]
+	log.Warnln("[TUN] Will try to start again in %s", delay)
+	time.AfterFunc(delay, func() {
+		tunMux.Lock()
+		defer tunMux.Unlock()
+		if tunGeneration.Load() == generation {
+			reCreateTun(tunConf, tunnel, generation, attempt+1)
+		}
+	})
 }
 
 var newTunListener = sing_tun.New
