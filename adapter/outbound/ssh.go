@@ -106,40 +106,18 @@ func (s *sshClient) dial(ctx context.Context, address string) (net.Conn, error) 
 	return c, nil
 }
 
-// probe tells a slow destination from a dead connection to the server.
-// Without it the shared client stays in use until TCP gives up on a path that
-// silently drops packets, which takes many minutes.
-//
-// The reply may come after all that the other streams receive, so the connection is not
-// dead as long as anything arrives.
+// probe makes the server send something, which it doesn't for a stream whose destination is
+// slow to answer. The shared client would take that for a dead path. If the path is dead
+// indeed, the shared client uses another connection for new streams, and this one stays for
+// the streams that it has: they go on when the path recovers before TCP gives up.
 func (s *sshClient) probe(client *ssh.Client) {
 	if !s.probing.CompareAndSwap(false, true) {
 		return
 	}
-	replied := make(chan struct{})
-	go func() {
-		defer close(replied)
-		// Any reply will do, a server that does not know the request rejects it.
-		_, _, _ = client.SendRequest("keepalive@openssh.com", true, nil)
-	}()
 	go func() {
 		defer s.probing.Store(false)
-		ticker := time.NewTicker(C.DefaultTCPTimeout)
-		defer ticker.Stop()
-		for progress := s.watch.current(); ; {
-			select {
-			case <-replied:
-				return
-			case <-ticker.C:
-				current := s.watch.current()
-				if current == progress {
-					s.discard(client) // without waiting for the client to notice
-					_ = client.Close()
-					return
-				}
-				progress = current
-			}
-		}
+		// Any reply will do, a server that does not know the request rejects it.
+		_, _, _ = client.SendRequest("keepalive@openssh.com", true, nil)
 	}()
 }
 
