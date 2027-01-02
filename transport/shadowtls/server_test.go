@@ -7,6 +7,7 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -97,6 +98,97 @@ func TestServer(t *testing.T) {
 				t.Fatal("client received corrupted server payload")
 			}
 		})
+	}
+}
+
+// slowWriteConn sends each record in two parts.
+type slowWriteConn struct {
+	net.Conn
+}
+
+func (c slowWriteConn) Write(p []byte) (int, error) {
+	half := len(p) / 2
+	n, err := c.Conn.Write(p[:half])
+	if err != nil {
+		return n, err
+	}
+	time.Sleep(time.Millisecond)
+	n, err = c.Conn.Write(p[half:])
+	return half + n, err
+}
+
+// The handshake server sends session tickets and the HTTP/2 settings after the handshake. Nothing
+// of that may reach the proxy, and it may not matter how much of it came before the first write.
+func TestV2DataAfterHandshake(t *testing.T) {
+	for _, tls12 := range []bool{false, true} {
+		for _, fingerprint := range []string{"", "chrome"} {
+			for i := 0; i < 40; i++ {
+				tls12, fingerprint, i := tls12, fingerprint, i
+				t.Run(fmt.Sprintf("tls12=%v,%s,%d", tls12, fingerprint, i), func(t *testing.T) {
+					t.Parallel()
+					camouflageAddr := startCamouflageServerWith(t, tls12, func(conn net.Conn) net.Conn {
+						if i%2 == 0 {
+							return conn
+						}
+						return slowWriteConn{conn}
+					}, func(conn net.Conn) {
+						for n := 0; n < 5; n++ {
+							_, _ = conn.Write(bytes.Repeat([]byte("settings"), 20*n+1))
+							time.Sleep(time.Millisecond)
+						}
+					})
+					frontendAddr, result := startServer(t, newTestServerConfig(t, 2, camouflageAddr))
+					rawClient, err := net.Dial("tcp", frontendAddr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer rawClient.Close()
+					setTestDeadline(t, rawClient)
+					client, err := NewShadowTLS(context.Background(), rawClient, &ShadowTLSOption{
+						Password:          testPassword,
+						Host:              testServerName,
+						ClientFingerprint: fingerprint,
+						SkipCertVerify:    true,
+						Version:           2,
+						ALPN:              DefaultALPN,
+					})
+					if err != nil {
+						t.Fatalf("client handshake: %v", err)
+					}
+
+					payload := bytes.Repeat([]byte("0123456789"), 5000)
+					read := make(chan error, 1)
+					got := make([]byte, len(payload))
+					go func() { // as the relay does
+						_, err := io.ReadFull(client, got)
+						read <- err
+					}()
+					time.Sleep(time.Duration(i) * 300 * time.Microsecond)
+					if _, err = client.Write([]byte("hello")); err != nil {
+						t.Fatalf("client write: %v", err)
+					}
+					serverResult := receiveServerResult(t, result)
+					if serverResult.err != nil {
+						t.Fatalf("server handshake: %v", serverResult.err)
+					}
+					defer serverResult.conn.Close()
+					setTestDeadline(t, serverResult.conn)
+					hello := make([]byte, 5)
+					if _, err = io.ReadFull(serverResult.conn, hello); err != nil || string(hello) != "hello" {
+						t.Fatalf("server read %q: %v", hello, err)
+					}
+					if _, err = serverResult.conn.Write(payload); err != nil {
+						t.Fatalf("server write: %v", err)
+					}
+					if err = <-read; err != nil {
+						t.Fatalf("client read: %v", err)
+					}
+					if !bytes.Equal(got, payload) {
+						t.Fatal("client received corrupted server payload")
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -477,6 +569,10 @@ func startServer(t *testing.T, serverConfig *ServerConfig) (string, <-chan serve
 }
 
 func startCamouflageServer(t *testing.T, tls12Only bool) string {
+	return startCamouflageServerWith(t, tls12Only, func(conn net.Conn) net.Conn { return conn }, func(net.Conn) {})
+}
+
+func startCamouflageServerWith(t *testing.T, tls12Only bool, wrap func(net.Conn) net.Conn, greet func(net.Conn)) string {
 	t.Helper()
 	certificatePEM, privateKeyPEM, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
 	if err != nil {
@@ -498,22 +594,25 @@ func startCamouflageServer(t *testing.T, tls12Only bool) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener := tls.NewListener(rawListener, config)
-	t.Cleanup(func() { _ = listener.Close() })
+	t.Cleanup(func() { _ = rawListener.Close() })
 	go func() {
 		for {
-			conn, acceptErr := listener.Accept()
+			rawConn, acceptErr := rawListener.Accept()
 			if acceptErr != nil {
 				return
 			}
 			go func() {
+				conn := tls.Server(wrap(rawConn), config)
 				defer conn.Close()
 				setTestDeadline(t, conn)
+				if conn.HandshakeContext(context.Background()) == nil {
+					greet(conn)
+				}
 				_, _ = io.Copy(conn, conn)
 			}()
 		}
 	}()
-	return listener.Addr().String()
+	return rawListener.Addr().String()
 }
 
 func captureClientHello(t *testing.T, serverName string) []byte {

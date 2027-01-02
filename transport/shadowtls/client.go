@@ -26,11 +26,12 @@ var (
 
 type TLSSessionIDGeneratorFunc func(clientHello []byte, sessionID []byte) error
 
+// TLSHandshakeFunc returns the TLS connection after its handshake.
 type TLSHandshakeFunc func(
 	ctx context.Context,
 	conn net.Conn,
 	sessionIDGenerator TLSSessionIDGeneratorFunc, // for shadow-tls version 3
-) error
+) (net.Conn, error)
 
 type ShadowTLSOption struct {
 	Password          string
@@ -99,21 +100,25 @@ func (c *Client) DialContextConn(ctx context.Context, conn net.Conn) (net.Conn, 
 	}
 	switch c.version {
 	case 1:
-		if err := c.tlsHandshake(ctx, conn, nil); err != nil {
+		if _, err := c.tlsHandshake(ctx, conn, nil); err != nil {
 			return nil, err
 		}
 		log.Debugln("[ShadowTLS] client handshake finished")
 		return conn, nil
 	case 2:
 		hashConn := newHashReadConn(conn, c.password)
-		if err := c.tlsHandshake(ctx, hashConn, nil); err != nil {
+		tlsConn, err := c.tlsHandshake(ctx, hashConn, nil)
+		if err != nil {
 			return nil, err
 		}
 		log.Debugln("[ShadowTLS] client handshake finished")
+		if err = hashConn.finishHandshake(ctx, tlsConn); err != nil {
+			return nil, err
+		}
 		return newClientConn(hashConn), nil
 	case 3:
 		stream := newStreamWrapper(conn, c.password)
-		if err := c.tlsHandshake(ctx, stream, generateSessionID(c.password)); err != nil {
+		if _, err := c.tlsHandshake(ctx, stream, generateSessionID(c.password)); err != nil {
 			return nil, err
 		}
 		log.Debugln("[ShadowTLS] handshake success")
@@ -176,23 +181,25 @@ func NewShadowTLS(ctx context.Context, conn net.Conn, option *ShadowTLSOption) (
 }
 
 func uTLSHandshakeFunc(config *tls.Config, clientFingerprint string, version int) TLSHandshakeFunc {
-	return func(ctx context.Context, conn net.Conn, sessionIDGenerator TLSSessionIDGeneratorFunc) error {
+	return func(ctx context.Context, conn net.Conn, sessionIDGenerator TLSSessionIDGeneratorFunc) (net.Conn, error) {
 		tlsConfig := tlsC.UConfig(config)
 		tlsConfig.SessionIDGenerator = sessionIDGenerator
 		if version == 1 {
 			tlsConfig.MaxVersion = tlsC.VersionTLS12 // ShadowTLS v1 only support TLS 1.2
-			return tlsC.Client(conn, tlsConfig).HandshakeContext(ctx)
+			tlsConn := tlsC.Client(conn, tlsConfig)
+			return tlsConn, tlsConn.HandshakeContext(ctx)
 		}
 		if fingerprint, ok := tlsC.GetFingerprint(clientFingerprint); ok {
 			tlsConn := tlsC.UClient(conn, tlsConfig, fingerprint)
 			if slices.Equal(tlsConfig.NextProtos, WsALPN) {
 				if err := tlsC.BuildWebsocketHandshakeState(tlsConn, tlsConfig); err != nil {
-					return err
+					return nil, err
 				}
 			}
-			return tlsConn.HandshakeContext(ctx)
+			return tlsConn, tlsConn.HandshakeContext(ctx)
 		}
-		return tlsC.Client(conn, tlsConfig).HandshakeContext(ctx)
+		tlsConn := tlsC.Client(conn, tlsConfig)
+		return tlsConn, tlsConn.HandshakeContext(ctx)
 	}
 }
 

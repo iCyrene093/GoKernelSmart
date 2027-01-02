@@ -151,8 +151,9 @@ func (s *ServerConfig) serverV2(ctx context.Context, conn net.Conn) (net.Conn, s
 	)
 	if err == nil {
 		log.Debugln("[ShadowTLS] handshake finished")
-		_ = handshakeConn.Close()
-		<-serverCopyDone
+		if err = hashConn.finish(handshakeConn, serverCopyDone); err != nil {
+			return nil, "", fmt.Errorf("shadow-tls: relay handshake: %w", err)
+		}
 		return N.NewCachedConn(newConn(conn), request), "", nil
 	}
 	if errors.Is(err, os.ErrPermission) {
