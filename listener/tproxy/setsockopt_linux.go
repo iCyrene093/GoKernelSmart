@@ -3,22 +3,18 @@
 package tproxy
 
 import (
-	"net"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
-func setsockopt(rc syscall.RawConn, addr string) error {
-	isIPv6 := true
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return err
-	}
-	ip := net.ParseIP(host)
-	if ip != nil && ip.To4() != nil {
-		isIPv6 = false
-	}
+func setsockopt(rc syscall.RawConn, _ string) (err error) {
+	controlErr := rc.Control(func(fd uintptr) {
+		// The address doesn't tell: for the unspecified one it is an IPv4 socket when the
+		// system has no IPv6, and that one knows no options of IPv6.
+		domain, _ := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_DOMAIN)
+		isIPv6 := domain != unix.AF_INET
 
-	rc.Control(func(fd uintptr) {
 		err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
 
 		if err == nil {
@@ -39,7 +35,9 @@ func setsockopt(rc syscall.RawConn, addr string) error {
 			_ = setDSCPsockopt(fd, isIPv6)
 		}
 	})
-
+	if controlErr != nil {
+		return controlErr
+	}
 	return err
 }
 
