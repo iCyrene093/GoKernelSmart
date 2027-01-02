@@ -231,19 +231,23 @@ func TestPeerRestart(t *testing.T) {
 		_, err = conn.Write([]byte("x"))
 		require.NoError(t, err)
 	}
+	later := func() {
+		conn.mu.Lock()
+		defer conn.mu.Unlock()
+		conn.created = conn.created.Add(-11 * time.Second)
+	}
 	ping(3)
-	ping(1) // overtaken by the one before
-	conn.mu.Lock()
-	require.True(t, conn.peerBehind)
-	conn.created = conn.created.Add(-6 * time.Second)
-	conn.mu.Unlock()
+	for i := 0; i < 2; i++ { // overtaken by the one before
+		ping(1)
+		require.Equal(t, stateActive, state())
+		later()
+	}
+	ping(0)
+	later()
 	ping(3)
-	require.Equal(t, stateActive, state())
 	ping(0)
 	require.Equal(t, stateActive, state())
-	conn.mu.Lock()
-	conn.created = conn.created.Add(-6 * time.Second)
-	conn.mu.Unlock()
+	later()
 	ping(0)
 	require.Equal(t, stateTerminating, state())
 	_, err = conn.Read(make([]byte, 1))

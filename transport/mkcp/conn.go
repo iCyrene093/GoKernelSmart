@@ -57,9 +57,9 @@ type Conn struct {
 	firstUnacked  uint32
 	remoteRecvWin uint32
 
-	peerNext        uint32 // the most the peer said it received
-	peerBehind      bool   // it says that it received less now
-	peerBehindSince uint32
+	peerKnows       bool // the peer said that it received something
+	peerForgot      bool // it says that it received nothing now
+	peerForgotSince uint32
 
 	totalInFlightSize      uint32
 	controlWindow          uint32
@@ -414,19 +414,24 @@ func (c *Conn) unknownToUsLocked(next uint32) bool {
 	return c.state == stateActive && int32(next-c.recvNext) > 0 && c.recvCache[c.recvNext] == nil
 }
 
-// unknownToPeerLocked reports that the peer was restarted: what it says to have received
-// went back, and that is not just a packet that was overtaken by later ones.
+// unknownToPeerLocked reports that the peer was restarted: it says that it received nothing,
+// although it did before. That never changes, as we don't send the first packet again. Any
+// other number that went back is from a packet that was overtaken by later ones, which
+// happens all the time when HTTP requests carry them, and can take many seconds.
 func (c *Conn) unknownToPeerLocked(next uint32, current uint32) bool {
-	if int32(next-c.peerNext) >= 0 {
-		c.peerNext = next
-		c.peerBehind = false
+	if next != 0 {
+		c.peerKnows = true
+		c.peerForgot = false
 		return false
 	}
-	if !c.peerBehind {
-		c.peerBehind = true
-		c.peerBehindSince = current
+	if !c.peerKnows {
+		return false
 	}
-	return c.state == stateActive && current-c.peerBehindSince >= 5000
+	if !c.peerForgot {
+		c.peerForgot = true
+		c.peerForgotSince = current
+	}
+	return c.state == stateActive && current-c.peerForgotSince >= 10000
 }
 
 func (c *Conn) handleOptionLocked(opt segmentOption) {
