@@ -31,8 +31,14 @@ type packetSender struct {
 
 	// destination NAT mapping
 	originToTarget map[string]netip.Addr
-	targetToOrigin map[netip.Addr]netip.Addr
-	mappingMutex   sync.RWMutex
+	targetToOrigin map[netip.Addr]origin
+	mappingMutex   sync.Mutex
+}
+
+// origin is the address that the client knows a target by.
+type origin struct {
+	addr netip.Addr
+	used time.Time // when the client sent to it last
 }
 
 const (
@@ -52,6 +58,10 @@ const (
 	// unansweredFailing is for a session whose packets all fail to be sent. The upload of
 	// some transports can break while the download goes on waiting.
 	unansweredFailing = 10 * time.Second
+	// originPause is how long the client must not have sent to an origin before another one
+	// with the same target gets the replies. Each name has its own fake IP, and an
+	// application may get a port that another one just used for a name on the same server.
+	originPause = 5 * time.Second
 )
 
 // unansweredPackets tells how long packets are sent without a reply.
@@ -138,7 +148,7 @@ func newPacketSender() C.PacketSender {
 		created: time.Now(),
 
 		originToTarget: make(map[string]netip.Addr),
-		targetToOrigin: make(map[netip.Addr]netip.Addr),
+		targetToOrigin: make(map[netip.Addr]origin),
 	}
 }
 
@@ -151,15 +161,20 @@ func (s *packetSender) AddMapping(originMetadata *C.Metadata, metadata *C.Metada
 	if addr := s.originToTarget[originKey]; !addr.IsValid() { // overwrite only if the record is illegal
 		s.originToTarget[originKey] = targetAddr
 	}
-	if addr := s.targetToOrigin[targetAddr]; !addr.IsValid() { // overwrite only if the record is illegal
-		s.targetToOrigin[targetAddr] = originAddr
+	s.useOrigin(targetAddr, originAddr, time.Now())
+}
+
+// useOrigin is called with mappingMutex held for each packet to the target.
+func (s *packetSender) useOrigin(target, addr netip.Addr, now time.Time) {
+	if old := s.targetToOrigin[target]; !old.addr.IsValid() || old.addr == addr || now.Sub(old.used) >= originPause {
+		s.targetToOrigin[target] = origin{addr, now}
 	}
 }
 
 func (s *packetSender) RestoreReadFrom(addr netip.Addr) netip.Addr {
-	s.mappingMutex.RLock()
-	defer s.mappingMutex.RUnlock()
-	if originAddr := s.targetToOrigin[addr]; originAddr.IsValid() {
+	s.mappingMutex.Lock()
+	defer s.mappingMutex.Unlock()
+	if originAddr := s.targetToOrigin[addr].addr; originAddr.IsValid() {
 		return originAddr
 	}
 	return addr
@@ -171,9 +186,12 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 
 	var addr *net.UDPAddr
 
-	s.mappingMutex.RLock()
+	s.mappingMutex.Lock()
 	targetAddr := s.originToTarget[metadata.String()]
-	s.mappingMutex.RUnlock()
+	if targetAddr.IsValid() {
+		s.useOrigin(targetAddr, metadata.DstIP, time.Now())
+	}
+	s.mappingMutex.Unlock()
 
 	if targetAddr.IsValid() {
 		addr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(targetAddr, metadata.DstPort))

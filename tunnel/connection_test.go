@@ -239,3 +239,27 @@ func TestWriteBackErrors(t *testing.T) {
 	written, _ = run(nil, net.ErrClosed, nil)
 	require.Equal(t, 2, written, "the client is gone")
 }
+
+// Two names on one server have different fake IPs, and the same port may be used for both, one
+// after the other.
+func TestReplyOriginFollowsTheClient(t *testing.T) {
+	s := newPacketSender().(*packetSender)
+	target := netip.MustParseAddr("203.0.113.1")
+	first, second := netip.MustParseAddr("198.18.0.4"), netip.MustParseAddr("198.18.0.5")
+	add := func(origin netip.Addr) {
+		s.AddMapping(&C.Metadata{DstIP: origin}, &C.Metadata{Host: "x.test", DstIP: target})
+	}
+	add(first)
+	require.Equal(t, first, s.RestoreReadFrom(target))
+	add(second)
+	require.Equal(t, first, s.RestoreReadFrom(target), "the first one is still in use")
+
+	now := time.Now()
+	s.useOrigin(target, second, now.Add(originPause))
+	require.Equal(t, second, s.RestoreReadFrom(target))
+	s.useOrigin(target, first, now.Add(originPause+time.Second))
+	require.Equal(t, second, s.RestoreReadFrom(target))
+
+	other := netip.MustParseAddr("203.0.113.2")
+	require.Equal(t, other, s.RestoreReadFrom(other))
+}
