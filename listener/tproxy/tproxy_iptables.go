@@ -76,9 +76,10 @@ func SetTProxyIPTables(ifname string, bypass []string, tport uint16, dnsredir bo
 	appliedBypass = slices.Clone(bypass)
 	appliedMark = dialer.DefaultRoutingMark.Load()
 
-	// add route
+	// add route. The system takes the loopback for a local route of any device, but drops the
+	// route for good when its device loses the last address, like with each new one from DHCP.
 	execCmd(fmt.Sprintf("ip -f inet rule add fwmark %s lookup %s", PROXY_FWMARK, PROXY_ROUTE_TABLE))
-	execCmd(fmt.Sprintf("ip -f inet route add local default dev %s table %s", interfaceName, PROXY_ROUTE_TABLE))
+	execCmd("ip -f inet route add local default dev lo table " + PROXY_ROUTE_TABLE)
 
 	// set FORWARD
 	if interfaceName != "lo" {
@@ -166,7 +167,7 @@ func CleanupTProxyIPTables() {
 
 	// clean route
 	execCmd(fmt.Sprintf("ip -f inet rule del fwmark %s lookup %s", PROXY_FWMARK, PROXY_ROUTE_TABLE))
-	execCmd(fmt.Sprintf("ip -f inet route del local default dev %s table %s", interfaceName, PROXY_ROUTE_TABLE))
+	execCmd("ip -f inet route del local default dev lo table " + PROXY_ROUTE_TABLE)
 
 	// clean FORWARD
 	if interfaceName != "lo" {
