@@ -70,6 +70,11 @@ func newDatagramPacketConn(decoder net.PacketConn, socket *datagramSocket) net.P
 	return &datagramPacketConn{EnhancePacketConn: N.NewEnhancePacketConn(decoder), socket: socket}
 }
 
+// Detached is for N.Detached.
+func (c *datagramPacketConn) Detached() (detached, known bool) {
+	return N.Detached(c.socket.NetPacketConn)
+}
+
 func (c *datagramPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
 	for {
 		data, put, addr, err = c.waitReadFrom()

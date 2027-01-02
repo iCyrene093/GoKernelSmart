@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/stretchr/testify/require"
@@ -60,4 +61,14 @@ func TestShadowSocksPacketConnKeepsWorking(t *testing.T) {
 	time.AfterFunc(50*time.Millisecond, func() { _ = pc.Close() })
 	_, _, err = read(make([]byte, 1))
 	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+func TestDatagramDetached(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer pc.Close()
+	socket := newDatagramSocket(pc, netip.MustParseAddr("127.0.0.1"))
+	_, want := N.Detached(pc)
+	_, known := N.Detached(NewPacketConn(newDatagramPacketConn(socket, socket), NewDirect()))
+	require.Equal(t, want, known, "the socket is found")
 }
