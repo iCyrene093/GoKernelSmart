@@ -51,6 +51,10 @@ const (
 // What was on the way is lost with a pull, so this must not happen on a path that is only slow.
 var pullIdleTimeout = time.Minute
 
+// uploadPatience is the least time to wait for an answer before a batch is sent once more,
+// over another connection. See postBatch.
+var uploadPatience = 3 * time.Second
+
 // idleReader calls stop when a single read takes too long, but not when its user does.
 type idleReader struct {
 	io.Reader
@@ -430,9 +434,40 @@ func (c *splitConn) pullOnce() (outcome pullOutcome, readAny bool) {
 	}
 }
 
-// postUpload sends one encoded batch; the caller retries it until it succeeds or the conn closes.
-func (c *splitConn) postUpload(requestURL string, payload []byte, timeout time.Duration) error {
-	reqCtx, cancel := context.WithTimeout(c.ctx, timeout)
+// postBatch sends one encoded batch; the caller retries it until it succeeds or the conn closes.
+//
+// The server closes the connection after each answer, so that most batches take a new one. If
+// its first packets are lost, TCP waits for 3, 6, 12... seconds, and with it everything that is
+// to be sent after the batch. So that one does not have to get through, another one is sent as
+// well after patience: the server skips the batch that arrives second. The first isn't given up
+// before, because servers may take what arrived of an aborted batch for all of it.
+//
+// The payload may still be read after the return if twice is set.
+func (c *splitConn) postBatch(requestURL string, payload []byte, timeout, patience time.Duration) (twice bool, err error) {
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	results := make(chan error, 2)
+	post := func() { results <- c.postUpload(ctx, requestURL, payload, timeout) }
+	go post()
+	timer := time.NewTimer(patience)
+	defer timer.Stop()
+	for running := 1; ; {
+		select {
+		case err = <-results:
+			running--
+			if err == nil || running == 0 || !isDialError(err) && !isRetryableHTTPTransportError(err) {
+				return twice, err
+			}
+		case <-timer.C:
+			twice = true
+			running++
+			go post()
+		}
+	}
+}
+
+func (c *splitConn) postUpload(ctx context.Context, requestURL string, payload []byte, timeout time.Duration) error {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, requestURL, bytes.NewReader(payload))
 	if err != nil {
@@ -489,6 +524,7 @@ func (c *splitConn) pushLoop() {
 		writeErr   error
 		maxBatch   = splitFirstBatch
 		fastest    time.Duration // upload
+		average    time.Duration // of the recent uploads
 	)
 	// The timer runs only while a batch is buffered, so idle sessions never wake up.
 	timer.Stop()
@@ -506,7 +542,11 @@ func (c *splitConn) pushLoop() {
 			return nil
 		}
 		requestURL := uploadURL(c.pushURL, c.uploadSeq.Add(1))
-		attempts := 0
+		attempts, reusable := 0, true
+		patience := 4 * average // so that a path that is only slow doesn't have to carry it all twice
+		if patience < uploadPatience {
+			patience = uploadPatience
+		}
 		start := time.Now()
 		if err := retryPersistent(c.closed, c.closedErr, splitMinBackoff, splitMaxBackoff, func() error {
 			attempts++
@@ -515,7 +555,9 @@ func (c *splitConn) pushLoop() {
 			if timeout > splitMaxRequestTimeout {
 				timeout = splitMaxRequestTimeout
 			}
-			return c.postUpload(requestURL, buf, timeout)
+			twice, err := c.postBatch(requestURL, buf, timeout, patience)
+			reusable = attempts == 1 && !twice
+			return err
 		}); err != nil {
 			return err
 		}
@@ -523,12 +565,13 @@ func (c *splitConn) pushLoop() {
 		if fastest == 0 || took < fastest {
 			fastest = took
 		}
+		average += (took - average) / 4
 		maxBatch = nextBatchLimit(maxBatch, codec.maxBatchBytes, pendingRaw, took-fastest)
 		c.quota.setLimit(maxBatch)
-		if attempts == 1 {
+		if reusable {
 			buf = buf[:0]
 		} else {
-			// A failed attempt's transport goroutine may still be reading the old batch.
+			// The transport goroutine of another attempt may still be reading the old batch.
 			buf = nil
 		}
 		pendingRaw = 0

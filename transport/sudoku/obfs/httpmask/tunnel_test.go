@@ -673,6 +673,70 @@ func TestSlowUploadIsRetried(t *testing.T) {
 	}
 }
 
+// A batch whose request is stuck is sent once more at the side of it, and the next one follows.
+func TestStuckUploadIsSentTwice(t *testing.T) {
+	old := uploadPatience
+	uploadPatience = 50 * time.Millisecond
+	defer func() { uploadPatience = old }()
+
+	uploads := make(chan string, 10)
+	aborted := make(chan string, 10)
+	client := &mhttp.Client{Transport: roundTripFunc(func(req *mhttp.Request) (*mhttp.Response, error) {
+		resp := &mhttp.Response{StatusCode: mhttp.StatusOK, Status: "200 OK", Header: make(mhttp.Header), Body: io.NopCloser(strings.NewReader("OK"))}
+		switch {
+		case req.Method == mhttp.MethodGet:
+			body, w := io.Pipe()
+			go func() {
+				<-req.Context().Done()
+				_ = w.CloseWithError(req.Context().Err())
+			}()
+			resp.Body = body
+		case strings.Contains(req.URL.Path, "push"):
+			data, _ := io.ReadAll(req.Body)
+			upload := req.URL.RawQuery + " " + string(data)
+			uploads <- upload
+			if upload == "seq=1& first" && len(aborted) == 0 {
+				aborted <- ""
+				<-req.Context().Done()
+				aborted <- upload
+				return nil, req.Context().Err()
+			}
+		}
+		return resp, nil
+	})}
+	conn, err := newSplitConn(&sessionDialInfo{
+		client:  client,
+		pushURL: "http://example/push", pullURL: "http://example/pull", finURL: "http://example/fin", closeURL: "http://example/close",
+		headerHost: "example",
+	}, TunnelDialOptions{}, &splitStreamCodec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	expect := func(c chan string, want string) {
+		t.Helper()
+		select {
+		case got := <-c:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no %q", want)
+		}
+	}
+	if _, err = conn.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	expect(uploads, "seq=1& first")
+	expect(uploads, "seq=1& first")
+	expect(aborted, "")
+	expect(aborted, "seq=1& first")
+	if _, err = conn.Write([]byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	expect(uploads, "seq=2& second")
+}
+
 func TestNextBatchLimit(t *testing.T) {
 	limit := streamMaxBatchBytes
 	for i := 0; i < 10; i++ {
