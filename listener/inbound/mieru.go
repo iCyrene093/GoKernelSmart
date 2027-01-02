@@ -41,10 +41,23 @@ type mieruListenConfig struct {
 
 func (l *mieruListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
 	listener, err := l.InboundListenConfig.Listen(ctx, network, address)
-	if err == nil {
-		l.add(listener)
+	if err != nil {
+		return nil, err
 	}
-	return listener, err
+	l.add(listener)
+	return mieruStreamListener{listener}, nil
+}
+
+// mieruStreamListener keeps new streams from waiting for all that the system took from a
+// download that shares their connection.
+type mieruStreamListener struct{ net.Listener }
+
+func (l mieruStreamListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		N.LimitUnsent(conn)
+	}
+	return conn, err
 }
 
 func (l *mieruListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
