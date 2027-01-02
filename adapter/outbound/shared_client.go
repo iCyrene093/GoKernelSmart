@@ -426,6 +426,7 @@ type leasedConn struct {
 	once    sync.Once
 	release func()
 	packets bool
+	answer  N.AnswerWait
 }
 
 func (c *leasedConn) Read(b []byte) (int, error) {
@@ -433,6 +434,7 @@ func (c *leasedConn) Read(b []byte) (int, error) {
 	n, err := c.ExtendedConn.Read(b)
 	c.use.EndRead(err == nil)
 	if n > 0 && !c.packets {
+		c.answer.Done()
 		c.silence.watch.starved.Read()
 	}
 	return n, err
@@ -443,31 +445,40 @@ func (c *leasedConn) ReadBuffer(buffer *buf.Buffer) error {
 	err := c.ExtendedConn.ReadBuffer(buffer)
 	c.use.EndRead(err == nil)
 	if err == nil && !c.packets {
+		c.answer.Done()
 		c.silence.watch.starved.Read()
 	}
 	return err
 }
 
 func (c *leasedConn) Write(b []byte) (int, error) {
-	if c.packets { // a destination can take its time to answer over TCP
-		c.silence.sent()
-	}
+	c.sent()
 	c.use.BeginWrite()
 	defer c.use.EndWrite()
 	return c.ExtendedConn.Write(b)
 }
 
 func (c *leasedConn) WriteBuffer(buffer *buf.Buffer) error {
-	if c.packets { // a destination can take its time to answer over TCP
-		c.silence.sent()
-	}
+	c.sent()
 	c.use.BeginWrite()
 	defer c.use.EndWrite()
 	return c.ExtendedConn.WriteBuffer(buffer)
 }
 
+// sent is called before each write.
+func (c *leasedConn) sent() {
+	if c.packets { // a destination can take its time to answer over TCP
+		c.silence.sent()
+		return
+	}
+	if c.answer.Begin() {
+		c.answer.Watch(c.silence.watch.current, c.silence.watch.dead, func() { _ = c.Close() })
+	}
+}
+
 func (c *leasedConn) Close() (err error) {
 	c.once.Do(func() {
+		c.answer.Done()
 		c.silence.closed()
 		c.use.Remove()
 		err = closeInTime(c.ExtendedConn, c.release)
@@ -526,9 +537,11 @@ type pathWatch struct {
 	received     func() uint64 // packets, by the latest QUIC connection
 	lastReceived uint64
 	bytes        func() uint64 // received by the same connection
+	acks         bool          // the peer answers each packet, whatever becomes of its data
 	starved      N.StarvedWatch
 	conns        map[*connActivity]struct{} // see watchMuxConn
 	latest       net.Conn                   // from watchConn
+	sockets      map[*watchedConn]struct{}  // open TCP connections, to ask the system about
 }
 
 // connActivity is for a client that has several connections at a time and picks one of
@@ -596,6 +609,23 @@ func (w *pathWatch) currentLocked() uint64 {
 	return w.progress.Load()
 }
 
+// dead tells whether nothing arrived for d because the path is dead, when something was sent
+// and there was no progress since. Without packets that the peer has to answer, only the
+// system knows.
+func (w *pathWatch) dead(d time.Duration) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.acks {
+		return true
+	}
+	for conn := range w.sockets {
+		if N.Unacknowledged(conn.socket) >= d {
+			return true
+		}
+	}
+	return false
+}
+
 // unanswered is called when a stream ends that sent something at since, when the progress
 // was seen.
 func (w *pathWatch) unanswered(seen uint64, since time.Time) {
@@ -615,6 +645,7 @@ func (w *pathWatch) watchPackets(received func() uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.received, w.lastReceived = received, 0
+	w.acks = true
 	w.progress.Add(1)
 }
 
@@ -632,19 +663,27 @@ func (w *pathWatch) starving(now time.Time) bool {
 }
 
 func (w *pathWatch) watchConn(conn net.Conn) net.Conn {
+	return w.watchConnOver(conn, conn)
+}
+
+// watchConnOver is for a conn that doesn't tell the TCP connection that it is over.
+func (w *pathWatch) watchConnOver(conn, socket net.Conn) net.Conn {
 	w.progress.Add(1)
 	w.mu.Lock()
 	w.latest = conn // not its address, a tunnel over HTTP moves from one connection to another
 	w.mu.Unlock()
-	return &watchedConn{Conn: conn, watch: w}
+	c := &watchedConn{Conn: conn, watch: w, socket: socket}
+	w.addSocket(c)
+	return c
 }
 
 // watchMuxConn also takes the client as stalled when only this connection is. It is for
 // protocols where the peer reacts to every stream on the connection of that stream.
 func (w *pathWatch) watchMuxConn(conn net.Conn) net.Conn {
 	w.progress.Add(1)
-	c := &watchedConn{Conn: conn, watch: w, activity: &connActivity{local: conn.LocalAddr()}}
+	c := &watchedConn{Conn: conn, watch: w, activity: &connActivity{local: conn.LocalAddr()}, socket: conn}
 	w.addActivity(c.activity)
+	w.addSocket(c)
 	return c
 }
 
@@ -703,8 +742,27 @@ func (w *pathWatch) removeActivity(a *connActivity) {
 	delete(w.conns, a)
 }
 
+func (w *pathWatch) addSocket(c *watchedConn) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sockets == nil {
+		w.sockets = map[*watchedConn]struct{}{}
+	}
+	w.sockets[c] = struct{}{}
+}
+
+func (w *pathWatch) removeSocket(c *watchedConn) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.sockets, c)
+}
+
+// watchPacketConn is for a QUIC connection, or one where the peer answers each packet as well.
 func (w *pathWatch) watchPacketConn(conn net.PacketConn) net.PacketConn {
 	w.progress.Add(1)
+	w.mu.Lock()
+	w.acks = true
+	w.mu.Unlock()
 	return &watchedPacketConn{PacketConn: conn, watch: w}
 }
 
@@ -713,6 +771,7 @@ type watchedConn struct {
 	net.Conn
 	watch    *pathWatch
 	activity *connActivity // nil unless from watchMuxConn
+	socket   net.Conn      // what Conn goes over
 }
 
 func (c *watchedConn) Upstream() any { return c.Conn }
@@ -736,6 +795,7 @@ func (c *watchedConn) Write(b []byte) (int, error) {
 }
 
 func (c *watchedConn) Close() error {
+	c.watch.removeSocket(c)
 	if c.activity != nil {
 		c.watch.removeActivity(c.activity)
 	}

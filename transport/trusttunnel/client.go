@@ -12,6 +12,7 @@ import (
 
 	atomic2 "github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/httputils"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/once"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/iface"
@@ -57,6 +58,7 @@ type Client struct {
 	count            atomic.Int64
 
 	reads    atomic.Uint64
+	tcpConns sync.Map // *readCounter -> struct{}, the open ones
 	quicConn atomic.Pointer[quic.Conn]
 	retired  atomic.Bool
 
@@ -96,6 +98,20 @@ func (c *Client) stalled(now time.Time) bool {
 	return received != 0 && received == c.seen && now.Sub(c.since) >= stallTimeout
 }
 
+// dead tells whether nothing arrived for d because the path is dead, when something was sent
+// and nothing was received since.
+func (c *Client) dead(d time.Duration) bool {
+	if c.quicConn.Load() != nil { // the server answers each packet
+		return true
+	}
+	dead := false
+	c.tcpConns.Range(func(conn, _ any) bool {
+		dead = N.Unacknowledged(conn.(*readCounter)) >= d
+		return !dead
+	})
+	return dead
+}
+
 // retire closes the client after its last stream, which may go on if the path recovers.
 func (c *Client) retire() {
 	c.retired.Store(true)
@@ -106,7 +122,7 @@ func (c *Client) retire() {
 
 type readCounter struct {
 	net.Conn
-	reads *atomic.Uint64
+	client *Client
 }
 
 func (c *readCounter) Upstream() any { return c.Conn }
@@ -114,9 +130,14 @@ func (c *readCounter) Upstream() any { return c.Conn }
 func (c *readCounter) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 {
-		c.reads.Add(1)
+		c.client.reads.Add(1)
 	}
 	return n, err
+}
+
+func (c *readCounter) Close() error {
+	c.client.tcpConns.Delete(c)
+	return c.Conn.Close()
 }
 
 func NewClient(ctx context.Context, options ClientOptions) (client *Client, err error) {
@@ -180,9 +201,11 @@ func (c *Client) h2RoundTripper(tlsConfig *vmess.TLSConfig) {
 			if err != nil {
 				return nil, err
 			}
-			tlsConn, err := vmess.StreamTLSConn(ctx, &readCounter{Conn: conn, reads: &c.reads}, tlsConfig)
+			counter := &readCounter{Conn: conn, client: c}
+			c.tcpConns.Store(counter, struct{}{})
+			tlsConn, err := vmess.StreamTLSConn(ctx, counter, tlsConfig)
 			if err != nil {
-				_ = conn.Close()
+				_ = counter.Close()
 				return nil, err
 			}
 			return tlsConn, nil
@@ -251,9 +274,12 @@ func (c *Client) roundTrip(ctx context.Context, request *http.Request, conn *htt
 	})
 
 	var requestErr atomic2.TypedValue[error]
+	answer := new(N.AnswerWait)
+	answer.Watch(c.received, c.dead, cancel)
 	go func() {
 		request = request.WithContext(streamCtx)
 		response, err := c.roundTripper.RoundTrip(request)
+		answer.Done()
 		if err != nil {
 			requestErr.Store(err)
 			close(gotConn)

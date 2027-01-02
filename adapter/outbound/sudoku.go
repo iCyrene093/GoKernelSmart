@@ -100,7 +100,7 @@ func (s *Sudoku) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Con
 		return nil, muxErr
 	}
 
-	c, err := s.dialAndHandshake(ctx, cfg)
+	c, err := s.dialAndHandshake(ctx, cfg, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +134,7 @@ func (s *Sudoku) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 		return nil, err
 	}
 
-	c, err := s.dialAndHandshake(ctx, cfg)
+	c, err := s.dialAndHandshake(ctx, cfg, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -286,13 +286,14 @@ func NewSudoku(option SudokuOption) (*Sudoku, error) {
 		outbound.muxDialer, err = newSharedClient(func(watch *pathWatch) (*sudoku.MultiplexDialer, error) {
 			return sudoku.NewMultiplexDialer(func(ctx context.Context) (net.Conn, error) {
 				cfg := outbound.baseConf
-				c, err := outbound.dialAndHandshake(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), &cfg)
+				var socket net.Conn // nil with a tunnel over HTTP, which has several
+				c, err := outbound.dialAndHandshake(dialer.WithPeerTimeout(ctx, sharedPeerTimeout), &cfg, func(conn net.Conn) { socket = conn })
 				if err != nil {
 					return nil, err
 				}
 				// Not the TCP connections: with a tunnel over HTTP, those of the
 				// uploads may be fine while the one of the download is dead.
-				return watch.watchConn(c), nil
+				return watch.watchConnOver(c, socket), nil
 			})
 		}, (*sudoku.MultiplexDialer).Close)
 		if err != nil {
@@ -325,7 +326,8 @@ func httpTunnelModeEnabled(mode string) bool {
 	}
 }
 
-func (s *Sudoku) dialAndHandshake(ctx context.Context, cfg *sudoku.ProtocolConfig) (_ net.Conn, err error) {
+// dialAndHandshake calls dialed, if not nil, with the TCP connection when everything goes over it.
+func (s *Sudoku) dialAndHandshake(ctx context.Context, cfg *sudoku.ProtocolConfig, dialed func(net.Conn)) (_ net.Conn, err error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config is required")
 	}
@@ -370,6 +372,9 @@ func (s *Sudoku) dialAndHandshake(ctx context.Context, cfg *sudoku.ProtocolConfi
 	}
 	if c == nil && err == nil {
 		c, err = s.dialer.DialContext(ctx, "tcp", s.addr)
+		if err == nil && dialed != nil {
+			dialed(c)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %w", s.addr, err)

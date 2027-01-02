@@ -117,7 +117,7 @@ func newDialer(url, serverKey string, t http.RoundTripper) *Dialer {
 // Dial returns a connection at once; requests go out in the background and
 // failures surface on Read and Write.
 func (d *Dialer) Dial() (net.Conn, error) {
-	c := &clientConn{d: d, acks: make(map[uint32]bool), limit: firstUnanswered}
+	c := &clientConn{d: d, acks: make(map[uint32]bool), starts: make(map[uint32]time.Time), limit: firstUnanswered}
 	rand.Read(c.sid[:])
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.cond.L = &c.mu
@@ -146,6 +146,8 @@ type clientConn struct {
 	low  uint32          // of the oldest push not yet answered
 	acks map[uint32]bool // answered pushes after low
 	err  error
+
+	starts map[uint32]time.Time // of the pushes not yet answered
 
 	limit   int           // of len(wbuf)+sent
 	full    bool          // the limit was reached since it changed
@@ -246,6 +248,7 @@ func (c *clientConn) pushLoop() {
 		c.seq++
 		c.sent += n
 		start := time.Now()
+		c.starts[seq] = start
 		c.mu.Unlock()
 		resp, err := c.post(kindPush, seq, body)
 		if err != nil {
@@ -274,6 +277,7 @@ func (c *clientConn) answered(seq uint32, n int, start time.Time, took time.Dura
 		}
 	}
 	c.acks[seq] = true
+	delete(c.starts, seq)
 	for c.acks[c.low] {
 		delete(c.acks, c.low)
 		c.low++
@@ -313,9 +317,22 @@ func (c *clientConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// Unacknowledged returns for how long the server has owed the answer to a push.
+func (c *clientConn) Unacknowledged() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if start, ok := c.starts[c.low]; ok {
+		return time.Since(start)
+	}
+	return 0
+}
+
 func (c *clientConn) Close() error {
 	c.fail(net.ErrClosed)
 	c.pr.Close()
+	// The path may have died. The next conn would get the idle HTTP connections over it, and
+	// wait for answers that never come.
+	c.d.hc.CloseIdleConnections()
 	return nil
 }
 

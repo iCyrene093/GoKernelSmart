@@ -55,6 +55,8 @@ type Snell struct {
 	buffer [1]byte
 	reply  bool
 	pooled bool // it was in the pool
+
+	Transport net.Conn // the connection below, optional, tells the pool whether the path is dead
 }
 
 func (s *Snell) Read(b []byte) (int, error) {

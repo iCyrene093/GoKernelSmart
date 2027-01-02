@@ -2,6 +2,7 @@ package net
 
 import (
 	"net"
+	"time"
 
 	"github.com/metacubex/mihomo/common/sockopt"
 )
@@ -38,4 +39,21 @@ func LimitUnsent(conn net.Conn) {
 			_ = sockopt.RawConnLimitUnsent(rawConn) // the connection works without it
 		}
 	}
+}
+
+// Unacknowledged is sockopt.RawConnUnacknowledged for the TCP connection below conn. It is 0
+// if there is none. A connection over something else may have a method for it.
+func Unacknowledged(conn net.Conn) time.Duration {
+	if conn == nil {
+		return 0
+	}
+	if c, ok := FindUpstream[interface{ Unacknowledged() time.Duration }](conn, nil); ok {
+		return c.Unacknowledged()
+	}
+	if tcpConn, ok := FindUpstream[*net.TCPConn](conn, nil); ok && tcpConn != nil {
+		if rawConn, err := tcpConn.SyscallConn(); err == nil {
+			return sockopt.RawConnUnacknowledged(rawConn)
+		}
+	}
+	return 0
 }

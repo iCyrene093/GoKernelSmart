@@ -568,3 +568,36 @@ func TestSharedClientStreamLimitBurst(t *testing.T) {
 	}
 	require.Equal(t, count-limit, refused)
 }
+
+func TestPathWatchDead(t *testing.T) {
+	w := &pathWatch{}
+	require.False(t, w.dead(time.Second), "without a connection")
+
+	pipe := func() net.Conn {
+		c, _ := net.Pipe()
+		return c
+	}
+	silent := &silentPeerConn{}
+	conn, mux := w.watchConn(pipe()), w.watchMuxConn(pipe())
+	require.False(t, w.dead(time.Second), "nothing known about the connections")
+	other := w.watchConnOver(pipe(), silent)
+	require.False(t, w.dead(time.Second))
+	silent.since.Store(int64(time.Second))
+	require.True(t, w.dead(time.Second), "the peer acknowledges nothing on one of them")
+	require.False(t, w.dead(2*time.Second))
+	for _, c := range []net.Conn{conn, mux, other} {
+		_ = c.Close()
+	}
+	require.Empty(t, w.sockets)
+	require.False(t, w.dead(time.Second), "closed")
+
+	w.watchPackets(func() uint64 { return 1 })
+	require.True(t, w.dead(time.Second), "QUIC acknowledges each packet")
+}
+
+type silentPeerConn struct {
+	net.Conn
+	since atomic.Int64
+}
+
+func (c *silentPeerConn) Unacknowledged() time.Duration { return time.Duration(c.since.Load()) }

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/pool"
 	"github.com/metacubex/mihomo/transport/shadowsocks/shadowaead"
 )
@@ -75,6 +76,11 @@ func (p *Pool) GetContext(ctx context.Context) (net.Conn, error) {
 	if elm.pooled {
 		conn.unanswered.Store(true)
 		p.wait()
+		if elm.Transport != nil {
+			conn.answer.Watch(func() uint64 { return 0 }, func(d time.Duration) bool {
+				return N.Unacknowledged(elm.Transport) >= d
+			}, func() { _ = elm.Transport.Close() })
+		}
 	}
 	return conn, nil
 }
@@ -109,11 +115,13 @@ type PoolConn struct {
 	reusableState      atomic.Int32
 	peerClosed         atomic.Bool
 	unanswered         atomic.Bool // only for one that was in the pool
+	answer             N.AnswerWait
 }
 
 func (pc *PoolConn) Read(b []byte) (int, error) {
 	n, err := pc.Snell.Read(b)
 	if (n > 0 || err == shadowaead.ErrZeroChunk) && pc.unanswered.CompareAndSwap(true, false) {
+		pc.answer.Done()
 		pc.pool.answered()
 	}
 	if err == shadowaead.ErrZeroChunk {
@@ -151,6 +159,7 @@ func (pc *PoolConn) closeWrite() (bool, error) {
 
 func (pc *PoolConn) Close() error {
 	pc.closeOnce.Do(func() {
+		pc.answer.Done()
 		// On a dead path the zero chunk would wait behind what couldn't be sent before.
 		_ = pc.Snell.SetWriteDeadline(time.Now().Add(closeTimeout))
 		reusable, err := pc.closeWrite()

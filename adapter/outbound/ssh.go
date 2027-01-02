@@ -270,8 +270,7 @@ func (s *sshClient) handshake(ctx context.Context) (client *ssh.Client, err erro
 	if err != nil {
 		return nil, err
 	}
-	s.watch.watchConn(c)
-	conn.ready.Store(true)
+	conn.ready()
 	return ssh.NewClient(clientConn, chans, reqs), nil
 }
 
@@ -298,13 +297,21 @@ func (s *sshClient) Close() error {
 // so the cached client can be discarded and replaced.
 type sshConn struct {
 	net.Conn
-	watch *pathWatch
-	ready atomic.Bool
+	watch   *pathWatch
+	watched atomic.Pointer[watchedConn] // nil before the handshake is done
+	closed  atomic.Bool
+}
+
+func (c *sshConn) ready() {
+	c.watched.Store(c.watch.watchConn(c.Conn).(*watchedConn))
+	if c.closed.Load() {
+		_ = c.Close()
+	}
 }
 
 func (c *sshConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if n > 0 && c.ready.Load() {
+	if n > 0 && c.watched.Load() != nil {
 		c.watch.progress.Add(1)
 	}
 	return n, err
@@ -313,9 +320,17 @@ func (c *sshConn) Read(p []byte) (int, error) {
 func (c *sshConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	if err != nil {
-		_ = c.Conn.Close()
+		_ = c.Close()
 	}
 	return n, err
+}
+
+func (c *sshConn) Close() error {
+	c.closed.Store(true)
+	if watched := c.watched.Load(); watched != nil {
+		return watched.Close()
+	}
+	return c.Conn.Close()
 }
 
 // ProxyInfo implements C.ProxyAdapter

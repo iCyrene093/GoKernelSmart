@@ -591,7 +591,8 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 				if err != nil {
 					return nil, err
 				}
-				conn, err := v.streamTLSConn(ctx, watch.watchConn(rawConn), false)
+				rawConn = watch.watchConn(rawConn)
+				conn, err := v.streamTLSConn(ctx, rawConn, false)
 				if err != nil {
 					_ = rawConn.Close()
 					return nil, err

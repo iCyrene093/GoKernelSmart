@@ -339,6 +339,7 @@ func NewSnell(option SnellOption) (*Snell, error) {
 				_ = c.Close()
 				return nil, err
 			}
+			sc.Transport = c
 			return sc, nil
 		})
 	}
