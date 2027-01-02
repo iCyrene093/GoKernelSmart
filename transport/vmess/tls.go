@@ -25,6 +25,7 @@ type TLSConfig struct {
 	PrivateKey        string
 	ClientFingerprint string
 	NextProtos        []string
+	HTTP1Only         bool // don't let the ClientFingerprint offer h2
 	ECH               *ech.Config
 	ShadowTLS         *shadowtls.Config
 	Restls            *restls.Config
@@ -121,6 +122,11 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 			return nil, err
 		}
 		tlsConn := tlsC.UClient(conn, tlsConfig, clientFingerprint)
+		if cfg.HTTP1Only {
+			if err = tlsC.BuildWebsocketHandshakeState(tlsConn, tlsConfig); err != nil {
+				return nil, err
+			}
+		}
 		err = tlsConn.HandshakeContext(ctx)
 		if err != nil {
 			return nil, err

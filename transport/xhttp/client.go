@@ -54,6 +54,7 @@ type PacketUpWriter struct {
 	timer                *time.Timer
 	flushErr             error
 	onBroken             func() // called when a request got no response, its data is lost
+	onRejected           func() // the same when the server refused it
 }
 
 func (c *PacketUpWriter) Write(b []byte) (int, error) {
@@ -139,6 +140,9 @@ func (c *PacketUpWriter) write(b []byte) (int, error) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
+		if c.onRejected != nil {
+			c.onRejected()
+		}
 		return 0, fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
 	}
 
@@ -599,7 +603,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 			_ = pw.CloseWithError(err)
 			// A download that is running may go on, but without anything received so far
 			// the server possibly waits for the lost data, as we would for its answer.
-			if !wrc.received.Load() {
+			if wrc.received.Load() == 0 {
 				wrc.CloseWithError(err)
 				reqCancel()
 			}
@@ -723,6 +727,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 
+	writer.onRejected = func() { go wrc.cancelWhenQuiet(reqCtx, reqCancel) }
 	conn.reader = wrc
 	conn.onClose = func() {
 		// uploadTransport already closed by writer
@@ -743,7 +748,27 @@ type WaitReadCloser struct {
 	rc   io.ReadCloser
 	err  error
 
-	received atomic.Bool // whether Read returned any data
+	received atomic.Int64 // what Read returned
+}
+
+// quietTimeout is for a download that has no use any more once it stops.
+var quietTimeout = 5 * time.Second
+
+// cancelWhenQuiet is for when some of the upload is lost. The server may have closed the
+// connection, which ends the download, or a proxy on the way has refused that request. Then
+// both ends would wait for each other, except for what was already on its way.
+func (w *WaitReadCloser) cancelWhenQuiet(ctx context.Context, cancel context.CancelFunc) {
+	ticker := time.NewTicker(quietTimeout)
+	defer ticker.Stop()
+	for received := int64(-1); received != w.received.Load(); {
+		received = w.received.Load()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+	cancel()
 }
 
 func NewWaitReadCloser() *WaitReadCloser {
@@ -780,8 +805,8 @@ func (w *WaitReadCloser) Read(b []byte) (int, error) {
 		return 0, w.err
 	}
 	n, err := w.rc.Read(b)
-	if n > 0 && !w.received.Load() {
-		w.received.Store(true)
+	if n > 0 {
+		w.received.Add(int64(n))
 	}
 	return n, err
 }

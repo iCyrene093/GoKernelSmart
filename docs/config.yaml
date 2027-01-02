@@ -1064,7 +1064,7 @@ proxies: # socks5
       # x-padding-bytes: "100-1000"
       # x-padding-obfs-mode: false
       # x-padding-key: x_padding
-      # x-padding-header: Referer
+      # x-padding-header: X-Padding
       # x-padding-placement: queryInHeader # Available: queryInHeader, cookie, header, query
       # x-padding-method: repeat-x # Available: repeat-x, tokenish
       # uplink-http-method: POST # Available: POST, PUT, PATCH, DELETE
@@ -2539,7 +2539,7 @@ listeners:
     #   x-padding-bytes: "100-1000"
     #   x-padding-obfs-mode: false
     #   x-padding-key: x_padding
-    #   x-padding-header: Referer
+    #   x-padding-header: X-Padding
     #   x-padding-placement: queryInHeader # Available: queryInHeader, cookie, header, query
     #   x-padding-method: repeat-x # Available: repeat-x, tokenish
     #   uplink-http-method: POST # Available: POST, PUT, PATCH, DELETE

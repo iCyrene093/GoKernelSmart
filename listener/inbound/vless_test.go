@@ -460,6 +460,28 @@ func TestInboundVless_XHTTP(t *testing.T) {
 	}
 }
 
+// The fingerprint offers h2 too, but this only speaks HTTP/1.1.
+func TestInboundVless_XHTTP_HTTP1Fingerprint(t *testing.T) {
+	xhttpOptions := inbound.XHTTPConfig{Path: "/vless-xhttp", Mode: "packet-up", XPaddingObfsMode: true}
+	inboundOptions := inbound.VlessOption{Certificate: tlsCertificate, PrivateKey: tlsPrivateKey, XHTTPConfig: xhttpOptions}
+	outboundOptions := outbound.VlessOption{
+		TLS:               true,
+		Fingerprint:       tlsFingerprint,
+		ClientFingerprint: "chrome",
+		ALPN:              []string{"http/1.1"},
+		Network:           "xhttp",
+		XHTTPOpts:         outbound.XHTTPOptions{Path: "/vless-xhttp", Mode: "packet-up", XPaddingObfsMode: true},
+	}
+	t.Run("nosplit", func(t *testing.T) {
+		testInboundVless(t, inboundOptions, outboundOptions)
+	})
+	t.Run("split", func(t *testing.T) {
+		outboundOptions := outboundOptions
+		outboundOptions.XHTTPOpts.DownloadSettings = &outbound.XHTTPDownloadSettings{}
+		testInboundVless(t, inboundOptions, outboundOptions)
+	})
+}
+
 func testInboundVless_XHTTP(t *testing.T, getConfig func() (inbound.VlessOption, outbound.VlessOption), mode string) {
 	t.Run("nosplit", func(t *testing.T) {
 		t.Run("single", func(t *testing.T) {

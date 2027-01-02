@@ -228,7 +228,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		c, err = vmess.StreamWebsocketConn(ctx, c, wsOpts)
 	case "http":
 		// readability first, so just copy default TLS logic
-		c, err = v.streamTLSConn(ctx, c, false)
+		c, err = v.streamTLSConn(ctx, c, false, false)
 		if err != nil {
 			return nil, err
 		}
@@ -243,7 +243,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 
 		c = vmess.StreamHTTPConn(c, httpOpts)
 	case "h2":
-		c, err = v.streamTLSConn(ctx, c, true)
+		c, err = v.streamTLSConn(ctx, c, true, false)
 		if err != nil {
 			return nil, err
 		}
@@ -261,7 +261,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 	default:
 		// default tcp network
 		// handle TLS
-		c, err = v.streamTLSConn(ctx, c, false)
+		c, err = v.streamTLSConn(ctx, c, false, false)
 	}
 
 	if err != nil {
@@ -306,7 +306,7 @@ func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 	return
 }
 
-func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) {
+func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2, isH1 bool) (net.Conn, error) {
 	if v.option.TLS {
 		host, _, _ := net.SplitHostPort(v.addr)
 
@@ -324,6 +324,7 @@ func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 			JLS:               v.jlsConfig,
 			Reality:           v.realityConfig,
 			NextProtos:        v.option.ALPN,
+			HTTP1Only:         isH1,
 		}
 
 		if isH2 {
@@ -696,7 +697,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 					return watch.watchConn(c), nil
 				},
 				func(ctx context.Context, raw net.Conn, isH2 bool) (net.Conn, error) {
-					return v.streamTLSConn(ctx, raw, isH2)
+					return v.streamTLSConn(ctx, raw, isH2, !isH2)
 				},
 				func(ctx context.Context, cfg *quic.Config) (*quic.Conn, error) {
 					host, _, _ := net.SplitHostPort(v.addr)
@@ -885,6 +886,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 								JLS:               downloadJLSConfig,
 								Reality:           downloadRealityCfg,
 								NextProtos:        downloadALPN,
+								HTTP1Only:         !isH2,
 							}
 
 							if isH2 {

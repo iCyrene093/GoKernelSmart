@@ -246,11 +246,7 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	config := XPaddingConfig{Length: length}
 
 	if h.config.XPaddingObfsMode {
-		config.Placement = XPaddingPlacement{
-			Placement: h.config.XPaddingPlacement,
-			Key:       h.config.XPaddingKey,
-			Header:    h.config.XPaddingHeader,
-		}
+		config.Placement = h.config.obfsPaddingPlacement()
 		config.Method = PaddingMethod(h.config.XPaddingMethod)
 	} else {
 		config.Placement = XPaddingPlacement{

@@ -74,3 +74,64 @@ func TestStreamUpUploadFails(t *testing.T) {
 		_ = client.Close()
 	}
 }
+
+// A refused packet leaves both ends waiting: the server for it, and we for the answer.
+func TestPacketUpUploadRefused(t *testing.T) {
+	old := quietTimeout
+	quietTimeout = 100 * time.Millisecond
+	defer func() { quietTimeout = old }()
+	tcp, other := net.Pipe()
+	defer other.Close()
+	body, server := io.Pipe()
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			httptrace.ContextClientTrace(req.Context()).GotConn(httptrace.GotConnInfo{Conn: tcp})
+			go func() {
+				<-req.Context().Done()
+				_ = body.CloseWithError(req.Context().Err())
+			}()
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		}
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: http.NoBody}, nil
+	})
+	client, err := NewClient(&Config{Path: "/x", Host: "example.com", Mode: "packet-up"}, func() http.RoundTripper { return rt }, nil, false)
+	require.NoError(t, err)
+	defer client.Close()
+	conn, err := client.DialPacketUp(context.Background())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("request"))
+	require.NoError(t, err)
+
+	go func() { // what is on its way still arrives
+		for i := 0; i < 10; i++ {
+			time.Sleep(40 * time.Millisecond)
+			_, _ = server.Write([]byte("a"))
+		}
+	}()
+	read := make(chan error, 1)
+	go func() {
+		got, err := io.ReadAll(conn)
+		if string(got) != "aaaaaaaaaa" {
+			t.Errorf("got %q", got)
+		}
+		read <- err
+	}()
+	select {
+	case err = <-read:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("still waiting for an answer")
+	}
+}
+
+func TestObfsPaddingDefaults(t *testing.T) {
+	for _, placement := range []string{"", PlacementQueryInHeader, PlacementCookie, PlacementHeader, PlacementQuery} {
+		config := &Config{Path: "/x", Host: "example.com", XPaddingObfsMode: true, XPaddingPlacement: placement}
+		req, err := http.NewRequest(http.MethodGet, "https://example.com/x", nil)
+		require.NoError(t, err)
+		require.NoError(t, config.FillDownloadRequest(req, "session"))
+		value, _ := config.ExtractXPaddingFromRequest(req, true)
+		require.True(t, config.IsPaddingValid(value, 0, 0, ""), placement)
+	}
+}

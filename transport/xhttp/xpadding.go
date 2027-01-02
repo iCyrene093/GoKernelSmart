@@ -185,6 +185,26 @@ func (c *Config) GetNormalizedXPaddingBytes() (Range, error) {
 	return r, nil
 }
 
+// obfsPaddingPlacement is for XPaddingObfsMode. The defaults are those of Xray: without
+// them nothing would be sent, or a header without a name.
+func (c *Config) obfsPaddingPlacement() XPaddingPlacement {
+	p := XPaddingPlacement{
+		Placement: c.XPaddingPlacement,
+		Key:       c.XPaddingKey,
+		Header:    c.XPaddingHeader,
+	}
+	if p.Placement == "" {
+		p.Placement = PlacementQueryInHeader
+	}
+	if p.Key == "" {
+		p.Key = "x_padding"
+	}
+	if p.Header == "" {
+		p.Header = "X-Padding"
+	}
+	return p
+}
+
 func (c *Config) ApplyXPaddingToHeader(h http.Header, config XPaddingConfig) {
 	if h == nil {
 		return
@@ -266,8 +286,9 @@ func (c *Config) ExtractXPaddingFromRequest(req *http.Request, obfsMode bool) (s
 		}
 	}
 
-	key := c.XPaddingKey
-	header := c.XPaddingHeader
+	placement := c.obfsPaddingPlacement()
+	key := placement.Key
+	header := placement.Header
 
 	if cookie, err := req.Cookie(key); err == nil {
 		if cookie != nil && cookie.Value != "" {
@@ -280,7 +301,7 @@ func (c *Config) ExtractXPaddingFromRequest(req *http.Request, obfsMode bool) (s
 	headerValue := req.Header.Get(header)
 
 	if headerValue != "" {
-		if c.XPaddingPlacement == PlacementHeader {
+		if placement.Placement == PlacementHeader {
 			paddingPlacement := PlacementHeader + "=" + header
 			return headerValue, paddingPlacement
 		}

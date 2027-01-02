@@ -164,7 +164,7 @@ func (c *Config) WriteResponseHeader(writer http.ResponseWriter, requestMethod s
 
 	if c.GetNormalizedSessionPlacement() == PlacementCookie ||
 		c.GetNormalizedSeqPlacement() == PlacementCookie ||
-		c.XPaddingPlacement == PlacementCookie ||
+		c.obfsPaddingPlacement().Placement == PlacementCookie ||
 		c.GetNormalizedUplinkDataPlacement() == PlacementCookie {
 		writer.Header().Set("Access-Control-Allow-Credentials", "true")
 	}
@@ -500,12 +500,8 @@ func (c *Config) FillStreamRequest(req *http.Request, sessionID string) error {
 	config := XPaddingConfig{Length: length}
 
 	if c.XPaddingObfsMode {
-		config.Placement = XPaddingPlacement{
-			Placement: c.XPaddingPlacement,
-			Key:       c.XPaddingKey,
-			Header:    c.XPaddingHeader,
-			RawURL:    req.URL.String(),
-		}
+		config.Placement = c.obfsPaddingPlacement()
+		config.Placement.RawURL = req.URL.String()
 		config.Method = PaddingMethod(c.XPaddingMethod)
 	} else {
 		config.Placement = XPaddingPlacement{
@@ -572,12 +568,8 @@ func (c *Config) FillPacketRequest(request *http.Request, sessionId string, seqS
 	config := XPaddingConfig{Length: length}
 
 	if c.XPaddingObfsMode {
-		config.Placement = XPaddingPlacement{
-			Placement: c.XPaddingPlacement,
-			Key:       c.XPaddingKey,
-			Header:    c.XPaddingHeader,
-			RawURL:    request.URL.String(),
-		}
+		config.Placement = c.obfsPaddingPlacement()
+		config.Placement.RawURL = request.URL.String()
 		config.Method = PaddingMethod(c.XPaddingMethod)
 	} else {
 		config.Placement = XPaddingPlacement{
