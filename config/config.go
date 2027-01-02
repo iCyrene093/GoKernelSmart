@@ -20,6 +20,7 @@ import (
 	"github.com/metacubex/mihomo/common/yaml"
 	"github.com/metacubex/mihomo/component/age"
 	"github.com/metacubex/mihomo/component/auth"
+	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/cidr"
 	"github.com/metacubex/mihomo/component/fakeip"
 	"github.com/metacubex/mihomo/component/geodata"
@@ -690,6 +691,11 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 		return nil, err
 	}
 	config.TLS = tlsCfg
+
+	// Many proxies keep the certificates that are trusted when they are parsed. The config isn't
+	// applied until later, which also logs the invalid ones.
+	restoreCertificates := ca.ReplaceCertificates(tlsCfg.CustomTrustCert, func(string, error) {})
+	defer restoreCertificates()
 
 	proxies, providers, err := parseProxies(rawCfg)
 	if err != nil {

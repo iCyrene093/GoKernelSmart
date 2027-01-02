@@ -110,12 +110,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	tunnel.OnSuspend()
 
-	ca.ResetCertificate()
-	for _, c := range cfg.TLS.CustomTrustCert {
-		if err := ca.AddCertificate(c); err != nil {
-			log.Warnln("%s\nadd error: %s", c, err.Error())
-		}
-	}
+	ca.ReplaceCertificates(cfg.TLS.CustomTrustCert, func(c string, err error) {
+		log.Warnln("%s\nadd error: %s", c, err.Error())
+	})
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)

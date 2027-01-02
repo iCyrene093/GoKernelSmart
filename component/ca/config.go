@@ -24,54 +24,62 @@ var _CaCertificates []byte
 var DisableEmbedCa, _ = strconv.ParseBool(os.Getenv("DISABLE_EMBED_CA"))
 var DisableSystemCa, _ = strconv.ParseBool(os.Getenv("DISABLE_SYSTEM_CA"))
 
-func AddCertificate(certificate string) error {
+// ReplaceCertificates makes the given certificates trusted as well, in place of those of an
+// earlier call, and calls invalid for each that can't be parsed. What it returns brings the
+// earlier ones back.
+// The pool is complete before it is used, connections verify with it at any time.
+func ReplaceCertificates(certificates []string, invalid func(certificate string, err error)) (restore func()) {
+	pool := newCertPool()
+	for _, certificate := range certificates {
+		if err := addCertificate(pool, certificate); err != nil {
+			invalid(certificate, err)
+		}
+	}
 	mutex.Lock()
 	defer mutex.Unlock()
+	old := globalCertPool
+	globalCertPool = pool
+	return func() {
+		mutex.Lock()
+		defer mutex.Unlock()
+		globalCertPool = old
+	}
+}
 
+func addCertificate(pool *x509.CertPool, certificate string) error {
 	if certificate == "" {
 		return fmt.Errorf("certificate is empty")
 	}
 
-	if globalCertPool == nil {
-		initializeCertPool()
-	}
-
-	if globalCertPool.AppendCertsFromPEM([]byte(certificate)) {
+	if pool.AppendCertsFromPEM([]byte(certificate)) {
 		return nil
 	} else if cert, err := x509.ParseCertificate([]byte(certificate)); err == nil {
-		globalCertPool.AddCert(cert)
+		pool.AddCert(cert)
 		return nil
 	} else {
 		return fmt.Errorf("add certificate failed")
 	}
 }
 
-func initializeCertPool() {
-	var err error
-	if DisableSystemCa {
-		globalCertPool = x509.NewCertPool()
-	} else {
-		globalCertPool, err = x509.SystemCertPool()
-		if err != nil {
-			globalCertPool = x509.NewCertPool()
-		}
+func newCertPool() *x509.CertPool {
+	var pool *x509.CertPool
+	if !DisableSystemCa {
+		pool, _ = x509.SystemCertPool()
+	}
+	if pool == nil {
+		pool = x509.NewCertPool()
 	}
 	if !DisableEmbedCa {
-		globalCertPool.AppendCertsFromPEM(_CaCertificates)
+		pool.AppendCertsFromPEM(_CaCertificates)
 	}
-}
-
-func ResetCertificate() {
-	mutex.Lock()
-	defer mutex.Unlock()
-	initializeCertPool()
+	return pool
 }
 
 func GetCertPool() *x509.CertPool {
 	mutex.Lock()
 	defer mutex.Unlock()
 	if globalCertPool == nil {
-		initializeCertPool()
+		globalCertPool = newCertPool()
 	}
 	return globalCertPool
 }
