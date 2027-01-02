@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"sync"
 
 	"github.com/metacubex/mihomo/common/httputils"
 	N "github.com/metacubex/mihomo/common/net"
@@ -16,10 +17,13 @@ import (
 
 type h2Conn struct {
 	net.Conn
-	*http.ClientConn
-	pwriter io.WriteCloser
-	res     *http.Response
+	client  *http.ClientConn
 	cfg     *H2Config
+	preader *httputils.UploadReader
+	pwriter *httputils.UploadWriter
+
+	mu  sync.Mutex // both the reader and the writer may be the first one
+	res *http.Response
 }
 
 type H2Config struct {
@@ -27,11 +31,15 @@ type H2Config struct {
 	Path  string
 }
 
-func (hc *h2Conn) establishConn() error {
-	preader, pwriter := httputils.NewUploadPipe()
+func (hc *h2Conn) establishConn() (io.Reader, error) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	if hc.res != nil {
+		return hc.res.Body, nil
+	}
 
 	if len(hc.cfg.Hosts) == 0 {
-		return errors.New("hosts is empty")
+		return nil, errors.New("hosts is empty")
 	}
 	host := hc.cfg.Hosts[randv2.IntN(len(hc.cfg.Hosts))]
 	path := hc.cfg.Path
@@ -47,55 +55,40 @@ func (hc *h2Conn) establishConn() error {
 		Proto:      "HTTP/2",
 		ProtoMajor: 2,
 		ProtoMinor: 0,
-		Body:       preader,
+		Body:       hc.preader,
 		Header: map[string][]string{
 			"Accept-Encoding": {"identity"},
 		},
 	}
 
 	// it will be close at :  `func (hc *h2Conn) Close() error`
-	res, err := hc.ClientConn.RoundTrip(&req)
+	res, err := hc.client.RoundTrip(&req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	hc.pwriter = pwriter
 	hc.res = res
-
-	return nil
+	return res.Body, nil
 }
 
 // Read implements net.Conn.Read()
 func (hc *h2Conn) Read(b []byte) (int, error) {
-	if hc.res != nil && !hc.res.Close {
-		n, err := hc.res.Body.Read(b)
-		return n, err
-	}
-
-	if err := hc.establishConn(); err != nil {
+	body, err := hc.establishConn()
+	if err != nil {
 		return 0, err
 	}
-	return hc.res.Body.Read(b)
+	return body.Read(b)
 }
 
 // Write implements io.Writer.
 func (hc *h2Conn) Write(b []byte) (int, error) {
-	if hc.pwriter != nil {
-		return hc.pwriter.Write(b)
-	}
-
-	if err := hc.establishConn(); err != nil {
+	if _, err := hc.establishConn(); err != nil {
 		return 0, err
 	}
 	return hc.pwriter.Write(b)
 }
 
 func (hc *h2Conn) Close() error {
-	if hc.pwriter != nil {
-		if err := hc.pwriter.Close(); err != nil {
-			return err
-		}
-	}
+	_ = hc.pwriter.Close()
 	return hc.Conn.Close()
 }
 
@@ -124,9 +117,12 @@ func StreamH2Conn(ctx context.Context, conn net.Conn, cfg *H2Config) (_ net.Conn
 		return nil, err
 	}
 
+	preader, pwriter := httputils.NewUploadPipe()
 	return &h2Conn{
-		Conn:       conn,
-		ClientConn: clientConn,
-		cfg:        cfg,
+		Conn:    conn,
+		client:  clientConn,
+		cfg:     cfg,
+		preader: preader,
+		pwriter: pwriter,
 	}, nil
 }
