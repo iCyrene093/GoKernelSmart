@@ -674,13 +674,14 @@ func TestSlowUploadIsRetried(t *testing.T) {
 }
 
 // A batch whose request is stuck is sent once more at the side of it, and the next one follows.
-func TestStuckUploadIsSentTwice(t *testing.T) {
+func TestStuckUploadIsSentAgain(t *testing.T) {
 	old := uploadPatience
 	uploadPatience = 50 * time.Millisecond
 	defer func() { uploadPatience = old }()
 
 	uploads := make(chan string, 10)
 	aborted := make(chan string, 10)
+	var stuck atomic.Int32
 	client := &mhttp.Client{Transport: roundTripFunc(func(req *mhttp.Request) (*mhttp.Response, error) {
 		resp := &mhttp.Response{StatusCode: mhttp.StatusOK, Status: "200 OK", Header: make(mhttp.Header), Body: io.NopCloser(strings.NewReader("OK"))}
 		switch {
@@ -695,8 +696,7 @@ func TestStuckUploadIsSentTwice(t *testing.T) {
 			data, _ := io.ReadAll(req.Body)
 			upload := req.URL.RawQuery + " " + string(data)
 			uploads <- upload
-			if upload == "seq=1& first" && len(aborted) == 0 {
-				aborted <- ""
+			if upload == "seq=1& first" && stuck.Add(1) < splitMaxPosts {
 				<-req.Context().Done()
 				aborted <- upload
 				return nil, req.Context().Err()
@@ -727,14 +727,41 @@ func TestStuckUploadIsSentTwice(t *testing.T) {
 	if _, err = conn.Write([]byte("first")); err != nil {
 		t.Fatal(err)
 	}
-	expect(uploads, "seq=1& first")
-	expect(uploads, "seq=1& first")
-	expect(aborted, "")
-	expect(aborted, "seq=1& first")
+	for i := 0; i < splitMaxPosts; i++ {
+		expect(uploads, "seq=1& first")
+	}
+	for i := 1; i < splitMaxPosts; i++ {
+		expect(aborted, "seq=1& first")
+	}
 	if _, err = conn.Write([]byte("second")); err != nil {
 		t.Fatal(err)
 	}
 	expect(uploads, "seq=2& second")
+}
+
+func TestNextUsualTime(t *testing.T) {
+	usual := nextUsualTime(0, 100*time.Millisecond)
+	for i := 0; i < 20; i++ { // every fourth upload loses packets
+		took := 100 * time.Millisecond
+		if i%4 == 0 {
+			took = 3 * time.Second
+		}
+		if usual = nextUsualTime(usual, took); usual > 125*time.Millisecond {
+			t.Fatalf("lost packets: %v", usual)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		usual = nextUsualTime(usual, 2*time.Second)
+	}
+	if usual != 2*time.Second {
+		t.Fatalf("slow path: %v", usual)
+	}
+	for i := 0; i < 20; i++ {
+		usual = nextUsualTime(usual, 100*time.Millisecond)
+	}
+	if usual != 100*time.Millisecond {
+		t.Fatalf("fast path: %v", usual)
+	}
 }
 
 func TestNextBatchLimit(t *testing.T) {

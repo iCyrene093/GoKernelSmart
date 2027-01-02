@@ -44,6 +44,9 @@ const (
 	splitFirstBatch     = 64 * 1024
 	splitSlowUploadTime = time.Second
 	splitFastUploadTime = splitSlowUploadTime / 4
+
+	// A batch is sent up to this many times at once, see postBatch.
+	splitMaxPosts = 3
 )
 
 // pullIdleTimeout is how long nothing may arrive on a pull. The server ends an idle one after
@@ -53,7 +56,7 @@ var pullIdleTimeout = time.Minute
 
 // uploadPatience is the least time to wait for an answer before a batch is sent once more,
 // over another connection. See postBatch.
-var uploadPatience = 3 * time.Second
+var uploadPatience = time.Second
 
 // idleReader calls stop when a single read takes too long, but not when its user does.
 type idleReader struct {
@@ -437,31 +440,35 @@ func (c *splitConn) pullOnce() (outcome pullOutcome, readAny bool) {
 // postBatch sends one encoded batch; the caller retries it until it succeeds or the conn closes.
 //
 // The server closes the connection after each answer, so that most batches take a new one. If
-// its first packets are lost, TCP waits for 3, 6, 12... seconds, and with it everything that is
-// to be sent after the batch. So that one does not have to get through, another one is sent as
-// well after patience: the server skips the batch that arrives second. The first isn't given up
-// before, because servers may take what arrived of an aborted batch for all of it.
+// its first packets are lost, TCP waits for 1, 3, 6, 12... seconds, and with it everything that
+// is to be sent after the batch. So that none has to get through, another one is sent as well
+// each time patience is over: the server skips a batch that it already has. The others aren't
+// given up before one is answered, because servers may take what arrived of an aborted batch
+// for all of it.
 //
-// The payload may still be read after the return if twice is set.
-func (c *splitConn) postBatch(requestURL string, payload []byte, timeout, patience time.Duration) (twice bool, err error) {
+// The payload may still be read after the return if repeated is set.
+func (c *splitConn) postBatch(requestURL string, payload []byte, timeout, patience time.Duration) (repeated bool, err error) {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
-	results := make(chan error, 2)
+	results := make(chan error, splitMaxPosts)
 	post := func() { results <- c.postUpload(ctx, requestURL, payload, timeout) }
 	go post()
 	timer := time.NewTimer(patience)
 	defer timer.Stop()
-	for running := 1; ; {
+	for running, posts := 1, 1; ; {
 		select {
 		case err = <-results:
 			running--
 			if err == nil || running == 0 || !isDialError(err) && !isRetryableHTTPTransportError(err) {
-				return twice, err
+				return repeated, err
 			}
 		case <-timer.C:
-			twice = true
+			repeated = true
 			running++
 			go post()
+			if posts++; posts < splitMaxPosts {
+				timer.Reset(patience)
+			}
 		}
 	}
 }
@@ -514,6 +521,21 @@ func nextBatchLimit(limit, max, sent int, took time.Duration) int {
 	return limit
 }
 
+// nextUsualTime follows the median of the times: lost packets, which make some uploads take far
+// longer, don't change it much.
+func nextUsualTime(usual, took time.Duration) time.Duration {
+	switch {
+	case usual == 0:
+		return took
+	case took > usual+usual/4:
+		return usual + usual/4
+	case took < usual-usual/5:
+		return usual - usual/5
+	default:
+		return took
+	}
+}
+
 func (c *splitConn) pushLoop() {
 	codec := c.codec
 	var (
@@ -524,7 +546,7 @@ func (c *splitConn) pushLoop() {
 		writeErr   error
 		maxBatch   = splitFirstBatch
 		fastest    time.Duration // upload
-		average    time.Duration // of the recent uploads
+		usual      time.Duration // median of the recent uploads
 	)
 	// The timer runs only while a batch is buffered, so idle sessions never wake up.
 	timer.Stop()
@@ -543,8 +565,10 @@ func (c *splitConn) pushLoop() {
 		}
 		requestURL := uploadURL(c.pushURL, c.uploadSeq.Add(1))
 		attempts, reusable := 0, true
-		patience := 4 * average // so that a path that is only slow doesn't have to carry it all twice
-		if patience < uploadPatience {
+		patience := 4 * usual // so that a path that is only slow doesn't have to carry it all again
+		if usual == 0 {
+			patience = 3 * uploadPatience
+		} else if patience < uploadPatience {
 			patience = uploadPatience
 		}
 		start := time.Now()
@@ -555,8 +579,8 @@ func (c *splitConn) pushLoop() {
 			if timeout > splitMaxRequestTimeout {
 				timeout = splitMaxRequestTimeout
 			}
-			twice, err := c.postBatch(requestURL, buf, timeout, patience)
-			reusable = attempts == 1 && !twice
+			repeated, err := c.postBatch(requestURL, buf, timeout, patience)
+			reusable = attempts == 1 && !repeated
 			return err
 		}); err != nil {
 			return err
@@ -565,7 +589,7 @@ func (c *splitConn) pushLoop() {
 		if fastest == 0 || took < fastest {
 			fastest = took
 		}
-		average += (took - average) / 4
+		usual = nextUsualTime(usual, took)
 		maxBatch = nextBatchLimit(maxBatch, codec.maxBatchBytes, pendingRaw, took-fastest)
 		c.quota.setLimit(maxBatch)
 		if reusable {
